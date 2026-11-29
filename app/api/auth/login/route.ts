@@ -86,9 +86,10 @@ export async function POST(request: Request) {
     return setAuthCookie(response, token);
 
   } catch (err: any) {
+    const isPersistenceError = err?.name === "DatabasePersistenceUnavailableError" || err instanceof Error && err.name === "DatabasePersistenceUnavailableError";
     return clearAuthCookie(Response.json(
-      { success: false, error: "Login failed" },
-      { status: 500 }
+      { success: false, error: isPersistenceError ? err.message : "Login failed" },
+      { status: isPersistenceError ? 503 : 500 }
     ));
   }
 }
