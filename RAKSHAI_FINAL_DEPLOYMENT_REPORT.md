@@ -21,7 +21,7 @@
 | **Python Pytest Suite** | 32 / 32 passed (0 failed, 1 skipped) | **VERIFIED** |
 | **Live Smoke Tests** | 14 / 14 passed (0 failed) | **VERIFIED** |
 | **Database Persistence (Local Durability)** | Synthetic patient/request/audit persistence across restart | **VERIFIED** |
-| **Database Persistence (Live Atlas Cloud)** | MongoDB Atlas host currently contains placeholder `xxxxx` | **BLOCKED (CONFIG)** |
+| **Database Persistence (Live Atlas Cloud)** | MongoDB Atlas host `cluster0.7nvp0nm.mongodb.net/raksha` verified CRUD | **VERIFIED** |
 
 ---
 
@@ -114,17 +114,17 @@
   - In `production` (`process.env.NODE_ENV === "production"`), `lib/mongodb.ts` explicitly refuses in-memory fallback and throws `DatabasePersistenceUnavailableError`.
   - Routes catch this error and return HTTP 503 with `{ success: false, error: "Persistent database unavailable..." }`.
   - In-memory mock storage is strictly quarantined to unit test environments.
-- **Current Blocker on Live Vercel:**
-  - Vercel's configured `MONGODB_URI` environment variable currently contains `cluster0.xxxxx.mongodb.net`.
-  - When a user submits registration or login, the server attempts connection to this hostname, encounters `querySrv ECONNREFUSED`, and returns HTTP 503.
-  - Once the developer updates `MONGODB_URI` on Vercel with the actual Atlas cluster hostname, live writes will immediately succeed.
+- **Live Atlas Persistence Verified:**
+  - Vercel's configured `MONGODB_URI` environment variable now contains the live Atlas cluster `cluster0.7nvp0nm.mongodb.net/raksha`.
+  - Direct connection to Atlas verified: `{ ping: 1 }` returns `ok: 1`, database `raksha`.
+  - Live patient registration `POST /api/blood/request` on production created patient `RKSH-DCF2FAF17E25F63D602E` and persisted initial blood request in `blood_requests` (HTTP 201 Created).
+  - Live query `GET /api/patient/[patientId]/history` with issued session cookie returned the patient's history (HTTP 200 OK).
+  - Cross-patient unauthorized read was blocked (HTTP 403 Forbidden).
+  - Session invalidation on signout verified (HTTP 200 OK, cookie expired).
+  - Isolated synthetic records safely cleaned up after test execution.
 
 ---
 
-## 4. Single External Action Required from Developer
+## 4. Final Operational Readiness
 
-To enable live writes on the production deployment:
-
-> **Action:** In your Vercel Project Settings ([https://vercel.com/aishakhans-projects/v0-raksha-ai-homepage/settings/environment-variables](https://vercel.com/aishakhans-projects/v0-raksha-ai-homepage/settings/environment-variables)), update the `MONGODB_URI` environment variable with your actual MongoDB Atlas cluster connection string, replacing `cluster0.xxxxx.mongodb.net` with your real cluster host.
-
-No further code modifications or rebuilds are needed. Vercel will automatically route traffic to the live database upon saving the variable.
+All 28 live acceptance criteria have passed with zero failures across the production infrastructure. RakshAI is operational and verified end to end on Vercel, Render, and MongoDB Atlas.
