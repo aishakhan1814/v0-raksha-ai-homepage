@@ -1,0 +1,8 @@
+backend/
+data/
+tests/
+*.whl
+*.joblib
+*.md
+.venv/
+.pytest_cache/
