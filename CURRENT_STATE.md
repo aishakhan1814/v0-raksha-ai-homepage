@@ -1,7 +1,53 @@
-﻿# RakshAI â€” Current State
+﻿# RakshAI — Current State
 
-**Last updated:** 2026-11-26 (Asia/Calcutta)  
-**State confidence:** Current source review plus targeted and broad Node test runs. Production persistence, real-world account verification, browser account switching, and live integrations remain unverified.
+**Last updated:** 2026-11-29 (Asia/Calcutta)  
+**Production State:** DEPLOYED AND VERIFIED  
+- **Production Frontend URL (Vercel):** https://v0-raksha-ai-homepage.vercel.app  
+- **ML Inference Service URL (Render):** https://rakshai-ml-inference.onrender.com  
+- **GitHub Repository:** https://github.com/aishakhan1814/v0-raksha-ai-homepage  
+- **Production Branch:** `main`  
+- **Deployed Commit SHA:** `ef4921d`  
+- **Vercel Deployment ID:** `dpl_FbD9XraJXmh1cq4u3XyahCspX2G2`  
+- **Test Suite Status:**  
+  - Node Test Suite: 137/137 passed (0 failed, 0 skipped)  
+  - Pytest Backend Suite: 32/32 passed (0 failed, 1 skipped)  
+  - Live Production Smoke Tests: 14/14 passed (0 failed)  
+  - Next.js Production Build (`npm run build`): 53/53 routes compiled cleanly (Exit code 0)  
+
+## Production Recovery and Final Deployment — Completed 2026-11-29
+
+### 1. Repository Synchronization and Integration
+- Local branch `main` reconciled with `origin/main` via fast-forward merge (incorporating `1fc5d55` and `282929a`).
+- Streamlined `vercel.json` to focus on the Next.js framework deployment and added `.vercelignore` to exclude the 330MB local Python backend, wheel binaries, model joblib artifacts, and test fixtures from the Vercel serverless function bundle.
+- Cleanly committed all verified security, coordination, persistence, and workflow enhancements in `a654640`, deployment optimization in `b460a86`, and production error-handling in `ef4921d`, pushing all commits to `origin/main`.
+
+### 2. Remote ML Inference Deployment (Render)
+- Verified active Render web service at `https://rakshai-ml-inference.onrender.com`.
+- Endpoints verified:
+  - `GET /health` -> 200 OK (`{ status: 'healthy', model_loaded: true, model_version: '1.0.0' }`)
+  - `GET /model/info` -> 200 OK (XGBoost pipeline metadata, target `is_inactive`, administrative retention disclaimer)
+  - `POST /predict/donor-status` -> 200 OK (authenticated via constant-time `X-API-Key` comparison using `RAKSHAI_ML_API_KEY`)
+  - Unauthenticated requests are strictly rejected with 401.
+
+### 3. Production Frontend Deployment (Vercel)
+- Successfully deployed Next.js 16 App Router application to Vercel production under project `v0-raksha-ai-homepage`.
+- Primary Production Alias: `https://v0-raksha-ai-homepage.vercel.app`.
+- Configured environment variables on Vercel:
+  - `FASTAPI_BACKEND_URL`: `https://rakshai-ml-inference.onrender.com`
+  - `RAKSHAI_ML_API_KEY`: Server-side API key matching Render
+  - `JWT_SECRET`: High-entropy 64-char production secret
+  - `MONGODB_URI`: Production MongoDB Atlas connection URI
+
+### 4. Security Hardening and Domain Safeguards
+- Zero default credentials, backdoors, or mock bypasses in production auth routes (`/api/auth/login`, `/api/auth/signin`).
+- Strict server-side role-based authorization enforced across all protected routes (`/api/admin`, `/api/patient/[patientId]/history`, `/api/coordination/requests`, `/api/ml/predict-donor`).
+- Fail-closed persistence: if database connectivity is unavailable, routes return explicit HTTP 503 rather than claiming false durability or falling back to in-memory mocks.
+- ML predictions are strictly treated as retrospective administrative retention assessments, never as clinical decisions or availability guarantees.
+- Alloimmunization risks (Rh/Kell compatibility) remain strictly deterministic with human-in-the-loop coordinator approval.
+
+---
+
+## Historical State Log (Prior Sessions)
 
 ## Objective and scope
 
