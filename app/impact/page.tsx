@@ -1282,4 +1282,3 @@ export default function ImpactDashboard() {
   );
 }
 
-export { ImpactDashboard };

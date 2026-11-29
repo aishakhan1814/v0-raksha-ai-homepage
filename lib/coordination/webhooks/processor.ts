@@ -25,6 +25,8 @@ import {
   validateWebhookTimestamp,
   globalDeduplicator,
   globalRateLimiter,
+  WebhookDeduplicator,
+  WebhookRateLimiter,
   sanitizeLogText
 } from "./security.ts";
 import { maskPhoneNumber } from "../notifications/interface.ts";
@@ -33,9 +35,16 @@ import type { BloodRequestRecord, InboundWebhookRecord } from "../types.ts";
 
 export class WebhookProcessor {
   private engine: CoordinationEngine;
+  private deduplicator: WebhookDeduplicator;
+  private rateLimiter: WebhookRateLimiter;
 
-  constructor(engine?: CoordinationEngine) {
+  constructor(
+    engine?: CoordinationEngine,
+    options: { deduplicator?: WebhookDeduplicator; rateLimiter?: WebhookRateLimiter } = {}
+  ) {
     this.engine = engine || getCoordinationEngine();
+    this.deduplicator = options.deduplicator || globalDeduplicator;
+    this.rateLimiter = options.rateLimiter || globalRateLimiter;
   }
 
   /**
@@ -92,7 +101,7 @@ export class WebhookProcessor {
     }
 
     // ─── STEP 4: Deduplication Check (providerMessageId) ───────────────────────
-    if (globalDeduplicator.isDuplicate(inbound.providerMessageId)) {
+    if (this.deduplicator.isDuplicate(inbound.providerMessageId)) {
       return {
         success: true,
         statusCode: 200,
@@ -104,7 +113,7 @@ export class WebhookProcessor {
 
     // ─── STEP 5: Sliding-Window Rate Limiting ──────────────────────────────────
     const rateKey = inbound.fromPhone || "anonymous_sender";
-    const rateCheck = globalRateLimiter.checkRateLimit(rateKey);
+    const rateCheck = this.rateLimiter.checkRateLimit(rateKey);
     if (!rateCheck.allowed) {
       return {
         success: false,

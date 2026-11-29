@@ -1,9 +1,6 @@
-import { NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
-import fs from "fs";
-import path from "path";
-import { rerankMatchesWithRAG } from "@/lib/rag-matcher";
-import { authorizeRequest } from "@/lib/auth";
+import { connectToDatabase } from "../../../lib/mongodb.ts";
+import { rerankMatchesWithRAG } from "../../../lib/rag-matcher.ts";
+import { authorizeRequest } from "../../../lib/auth.ts";
 
 // Haversine formula to compute distance between coordinates in km
 function haversineDistance(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -42,12 +39,12 @@ const CITY_COORDS: Record<string, { lat: number; lon: number }> = {
   nizamabad: { lat: 18.6725, lon: 78.0941 },
 };
 
-function getCoords(city: string, lat: number, lon: number): { lat: number; lon: number } {
+function getCoords(city: string, lat: number, lon: number): { lat: number; lon: number } | null {
   if (lat && lon && lat !== 0 && lon !== 0) {
     return { lat, lon };
   }
   const key = city ? city.toLowerCase().trim() : "";
-  return CITY_COORDS[key] || { lat: 17.385, lon: 78.4867 };
+  return CITY_COORDS[key] || null;
 }
 
 // Blood compatibility table
@@ -85,26 +82,41 @@ export async function POST(req: Request) {
 
   try {
     const body = await req.json();
-    const {
-      blood_group: patientBlood,
-      city: patientCity,
-      latitude: patientLat = 0,
-      longitude: patientLon = 0,
-      transfusion_count: transfusionCount = 0,
-      last_transfusion_date: lastTransfusionDate = "",
-      diagnosis = "Thalassemia",
-      antibody_history: antibodyHistory = [],
-    } = body;
+    let patientBlood = body.blood_group || body.patientBlood || body.bloodGroup;
+    let patientCity = body.city || body.patientCity;
+    let patientLat = body.latitude || 0;
+    let patientLon = body.longitude || 0;
+    let transfusionCount = body.transfusion_count ?? null;
+    let lastTransfusionDate = body.last_transfusion_date || null;
+    let diagnosis = body.diagnosis || null;
+    let antibodyHistory = body.antibody_history || body.antibodyHistory || [];
+
+    if (auth.user.role === "patient") {
+      const { db } = await connectToDatabase();
+      const patient = await db.collection("patients").findOne({ patientId: auth.user.userId });
+      if (!patient) return Response.json({ success: false, error: "Patient profile not found" }, { status: 404 });
+      patientBlood = patient.bloodGroup || patient.bloodType || null;
+      patientCity = patient.city || null;
+      patientLat = patient.latitude || 0;
+      patientLon = patient.longitude || 0;
+      transfusionCount = null;
+      lastTransfusionDate = null;
+      diagnosis = patient.diagnosisSource === "clinician_verified" ? patient.diagnosis : null;
+      antibodyHistory = patient.antibodyHistory;
+      if (patient.antibodyHistorySource !== "coordinator_recorded" || !Array.isArray(antibodyHistory)) {
+        return Response.json({ success: false, error: "Patient antibody history is not recorded; automated matching is unavailable pending coordinator review" }, { status: 409 });
+      }
+    }
 
     if (!patientBlood) {
-      return NextResponse.json({ success: false, error: "Missing blood group" }, { status: 400 });
+      return Response.json({ success: false, error: "Missing blood group" }, { status: 400 });
     }
     if (!patientCity) {
-      return NextResponse.json({ success: false, error: "Missing city" }, { status: 400 });
+      return Response.json({ success: false, error: "Missing city" }, { status: 400 });
     }
 
-    // 1. Fetch Donors from MongoDB or fallback to seed_data.json
-    let donors: any[] = [];
+    // Only persisted donor records with evidence required for matching are eligible for evaluation.
+    let donors: any[];
     try {
       const { db } = await connectToDatabase();
       donors = await db.collection("donors").find({
@@ -115,64 +127,54 @@ export async function POST(req: Request) {
           { blood_group: { $ne: null } }
         ]
       }).toArray();
-    } catch (e) {
-      console.warn("MongoDB fetch failed, falling back to seed_data.json", e);
-    }
-
-    if (!donors || donors.length === 0) {
-      try {
-        const filePath = path.join(process.cwd(), "public", "seed_data.json");
-        const fileContent = fs.readFileSync(filePath, "utf-8");
-        const seedData = JSON.parse(fileContent);
-        donors = seedData.donors || [];
-      } catch (err) {
-        console.error("Failed to load seed data fallback", err);
-        return NextResponse.json({ success: false, error: "Database offline and fallback missing" }, { status: 500 });
-      }
+    } catch {
+      return Response.json({ success: false, error: "Donor records are unavailable" }, { status: 503 });
     }
 
     // Resolve patient coords
     const pCoords = getCoords(patientCity, patientLat, patientLon);
+    if (!pCoords) return Response.json({ success: false, error: "Patient location is unavailable for matching" }, { status: 409 });
 
     // 2. Format Donors for Model API MatchRequest (handles both camelCase and snake_case properties)
-    const formattedDonors = donors.map((d) => {
+    const formattedDonors = donors.flatMap((d) => {
       const donorId = d.donorId || d.donor_id || "";
-      const bloodGroup = d.bloodType || d.bloodGroup || d.blood_group || "O+";
+      const bloodGroup = d.bloodType || d.bloodGroup || d.blood_group;
       const city = d.city || "";
       const lat = d.latitude || d.lat || 0;
       const lon = d.longitude || d.lon || 0;
-      const donationCount = d.donationCount || d.donation_count || d.donations_till_date || 0;
-      const totalCalls = d.totalCalls || d.total_calls || 5.0;
-      const frequencyInDays = d.frequencyInDays || d.frequency_in_days || 90.0;
-      const registrationDate = d.registrationDate || d.registration_date || "2023-01-01";
-      const lastDonated = d.lastDonated || d.last_donation_date || d.last_donated || "2024-01-01";
-      const lastContacted = d.lastContacted || d.last_contacted_date || d.last_contacted || "2024-01-01";
-      const hasConditions = d.hasConditions === "yes" || d.has_conditions === true || d.hasConditions === true;
-      const feedbackScore = d.feedbackScore || d.feedback_score || 5.0;
-      const extendedAntigens = d.extendedAntigens || d.extended_antigens || [];
-
+      const donationCount = d.donationCount ?? d.donation_count ?? d.donations_till_date;
+      const lastDonated = d.lastDonated || d.last_donation_date || d.last_donated;
+      const conditionValue = d.hasConditions ?? d.has_conditions;
+      const hasConditions = conditionValue === "yes" || conditionValue === true;
+      const feedbackScore = d.feedbackScore ?? d.feedback_score;
+      const extendedAntigens = d.extendedAntigens || d.extended_antigens;
       const dCoords = getCoords(city, lat, lon);
+      if (!donorId || !bloodGroup || !city || !dCoords || !lastDonated || !Number.isFinite(new Date(lastDonated).getTime()) ||
+          (conditionValue !== "no" && conditionValue !== false) || !Array.isArray(extendedAntigens) ||
+          donationCount === null || donationCount === undefined || !Number.isFinite(Number(donationCount)) ||
+          feedbackScore === null || feedbackScore === undefined || !Number.isFinite(Number(feedbackScore)) ||
+          (antibodyHistory.length > 0 && !Array.isArray(extendedAntigens))) return [];
 
-      return {
+      return [{
         donor_id: donorId,
-        donor_name: `${d.firstName || ""} ${d.lastName || ""}`.trim() || "Anonymous Donor",
+        donor_name: `${d.firstName || ""} ${d.lastName || ""}`.trim(),
         phone: d.phone || "",
         email: d.email || "",
         blood_group: bloodGroup,
         city: city,
         latitude: dCoords.lat,
         longitude: dCoords.lon,
-        cycle_of_donations: parseFloat((donationCount / 2) + ""),
+        cycle_of_donations: parseFloat((Number(donationCount) / 2) + ""),
         donations_till_date: parseFloat(donationCount),
-        total_calls: parseFloat(totalCalls),
-        frequency_in_days: parseFloat(frequencyInDays),
-        registration_date: registrationDate,
+        total_calls: Number.isFinite(Number(d.totalCalls ?? d.total_calls)) ? Number(d.totalCalls ?? d.total_calls) : undefined,
+        frequency_in_days: Number.isFinite(Number(d.frequencyInDays ?? d.frequency_in_days)) ? Number(d.frequencyInDays ?? d.frequency_in_days) : undefined,
+        registration_date: d.registrationDate || d.registration_date,
         last_donation_date: lastDonated,
-        last_contacted_date: lastContacted,
+        last_contacted_date: d.lastContacted || d.last_contacted_date || d.last_contacted,
         has_conditions: hasConditions,
         feedback_score: parseFloat(feedbackScore),
         extended_antigens: extendedAntigens,
-      };
+      }];
     });
 
     const matchPayload = {
@@ -211,12 +213,10 @@ export async function POST(req: Request) {
         const enrichedMatches = data.top_matches.map((match: any) => {
           const original = formattedDonors.find((d) => d.donor_id === match.donor_id);
           
-          // CRITICAL LOGIC CORRECTION:
-          // A top-ranked donor with a high composite score (>=80%) CANNOT have a "High" alloimmunization risk.
-          let risk = match.alloimmunization_risk;
-          if (match.composite_score >= 80 && risk === "High") {
-            risk = "Moderate";
-          }
+          // CLINICAL SAFETY RULE (CLIN-01):
+          // Never artificially downgrade alloimmunization risk based on composite score.
+          // True immunohematological risk must remain preserved for blood bank validation.
+          const risk = match.alloimmunization_risk || "Low";
 
           return {
             ...match,
@@ -233,10 +233,11 @@ export async function POST(req: Request) {
           enrichedMatches
         );
 
-        return NextResponse.json({
+        return Response.json({
           ...data,
           top_matches: rerankedMatches,
           total_donors_scanned: donors.length,
+          clinical_disclaimer: "Automated compatibility screening is an initial triage aid. Qualified blood-bank personnel must perform serological antibody cross-matching and grant final clinical approval before transfusion release.",
         });
       }
     } catch (err) {
@@ -339,11 +340,9 @@ export async function POST(req: Request) {
       // Composite Weighted Score
       const composite = parseFloat((sActivity * 0.3 + sAntigen * 0.25 + sRecency * 0.2 + sDistance * 0.15 + sFeedback * 0.1).toFixed(1));
 
-      // CRITICAL LOGIC CORRECTION:
-      let risk = alloRisk;
-      if (composite >= 80 && risk === "High") {
-        risk = "Moderate";
-      }
+      // CLINICAL SAFETY RULE (CLIN-01):
+      // Preserved exact calculated serological risk without artificial downgrading.
+      const risk = alloRisk;
 
       results.push({
         donor_id: donor.donor_id,
@@ -394,7 +393,7 @@ export async function POST(req: Request) {
       results
     );
 
-    return NextResponse.json({
+    return Response.json({
       success: true,
       patient_blood_group: patientBlood,
       patient_city: patientCity,
@@ -404,6 +403,7 @@ export async function POST(req: Request) {
       excluded_conditions: excluded.conditions,
       excluded_inactive: excluded.inactive,
       top_matches: rerankedFallbackMatches,
+      clinical_disclaimer: "Automated compatibility screening is an initial triage aid. Qualified blood-bank personnel must perform serological antibody cross-matching and grant final clinical approval before transfusion release.",
       evaluated_at: new Date().toLocaleDateString("en-IN", {
         day: "2-digit",
         month: "short",
@@ -416,6 +416,6 @@ export async function POST(req: Request) {
     });
   } catch (err: any) {
     console.error("Match API internal error:", err);
-    return NextResponse.json({ success: false, error: err.message || "Match execution failed" }, { status: 500 });
+    return Response.json({ success: false, error: err.message || "Match execution failed" }, { status: 500 });
   }
 }

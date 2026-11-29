@@ -51,6 +51,7 @@ export interface BloodRequestInput {
   hospital: string;
   hematologist?: string;
   antibodyHistory?: string[];
+  antibodyHistoryStatus?: "recorded" | "not_recorded";
   targetTransfusionDate?: string;
 }
 
@@ -133,6 +134,10 @@ export interface BloodRequestRecord {
   status: RequestStatus;
   input: BloodRequestInput;
   candidates: DonorCandidate[];
+  clinicalMatchingStatus?: { status: "READY" } | { status: "BLOCKED"; reason: "antibody_history_not_recorded" };
+  mlPrioritization?:
+    | { status: "APPLIED"; modelVersion: string }
+    | { status: "UNAVAILABLE"; reason: string };
   approvedCandidateIds: string[];
   requiredDonors: number;
   acceptedDonorsCount: number;

@@ -14,20 +14,40 @@ export function ChatWidget() {
   const [loading, setLoading] = useState(false)
   const [user, setUser] = useState<any>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
+  const generation = useRef(0)
+  const controller = useRef<AbortController | null>(null)
 
   useEffect(() => {
     async function fetchUser() {
+      const requestGeneration = ++generation.current;
       try {
-        const res = await fetch('/api/auth/me')
-        const data = await res.json()
+        const res = await fetch('/api/auth/me', { cache: 'no-store', credentials: 'same-origin' })
+        const data = res.ok ? await res.json() : null
+        if (requestGeneration !== generation.current) return;
         if (data.success && data.user) {
           setUser(data.user)
+        } else {
+          setUser(null)
         }
       } catch (err) {
-        console.error('Failed to fetch user session:', err)
+        if (requestGeneration === generation.current) setUser(null)
       }
     }
-    fetchUser()
+    const clear = () => {
+      generation.current += 1;
+      controller.current?.abort();
+      setMessages([]); setInput(''); setUser(null); setLoading(false); setOpen(false);
+    };
+    const refresh = () => { clear(); void fetchUser(); };
+    void fetchUser()
+    window.addEventListener('raksha:session-ending', clear)
+    window.addEventListener('raksha:account-change', refresh)
+    return () => {
+      generation.current += 1;
+      controller.current?.abort();
+      window.removeEventListener('raksha:session-ending', clear)
+      window.removeEventListener('raksha:account-change', refresh)
+    }
   }, [])
 
   useEffect(() => {
@@ -58,25 +78,30 @@ export function ChatWidget() {
     setMessages(updated)
     setInput('')
     setLoading(true)
+    const requestGeneration = generation.current
+    const requestController = new AbortController()
+    controller.current = requestController
     try {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           messages: updated,
-          userId: user?.id || undefined
-        })
+        }),
+        cache: 'no-store',
+        signal: requestController.signal
       })
       const data = await res.json()
+      if (requestGeneration !== generation.current) return
       if (data && data.success) {
         setMessages(prev => [...prev, { role: 'assistant', content: data.response || 'I am here to help.' }])
       } else {
         setMessages(prev => [...prev, { role: 'assistant', content: "Sorry, I couldn't process that — please try again." }])
       }
     } catch {
-      setMessages(prev => [...prev, { role: 'assistant', content: "Sorry, I couldn't process that — please try again." }])
+      if (requestGeneration === generation.current && !requestController.signal.aborted) setMessages(prev => [...prev, { role: 'assistant', content: "Sorry, I couldn't process that — please try again." }])
     } finally {
-      setLoading(false)
+      if (requestGeneration === generation.current) setLoading(false)
     }
   }
 

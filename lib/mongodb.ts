@@ -1,35 +1,301 @@
-import { MongoClient } from "mongodb";
+/**
+ * MongoDB connection handler.
+ *
+ * The in-memory adapter is an explicitly ephemeral development/read fallback
+ * and a test adapter. Application writes outside Node's test runner fail rather
+ * than being reported as durable when MongoDB is unavailable.
+ */
 
-const uri = process.env.MONGODB_URI || "mongodb://localhost:27017/raksha";
-const options = {};
-
-let client: MongoClient;
-let clientPromise: Promise<MongoClient>;
-
-declare global {
-  var _mongoClientPromise: Promise<MongoClient>;
-}
-
-if (process.env.NODE_ENV === "development") {
-  if (!global._mongoClientPromise) {
-    client = new MongoClient(uri, options);
-    global._mongoClientPromise = client.connect();
+function matchQuery(doc: any, query: any): boolean {
+  if (!query || Object.keys(query).length === 0) return true;
+  for (const [key, value] of Object.entries(query)) {
+    if (key === "$or" && Array.isArray(value)) {
+      if (!(value as any[]).some((subQuery) => matchQuery(doc, subQuery))) return false;
+      continue;
+    }
+    if (value && typeof value === "object" && (value as any).$regex) {
+      try {
+        if (!new RegExp((value as any).$regex).test(String(doc[key] || ""))) return false;
+      } catch {
+        return false;
+      }
+      continue;
+    }
+    if (doc[key] !== value) return false;
   }
-  clientPromise = global._mongoClientPromise;
-} else {
-  client = new MongoClient(uri, options);
-  clientPromise = client.connect();
+  return true;
 }
+
+const IS_NODE_TEST_RUNTIME = Boolean(process.env.NODE_TEST_CONTEXT);
+
+export class DatabasePersistenceUnavailableError extends Error {
+  constructor() {
+    super("Persistent database unavailable; a durable operation could not be confirmed.");
+    this.name = "DatabasePersistenceUnavailableError";
+  }
+}
+
+export class DatabaseConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DatabaseConfigurationError";
+  }
+}
+
+const DEFAULT_DATABASE_NAME = "raksha";
+const INVALID_DATABASE_NAME_CHARACTERS = /[\x00-\x1f\x7f/\\.$"*<>:|?]/;
+
+function validateDatabaseName(name: string, source: string): string {
+  if (!name || name.trim() !== name || INVALID_DATABASE_NAME_CHARACTERS.test(name) || Buffer.byteLength(name, "utf8") > 64) {
+    throw new DatabaseConfigurationError(`${source} must be a valid MongoDB database name.`);
+  }
+  return name;
+}
+
+function databaseNameFromUri(uri?: string): string | undefined {
+  if (!uri) return undefined;
+  const match = uri.match(/^mongodb(?:\+srv)?:\/\/[^/?#]+\/([^/?#]*)/i);
+  if (!match || !match[1]) return undefined;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    throw new DatabaseConfigurationError("MONGODB_URI contains an invalid database name.");
+  }
+}
+
+/** Resolve the effective database, rejecting conflicting explicit configuration. */
+export function resolveMongoDatabaseName(options: { uri?: string; databaseName?: string } = {}): string {
+  const uriName = databaseNameFromUri(options.uri);
+  if (options.databaseName !== undefined) {
+    const explicitName = validateDatabaseName(options.databaseName, "MONGODB_DB_NAME");
+    if (uriName !== undefined && uriName !== explicitName) {
+      throw new DatabaseConfigurationError("MONGODB_DB_NAME does not match the database name in MONGODB_URI.");
+    }
+    return explicitName;
+  }
+  if (uriName !== undefined) return validateDatabaseName(uriName, "MONGODB_URI database name");
+  return DEFAULT_DATABASE_NAME;
+}
+
+/** Select and verify the effective database handle used by the application. */
+export function selectMongoDatabase(client: { db: (name: string) => any }, options: { uri?: string; databaseName?: string } = {}) {
+  const expectedName = resolveMongoDatabaseName(options);
+  const db = client.db(expectedName);
+  if (db?.databaseName !== undefined && db.databaseName !== expectedName) {
+    throw new DatabaseConfigurationError("MongoDB driver selected a database different from the configured name.");
+  }
+  return db;
+}
+
+function wrapMongoOperations(target: any): any {
+  if (!target || typeof target !== "object") return target;
+  return new Proxy(target, {
+    get(object, property) {
+      const value = Reflect.get(object, property, object);
+      if (typeof value !== "function") return value;
+      return (...args: any[]) => {
+        try {
+          const result: any = Reflect.apply(value, object, args);
+          if (result && typeof result.then === "function") {
+            return result
+              .then((resolved: any) => {
+                if (resolved?.acknowledged === false) throw new DatabasePersistenceUnavailableError();
+                return resolved;
+              })
+              .catch(() => {
+                throw new DatabasePersistenceUnavailableError();
+              });
+          }
+          if (result && typeof result === "object" && !Array.isArray(result)) {
+            return wrapMongoOperations(result);
+          }
+          return result;
+        } catch {
+          throw new DatabasePersistenceUnavailableError();
+        }
+      };
+    }
+  });
+}
+
+class InMemoryCollection {
+  private docs: any[] = [];
+  readonly name: string;
+
+  constructor(name: string) {
+    this.name = name;
+  }
+
+  private ensureTestWrite(): void {
+    if (!IS_NODE_TEST_RUNTIME) throw new DatabasePersistenceUnavailableError();
+  }
+
+  async findOne(query: any = {}) {
+    const found = this.docs.find((doc) => matchQuery(doc, query));
+    return found ? JSON.parse(JSON.stringify(found)) : null;
+  }
+
+  find(query: any = {}) {
+    const matched = this.docs.filter((doc) => matchQuery(doc, query));
+    return {
+      toArray: async () => matched.map((doc) => JSON.parse(JSON.stringify(doc))),
+      sort: () => ({
+        toArray: async () => matched.map((doc) => JSON.parse(JSON.stringify(doc)))
+      })
+    };
+  }
+
+  async insertOne(doc: any) {
+    this.ensureTestWrite();
+    const clone = JSON.parse(JSON.stringify(doc));
+    if (!clone._id) clone._id = `doc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    this.docs.push(clone);
+    return { insertedId: clone._id, acknowledged: true };
+  }
+
+  async insertMany(docs: any[]) {
+    this.ensureTestWrite();
+    for (const doc of docs) await this.insertOne(doc);
+    return { acknowledged: true, insertedCount: docs.length };
+  }
+
+  async updateOne(filter: any, update: any, options: any = {}) {
+    this.ensureTestWrite();
+    const index = this.docs.findIndex((doc) => matchQuery(doc, filter));
+    if (index >= 0) {
+      if (update.$set) Object.assign(this.docs[index], update.$set);
+      return { matchedCount: 1, modifiedCount: 1, acknowledged: true };
+    }
+    if (options.upsert && (update.$setOnInsert || update.$set)) {
+      await this.insertOne({ ...filter, ...(update.$setOnInsert || update.$set) });
+      return { matchedCount: 0, upsertedCount: 1, acknowledged: true };
+    }
+    return { matchedCount: 0, modifiedCount: 0, acknowledged: true };
+  }
+
+  async countDocuments(query: any = {}) {
+    return this.docs.filter((doc) => matchQuery(doc, query)).length;
+  }
+
+  async deleteOne(filter: any = {}) {
+    this.ensureTestWrite();
+    const index = this.docs.findIndex((doc) => matchQuery(doc, filter));
+    if (index >= 0) {
+      this.docs.splice(index, 1);
+      return { acknowledged: true, deletedCount: 1 };
+    }
+    return { acknowledged: true, deletedCount: 0 };
+  }
+
+  async deleteMany(filter: any = {}) {
+    this.ensureTestWrite();
+    const initialLength = this.docs.length;
+    this.docs = this.docs.filter((doc) => !matchQuery(doc, filter));
+    return { acknowledged: true, deletedCount: initialLength - this.docs.length };
+  }
+}
+
+let isInMemory = false;
+let databasePersistenceMode: "mongodb" | "ephemeral" | "connecting" | "unavailable" = "connecting";
+let memoryDbInstance: any = null;
+
+function getMemoryDb() {
+  if (!memoryDbInstance) {
+    const collections = new Map<string, InMemoryCollection>();
+    memoryDbInstance = {
+      isInMemory: true,
+      persistenceMode: "ephemeral",
+      collection(name: string) {
+        if (!collections.has(name)) collections.set(name, new InMemoryCollection(name));
+        return collections.get(name);
+      },
+      listCollections: () => ({
+        toArray: async () => Array.from(collections.keys()).map((name) => ({ name }))
+      })
+    };
+  }
+  return memoryDbInstance;
+}
+
+const configuredUri = process.env.MONGODB_URI?.trim();
+const uri = configuredUri || "mongodb://localhost:27017/raksha";
+let clientPromise: Promise<any>;
+
+async function initClient() {
+  if (process.env.NODE_ENV === "production" && !configuredUri) {
+    databasePersistenceMode = "unavailable";
+    throw new DatabasePersistenceUnavailableError();
+  }
+  try {
+    const mongoModule = await import("mongodb");
+    const client = new mongoModule.MongoClient(uri);
+    const connection = await client.connect();
+    isInMemory = false;
+    databasePersistenceMode = "mongodb";
+    return connection;
+  } catch {
+    if (process.env.NODE_ENV === "production") {
+      databasePersistenceMode = "unavailable";
+      throw new DatabasePersistenceUnavailableError();
+    }
+    const explicitlyEnabledDevelopmentFallback =
+      process.env.ALLOW_IN_MEMORY_DB === "true";
+    if (!IS_NODE_TEST_RUNTIME && !explicitlyEnabledDevelopmentFallback) {
+      databasePersistenceMode = "unavailable";
+      throw new DatabasePersistenceUnavailableError();
+    }
+
+    isInMemory = true;
+    databasePersistenceMode = "ephemeral";
+    if (!IS_NODE_TEST_RUNTIME) {
+      console.warn("[Database] Explicit ephemeral in-memory mode enabled; data is not durable and writes are disabled.");
+    }
+    return { db: () => getMemoryDb() };
+  }
+}
+
+clientPromise = initClient();
 
 export default clientPromise;
 
+export function isUsingMemoryDb(): boolean {
+  return isInMemory;
+}
+
+export function getDatabasePersistenceMode(): "mongodb" | "ephemeral" | "connecting" | "unavailable" {
+  return databasePersistenceMode;
+}
+
 export async function getDb() {
-  const client = await clientPromise;
-  return client.db("raksha");
+  try {
+    const client = await clientPromise;
+    if (client && typeof client.db === "function") {
+      const db = selectMongoDatabase(client, {
+        uri: configuredUri,
+        databaseName: process.env.MONGODB_DB_NAME
+      });
+      db.isInMemory = isInMemory;
+      db.persistenceMode = isInMemory ? "ephemeral" : "mongodb";
+      if (process.env.NODE_ENV === "production" && db.isInMemory) {
+        throw new DatabasePersistenceUnavailableError();
+      }
+      return db.isInMemory ? db : wrapMongoOperations(db);
+    }
+  } catch (error) {
+    if (error instanceof DatabasePersistenceUnavailableError || error instanceof DatabaseConfigurationError) throw error;
+    throw new DatabasePersistenceUnavailableError();
+  }
+  throw new DatabasePersistenceUnavailableError();
+}
+
+/** Use for application writes that must survive process exit. */
+export async function getPersistentDb() {
+  const db = await getDb();
+  if (db.isInMemory && !IS_NODE_TEST_RUNTIME) throw new DatabasePersistenceUnavailableError();
+  return db;
 }
 
 export async function connectToDatabase() {
-  const client = await clientPromise;
-  const db = client.db("raksha");
-  return { client, db };
+  const db = await getDb();
+  return { client: null, db };
 }

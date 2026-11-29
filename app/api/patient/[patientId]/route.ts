@@ -1,38 +1,30 @@
-import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
+import { connectToDatabase } from "../../../../lib/mongodb.ts";
+import { authorizeRequest } from "../../../../lib/auth.ts";
 
 export async function GET(
-  req: NextRequest,
+  req: Request,
   { params }: { params: Promise<{ patientId: string }> }
 ) {
+  const auth = await authorizeRequest(req, ["patient", "coordinator"]);
+  const privateHeaders = { "Cache-Control": "private, no-store, max-age=0, must-revalidate", Pragma: "no-cache", Vary: "Cookie" };
+  if (auth.errorResponse) return Response.json({ success: false, error: auth.errorResponse.status === 403 ? "Forbidden" : "Authentication required" }, { status: auth.errorResponse.status, headers: privateHeaders });
   try {
     const { patientId } = await params;
     const decodedId = decodeURIComponent(patientId).trim();
+    if (auth.user.role === "patient" && decodedId !== auth.user.userId) {
+      return Response.json({ success: false, error: "Forbidden" }, { status: 403, headers: privateHeaders });
+    }
     const { db } = await connectToDatabase();
 
-    let patient = await db.collection("patients").findOne({
-      $or: [
-        { patientId: decodedId },
-        { requestId: decodedId }
-      ]
-    });
-
-    // Fallback: If query was by requestId, but it wasn't saved on patients document
-    if (!patient && decodedId.startsWith("REQ-")) {
-      const requestDoc = await db.collection("blood_requests").findOne({ requestId: decodedId });
-      if (requestDoc && requestDoc.patientId) {
-        patient = await db.collection("patients").findOne({ patientId: requestDoc.patientId });
-      }
-    }
+    const patient = await db.collection("patients").findOne({ patientId: decodedId });
 
     if (!patient) {
-      return NextResponse.json({ success: false, error: "Patient not found" }, { status: 404 });
+      return Response.json({ success: false, error: "Patient not found" }, { status: 404, headers: privateHeaders });
     }
 
     const { _id, ...cleanPatient } = patient;
-    return NextResponse.json({ success: true, patient: cleanPatient });
+    return Response.json({ success: true, patient: cleanPatient }, { headers: privateHeaders });
   } catch (err: any) {
-    console.error("API patient fetch failed:", err);
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+    return Response.json({ success: false, error: "Patient profile unavailable" }, { status: 500, headers: privateHeaders });
   }
 }

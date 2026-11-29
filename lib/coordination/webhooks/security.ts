@@ -262,10 +262,11 @@ export class WebhookDeduplicator {
   private cache: Map<string, { timestamp: number; requestId?: string; donorId?: string }> = new Map();
   private maxEntries: number = 5000;
   private ttlMs: number = 24 * 60 * 60 * 1000; // 24 hours
-  private filePath: string = path.join(process.cwd(), "data", "webhook_dedup.json");
+  private filePath: string;
+  private loadedFromDisk = false;
 
-  constructor() {
-    this.loadFromDisk();
+  constructor(options: { filePath?: string } = {}) {
+    this.filePath = options.filePath || path.join(process.cwd(), "data", "webhook_dedup.json");
   }
 
   private loadFromDisk(): void {
@@ -277,7 +278,9 @@ export class WebhookDeduplicator {
           this.cache.set(k, v as any);
         }
       }
-    } catch {}
+    } catch {
+      throw new Error("Unable to read persisted webhook deduplication state.");
+    }
   }
 
   private saveToDisk(): void {
@@ -288,7 +291,9 @@ export class WebhookDeduplicator {
       }
       const obj = Object.fromEntries(this.cache.entries());
       fs.writeFileSync(this.filePath, JSON.stringify(obj, null, 2), "utf-8");
-    } catch {}
+    } catch {
+      throw new Error("Unable to persist webhook deduplication state.");
+    }
   }
 
   /**
@@ -297,6 +302,10 @@ export class WebhookDeduplicator {
    */
   public isDuplicate(providerMessageId: string, metadata?: { requestId?: string; donorId?: string }): boolean {
     if (!providerMessageId) return false;
+    if (!this.loadedFromDisk) {
+      this.loadFromDisk();
+      this.loadedFromDisk = true;
+    }
     const now = Date.now();
 
     // Check if in cache
@@ -323,6 +332,7 @@ export class WebhookDeduplicator {
 
   public clear(): void {
     this.cache.clear();
+    this.loadedFromDisk = true;
     try {
       if (fs.existsSync(this.filePath)) {
         fs.unlinkSync(this.filePath);

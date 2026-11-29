@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react'
 import { RakshaLogo } from './logo'
 import { useLanguage, Language } from '@/context/LanguageContext'
+import { endCurrentSession } from '@/lib/client-session'
 
 const navLinks = [
   { key: 'nav.howItWorks', href: '/how-it-works' },
@@ -23,10 +24,19 @@ export function Navbar({ hideLinks = false }: { hideLinks?: boolean }) {
   const [user, setUser] = useState<any>(null)
 
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      const u = localStorage.getItem("raksha_user");
-      if (u) setUser(JSON.parse(u));
-    }
+    let active = true;
+    const load = async () => {
+      try {
+        const response = await fetch("/api/auth/me", { cache: "no-store", credentials: "same-origin" });
+        const data = response.ok ? await response.json() : null;
+        if (active) setUser(data?.success ? data.user : null);
+      } catch { if (active) setUser(null); }
+    };
+    const changed = () => { setUser(null); void load(); };
+    void load();
+    window.addEventListener("raksha:account-change", changed);
+    window.addEventListener("focus", changed);
+    return () => { active = false; window.removeEventListener("raksha:account-change", changed); window.removeEventListener("focus", changed); };
   }, [])
 
   const { lang: language, setLang: setLanguage, t } = useLanguage()
@@ -70,6 +80,17 @@ export function Navbar({ hideLinks = false }: { hideLinks?: boolean }) {
     window.addEventListener('scroll', handleScroll, { passive: true })
     return () => window.removeEventListener('scroll', handleScroll)
   }, [lastScrollY])
+
+  const handleSignOut = async () => {
+    setUser(null);
+    try {
+      const ended = await endCurrentSession();
+      window.location.replace("/signin");
+      if (!ended) console.error("Server session revocation could not be confirmed; authentication cookie was cleared.");
+    } catch {
+      window.location.replace("/signin");
+    }
+  };
 
   return (
     <nav
@@ -168,13 +189,16 @@ export function Navbar({ hideLinks = false }: { hideLinks?: boolean }) {
               ) : user ? (
                 <>
                   <span className="text-xs text-raksha-white/70 font-mono">
-                    {t('nav.loggedIn')} <strong className="text-raksha-teal">{user.role?.toUpperCase()}</strong>
+                    {t('nav.loggedIn')}{' '}
+                    <strong className="text-raksha-white font-semibold">
+                      {user.name || user.firstName || user.email || user.role?.toUpperCase()}
+                    </strong>
+                    {(user.name || user.firstName) && (
+                      <span className="text-raksha-teal ml-1">({user.role?.toUpperCase()})</span>
+                    )}
                   </span>
                   <button
-                    onClick={() => {
-                      localStorage.removeItem("raksha_user");
-                      window.location.href = "/signin";
-                    }}
+                    onClick={handleSignOut}
                     className="px-4 py-2 border border-raksha-crimson text-raksha-crimson text-xs font-semibold uppercase tracking-wider hover:bg-raksha-crimson hover:text-raksha-white transition-all cursor-pointer"
                   >
                     {t('nav.signOut')}
@@ -235,13 +259,16 @@ export function Navbar({ hideLinks = false }: { hideLinks?: boolean }) {
                 {user ? (
                   <>
                     <div className="text-xs text-center text-raksha-white/70 font-mono">
-                      {t('nav.loggedIn')} <strong className="text-raksha-teal">{user.role?.toUpperCase()}</strong>
+                      {t('nav.loggedIn')}{' '}
+                      <strong className="text-raksha-white font-semibold">
+                        {user.name || user.firstName || user.email || user.role?.toUpperCase()}
+                      </strong>
+                      {(user.name || user.firstName) && (
+                        <span className="text-raksha-teal ml-1">({user.role?.toUpperCase()})</span>
+                      )}
                     </div>
                     <button
-                      onClick={() => {
-                        localStorage.removeItem("raksha_user");
-                        window.location.href = "/signin";
-                      }}
+                      onClick={handleSignOut}
                       className="px-5 py-2.5 border border-raksha-crimson text-raksha-crimson text-sm font-semibold uppercase tracking-wider text-center cursor-pointer"
                     >
                       {t('nav.signOut')}

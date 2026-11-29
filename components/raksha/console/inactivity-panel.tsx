@@ -89,19 +89,8 @@ export function InactivityPanel({ inactiveUsers, onRefresh }: InactivityPanelPro
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({
-          donorId: u.name,
-          features: {
-            cycle_of_donations: 0.0,
-            frequency_in_days: 0.0,
-            registration_days: 366.0,
-            role: "missing",
-            blood_group: "O Positive",
-            gender: "Male",
-            donor_type: "Regular Donor",
-            eligibility_status: "eligible",
-          },
-        }),
+        body: JSON.stringify({ donorId: u.name }),
+        cache: "no-store",
       });
 
       const data = await response.json();

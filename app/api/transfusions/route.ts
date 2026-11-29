@@ -1,85 +1,36 @@
-import { NextRequest, NextResponse } from "next/server";
-import { getDb } from "@/lib/mongodb";
+import { authorizeRequest } from "../../../lib/auth.ts";
+import { getPersistentDb } from "../../../lib/mongodb.ts";
 
-export async function GET(req: NextRequest) {
-  try {
-    const { searchParams } = new URL(req.url);
-    const donorId = searchParams.get("donorId");
-
-    if (!donorId) {
-      return NextResponse.json(
-        { success: false, error: "donorId query parameter is required" },
-        { status: 400 }
-      );
-    }
-
-    const db = await getDb();
-
-    // Query transfusions by donorId or donor_id
-    const transfusions = await db.collection("transfusions").find({
-      $or: [
-        { donorId: donorId },
-        { donor_id: donorId }
-      ]
-    }).toArray();
-
-    let cleanTransfusions = transfusions.map(({ _id, ...rest }) => rest);
-
-    // Seed default transfusion records if database is empty
-    if (cleanAppointmentsCheck(cleanTransfusions)) {
-      const defaultTransfusions = [
-        {
-          transfusionId: "TX-001",
-          donorId: donorId,
-          patientId: "patient-1",
-          date: "2025-02-18",
-          hemoglobinBefore: 6.8,
-          hemoglobinAfter: 10.4,
-          units: 2,
-          outcome: "success",
-          hospitalName: "KEM Hospital, Mumbai",
-          createdAt: new Date().toISOString()
-        },
-        {
-          transfusionId: "TX-002",
-          donorId: donorId,
-          patientId: "patient-1",
-          date: "2024-11-22",
-          hemoglobinBefore: 7.1,
-          hemoglobinAfter: 10.2,
-          units: 2,
-          outcome: "success",
-          hospitalName: "KEM Hospital, Mumbai",
-          createdAt: new Date().toISOString()
-        },
-        {
-          transfusionId: "TX-003",
-          donorId: donorId,
-          patientId: "patient-2",
-          date: "2024-09-01",
-          hemoglobinBefore: 6.5,
-          hemoglobinAfter: 9.9,
-          units: 2,
-          outcome: "success",
-          hospitalName: "KIMS Hospital, Hyderabad",
-          createdAt: new Date().toISOString()
-        }
-      ];
-      await db.collection("transfusions").insertMany(defaultTransfusions);
-      cleanTransfusions = defaultTransfusions;
-    }
-
-    return NextResponse.json(cleanTransfusions);
-
-  } catch (err: any) {
-    console.error("Failed to fetch transfusions:", err);
-    return NextResponse.json(
-      { success: false, error: err.message || "Failed to fetch transfusions" },
-      { status: 500 }
-    );
-  }
+function privateJson(body: unknown, status = 200) {
+  return Response.json(body, { status, headers: { "Cache-Control": "private, no-store, max-age=0, must-revalidate", Pragma: "no-cache", Vary: "Cookie" } });
 }
 
-function cleanAppointmentsCheck(arr: any[]) {
-  return arr.length === 0;
+/** Donor-facing activity only. Patient clinical fields are never returned here. */
+export async function GET(request: Request) {
+  const auth = await authorizeRequest(request, ["donor", "coordinator"]);
+  if (auth.errorResponse) return privateJson({ success: false, error: "Authentication required" }, auth.errorResponse.status);
+  const requestedDonorId = new URL(request.url).searchParams.get("donorId");
+  if (auth.user.role === "donor" && requestedDonorId && requestedDonorId !== auth.user.userId) {
+    return privateJson({ success: false, error: "Forbidden" }, 403);
+  }
+  const donorId = auth.user.role === "donor" ? auth.user.userId : requestedDonorId;
+  if (!donorId) return privateJson({ success: false, error: "donorId query parameter is required" }, 400);
+
+  try {
+    const db = await getPersistentDb();
+    const records = await db.collection("transfusions").find({
+      $or: [{ donorId }, { donor_id: donorId }],
+    }).toArray();
+    const donorActivity = records.map((record: any) => ({
+      transfusionId: typeof record.transfusionId === "string" ? record.transfusionId : null,
+      date: typeof record.date === "string" ? record.date : null,
+      units: typeof record.units === "number" ? record.units : null,
+      outcome: typeof record.outcome === "string" ? record.outcome : null,
+      center: typeof record.center === "string" ? record.center : typeof record.hospitalName === "string" ? record.hospitalName : null,
+      recordedAt: typeof record.recordedAt === "string" ? record.recordedAt : typeof record.createdAt === "string" ? record.createdAt : null,
+    }));
+    return privateJson({ success: true, records: donorActivity });
+  } catch {
+    return privateJson({ success: false, error: "Transfusion activity is temporarily unavailable" }, 503);
+  }
 }

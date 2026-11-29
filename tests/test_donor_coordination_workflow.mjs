@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { afterEach, beforeEach } from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { CoordinationEngine } from "../lib/coordination/engine.ts";
 import { CoordinationStore } from "../lib/coordination/store.ts";
 import { MockNotificationProvider } from "../lib/coordination/notifications/mock-provider.ts";
@@ -16,7 +20,7 @@ const SYNTHETIC_DONORS = [
     lastName: "DonorOne",
     bloodType: "B+",
     city: "Hyderabad",
-    phone: "+919876543210",
+    phone: "+919876543215",
     hasConditions: "no",
     lastDonated: "2024-01-01", // > 90 days ago -> ACTIVE
     extendedAntigens: ["K-", "C+", "c+", "E-", "e+"]
@@ -67,8 +71,17 @@ const SYNTHETIC_DONORS = [
   }
 ];
 
+let testDataDir;
+beforeEach(() => {
+  testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "rakshai-donor-tests-"));
+});
+afterEach(() => {
+  if (testDataDir) fs.rmSync(testDataDir, { recursive: true, force: true });
+  testDataDir = undefined;
+});
+
 function createTestHarness() {
-  const store = new CoordinationStore();
+  const store = new CoordinationStore({ dataDir: testDataDir, useMongo: false });
   store.setDonors(SYNTHETIC_DONORS);
   const mockProvider = new MockNotificationProvider();
   const dispatcher = new NotificationDispatcher({
@@ -177,6 +190,22 @@ test("3. Deterministic matching generates compatible candidates and filters inel
   assert.ok(!candidateIds.includes("DNR-B-004-INELIGIBLE"), "Ineligible donor must be excluded");
   // Recent donor (<90 days) must be excluded
   assert.ok(!candidateIds.includes("DNR-B-005-RECENT"), "Recent donor must be excluded (<90 days)");
+});
+
+test("newly registered donor with unknown eligibility data is not treated as a match", async () => {
+  const { engine, store } = createTestHarness();
+  const unmeasuredDonor = {
+    donorId: "SYNTH-DONOR-UNKNOWN-ATTRIBUTES",
+    firstName: "Synthetic", lastName: "Unmeasured", bloodType: "O+", city: "Hyderabad",
+    phone: "+919000000093", hasConditions: null, lastDonated: null, extendedAntigens: null,
+  };
+  store.setDonors([...SYNTHETIC_DONORS, unmeasuredDonor]);
+  const request = await engine.createRequest({
+    patientId: "SYNTH-PATIENT-UNKNOWN-DATA", patientName: "Synthetic Patient", bloodGroup: "O+",
+    city: "Hyderabad", hospital: "Synthetic Hospital", antibodyHistory: ["Kell"],
+  }, patientActor);
+  const result = await engine.generateMatches(request.requestId, coordinatorActor);
+  assert.equal(result.candidates.some((candidate) => candidate.donorId === unmeasuredDonor.donorId), false);
 });
 
 test("4. Non-coordinator actor cannot approve candidates (coordinator-in-the-loop guard)", async () => {
@@ -302,7 +331,7 @@ test("9. Duplicate notification prevention and idempotency enforcement", async (
 });
 
 test("10. Notification retry policy executes on transient gateway failure and succeeds", async () => {
-  const store = new CoordinationStore();
+  const store = new CoordinationStore({ dataDir: testDataDir, useMongo: false });
   store.setDonors(SYNTHETIC_DONORS);
   const mockProvider = new MockNotificationProvider();
   mockProvider.failNextN = 2; // Fail first 2 attempts, succeed on 3rd
@@ -435,8 +464,8 @@ test("15. Audit trail completeness and donor PII masking in notification logs", 
 
   // Verify masked destination in notification record (never raw phone number)
   const notif = dispatched.notifications[0];
-  assert.equal(notif.destinationMasked, maskPhoneNumber("+919876543210"));
-  assert.notEqual(notif.destinationMasked, "+919876543210");
+  assert.equal(notif.destinationMasked, maskPhoneNumber("+919876543215"));
+  assert.notEqual(notif.destinationMasked, "+919876543215");
   assert.ok(notif.destinationMasked.includes("***"));
 
   // Verify every transition has a full audit event

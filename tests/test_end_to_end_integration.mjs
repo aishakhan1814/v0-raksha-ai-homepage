@@ -2,8 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { signJWT, JWT_SECRET } from "../lib/auth.ts";
 import { POST } from "../app/api/ml/predict-donor/route.ts";
+import { getDb } from "../lib/mongodb.ts";
 
 const SYNTHETIC_ML_KEY = "test-rakshai-ml-key-12345";
+// The tests below exercise an already configured remote service through mocked fetch.
+// The reserved example.test hostname is never contacted because each upstream call is mocked.
+process.env.FASTAPI_BACKEND_URL = "https://ml-api.example.test";
+let syntheticDonorSequence = 0;
+async function createPersistedSyntheticDonor() {
+  const donorId = `SYNTH-ML-${Date.now()}-${++syntheticDonorSequence}`;
+  const db = await getDb();
+  await db.collection("donors").insertOne({ donorId, donationCount: 3, cycle_of_donations: 90, frequency_in_days: 60,
+    registrationDate: "2025-01-02", role: "donor", bloodType: "O+", gender: "Male", donorType: "regular", eligibility_status: "eligible", hasConditions: "no" });
+  return donorId;
+}
 
 // Mock fetch helper to simulate FastAPI ML service responses
 function createMockFetch(status = 200, data = {}) {
@@ -32,10 +44,10 @@ function createMockFetch(status = 200, data = {}) {
     }
 
     // Role must be missing representation, never invented
-    assert.equal(body.role, "missing");
+    assert.equal(body.role, "donor");
 
     // Frequency must be 0.0 when no multi-donation history exists, never 90
-    assert.notEqual(body.frequency_in_days, 90.0, "Forbidden frequency=90 fallback detected");
+    assert.equal(body.frequency_in_days, 60, "Measured synthetic frequency should be forwarded");
 
     return {
       ok: status >= 200 && status < 300,
@@ -74,6 +86,7 @@ test("2. Non-coordinator request (donor/patient) returns 403 Forbidden", async (
 });
 
 test("3. Missing server ML API key fails closed with 503", async () => {
+  const donorId = await createPersistedSyntheticDonor();
   const coordToken = signJWT({ userId: "c-1", role: "coordinator" }, JWT_SECRET);
   const originalKey = process.env.RAKSHAI_ML_API_KEY;
   delete process.env.RAKSHAI_ML_API_KEY;
@@ -85,17 +98,7 @@ test("3. Missing server ML API key fails closed with 503", async () => {
         "Content-Type": "application/json",
         Authorization: `Bearer ${coordToken}`,
       },
-      body: JSON.stringify({
-        features: {
-          cycle_of_donations: 0,
-          frequency_in_days: 0,
-          registration_days: 100,
-          blood_group: "O+",
-          gender: "Male",
-          donor_type: "Regular Donor",
-          eligibility_status: "eligible",
-        },
-      }),
+      body: JSON.stringify({ donorId }),
     });
     const res = await POST(req);
     assert.equal(res.status, 503);
@@ -107,6 +110,7 @@ test("3. Missing server ML API key fails closed with 503", async () => {
 });
 
 test("4. Successful prediction forwarding with valid coordinator auth and feature contract", async () => {
+  const donorId = await createPersistedSyntheticDonor();
   const coordToken = signJWT({ userId: "c-1", role: "coordinator" }, JWT_SECRET);
   process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_ML_KEY;
 
@@ -125,18 +129,7 @@ test("4. Successful prediction forwarding with valid coordinator auth and featur
         "Content-Type": "application/json",
         Authorization: `Bearer ${coordToken}`,
       },
-      body: JSON.stringify({
-        features: {
-          cycle_of_donations: 0.0,
-          frequency_in_days: 0.0,
-          registration_days: 720.0,
-          role: "missing",
-          blood_group: "O Positive",
-          gender: "Male",
-          donor_type: "Regular Donor",
-          eligibility_status: "eligible",
-        },
-      }),
+      body: JSON.stringify({ donorId }),
     });
 
     const res = await POST(req);
@@ -159,6 +152,7 @@ test("4. Successful prediction forwarding with valid coordinator auth and featur
 });
 
 test("5. Upstream FastAPI 503 unavailable handled gracefully", async () => {
+  const donorId = await createPersistedSyntheticDonor();
   const coordToken = signJWT({ userId: "c-1", role: "coordinator" }, JWT_SECRET);
   process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_ML_KEY;
 
@@ -174,18 +168,7 @@ test("5. Upstream FastAPI 503 unavailable handled gracefully", async () => {
         "Content-Type": "application/json",
         Authorization: `Bearer ${coordToken}`,
       },
-      body: JSON.stringify({
-        features: {
-          cycle_of_donations: 1.0,
-          frequency_in_days: 0.0,
-          registration_days: 100.0,
-          role: "missing",
-          blood_group: "A+",
-          gender: "Female",
-          donor_type: "One-Time Donor",
-          eligibility_status: "eligible",
-        },
-      }),
+      body: JSON.stringify({ donorId }),
     });
 
     const res = await POST(req);
@@ -198,6 +181,7 @@ test("5. Upstream FastAPI 503 unavailable handled gracefully", async () => {
 });
 
 test("6. Upstream FastAPI 422 validation error forwarded with details", async () => {
+  const donorId = await createPersistedSyntheticDonor();
   const coordToken = signJWT({ userId: "c-1", role: "coordinator" }, JWT_SECRET);
   process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_ML_KEY;
 
@@ -213,17 +197,7 @@ test("6. Upstream FastAPI 422 validation error forwarded with details", async ()
         "Content-Type": "application/json",
         Authorization: `Bearer ${coordToken}`,
       },
-      body: JSON.stringify({
-        features: {
-          cycle_of_donations: 0,
-          frequency_in_days: 0,
-          registration_days: 50,
-          blood_group: "B+",
-          gender: "Male",
-          donor_type: "Regular Donor",
-          eligibility_status: "eligible",
-        },
-      }),
+      body: JSON.stringify({ donorId }),
     });
 
     const res = await POST(req);
@@ -236,6 +210,7 @@ test("6. Upstream FastAPI 422 validation error forwarded with details", async ()
 });
 
 test("7. Upstream timeout after 5000ms returns 503 with timeout code", async () => {
+  const donorId = await createPersistedSyntheticDonor();
   const coordToken = signJWT({ userId: "c-1", role: "coordinator" }, JWT_SECRET);
   process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_ML_KEY;
 
@@ -253,17 +228,7 @@ test("7. Upstream timeout after 5000ms returns 503 with timeout code", async () 
         "Content-Type": "application/json",
         Authorization: `Bearer ${coordToken}`,
       },
-      body: JSON.stringify({
-        features: {
-          cycle_of_donations: 0,
-          frequency_in_days: 0,
-          registration_days: 50,
-          blood_group: "B+",
-          gender: "Male",
-          donor_type: "Regular Donor",
-          eligibility_status: "eligible",
-        },
-      }),
+      body: JSON.stringify({ donorId }),
     });
 
     const res = await POST(req);

@@ -1,4 +1,4 @@
-const { MongoClient } = require("mongodb");
+﻿const { MongoClient } = require("mongodb");
 const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
@@ -135,7 +135,7 @@ function parseCSVLine(line) {
 }
 
 async function run() {
-  console.log("Connecting to MongoDB at:", MONGODB_URI);
+  console.log("Connecting to configured MongoDB endpoint.");
   const client = new MongoClient(MONGODB_URI);
   
   try {
@@ -332,3 +332,4 @@ async function run() {
 }
 
 run();
+

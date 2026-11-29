@@ -1,11 +1,8 @@
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
-import { cookies } from "next/headers";
-import jwt from "jsonwebtoken";
 import Anthropic from "@anthropic-ai/sdk";
 import { ObjectId } from "mongodb";
-
-const JWT_SECRET = process.env.JWT_SECRET || "super_secret_rakshaai_jwt_key";
+import { getRequestAuthToken, verifyAuth } from "../../../lib/auth.ts";
 
 // Helper to safely parse MongoDB ObjectId
 function safeObjectId(id: string): ObjectId | undefined {
@@ -270,7 +267,7 @@ async function getUserContextString(profile: any) {
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const { messages, userId: bodyUserId } = body;
+    const { messages } = body;
 
     if (!messages || !Array.isArray(messages) || messages.length === 0) {
       return NextResponse.json(
@@ -279,25 +276,15 @@ export async function POST(request: Request) {
       );
     }
 
-    // Determine user email and ID from token
-    const cookieStore = await cookies();
-    const token = cookieStore.get("raksha_token")?.value;
-    let userEmail = "guest";
-    let tokenUserId = "";
-    
-    if (token) {
-      try {
-        const decoded = jwt.verify(token, JWT_SECRET) as any;
-        userEmail = decoded.email || "guest";
-        tokenUserId = decoded.userId || "";
-      } catch (e) {
-        // ignore invalid token
-      }
-    }
+    const session = await verifyAuth(request);
+    const suppliedToken = getRequestAuthToken(request);
+    if (suppliedToken && !session.authenticated) return Response.json({ success: false, error: "Authentication required" }, { status: 401 });
+    const userEmail = session.user?.email || "guest";
+    const tokenUserId = session.user?.userId || "";
 
     // Load user profile and construct context
     let profile: any = null;
-    const searchId = bodyUserId || tokenUserId;
+    const searchId = tokenUserId;
     const db = await getDb();
     
     if (searchId) {
@@ -492,7 +479,7 @@ ${userContext}`;
 
     // Fallback: If Anthropic key is missing or failed, use Gemini fallback with local mocking
     if (!reply) {
-      const geminiKey = process.env.GEMINI_API_KEY || process.env.NEXT_PUBLIC_GEMINI_API_KEY;
+      const geminiKey = process.env.GEMINI_API_KEY;
       if (geminiKey) {
         try {
           const { GoogleGenerativeAI } = require("@google/generative-ai");
@@ -529,21 +516,28 @@ ${userContext}`;
       
       // Inject some mock database replies to suggestions if user is logged in
       const q = lastMsgText.toLowerCase().trim();
-      const userId = profile?.donorId || profile?.patientId || "RKD-O-POS-DEMO";
+      const userId = profile?.donorId || profile?.patientId;
       
       if (q.includes("eligible")) {
-        const elig = await getUserEligibility(userId);
-        reply = `${elig.message} ${profile ? `As a ${profile.role}, we calculate your eligibility based on your last donation date of ${profile.lastDonated || "Never"}.` : ""}`;
+        if (!profile || !userId) reply = "Sign in to view account-specific eligibility information.";
+        else {
+          const elig = await getUserEligibility(userId);
+          reply = elig.message || "Eligibility information is unavailable.";
+        }
       } else if (q.includes("availability")) {
-        if (q.includes("update") || q.includes("change") || q.includes("set")) {
+        if (!profile || !userId) reply = "Sign in to view or update account-specific availability.";
+        else if (q.includes("update") || q.includes("change") || q.includes("set")) {
           const res = await updateAvailability(userId, "weekends", "2 weeks");
           reply = `I have updated your availability status to "weekends" for the next 2 weeks. ${res.message}`;
         } else {
-          reply = `Your current availability settings are: ${profile?.availability ? JSON.stringify(profile.availability) : "['weekdays', 'weekends']"}. You can ask me to update it anytime.`;
+          reply = profile.availability ? `Your recorded availability settings are: ${JSON.stringify(profile.availability)}.` : "Your availability is not recorded.";
         }
       } else if (q.includes("score") || q.includes("ai")) {
-        const score = await getAIMatchScore(userId);
-        reply = `${score.message} The AI score ranks you higher in voluntary matching pools based on donation history and reliability.`;
+        if (!profile || !userId) reply = "Sign in to view account-specific prediction information.";
+        else {
+          const score = await getAIMatchScore(userId);
+          reply = score.message || "Prediction information is unavailable.";
+        }
       } else if (q.includes("matching") || q.includes("how does donor matching work")) {
         reply = "Our donor matching uses a machine learning model to score compatibility. It pairs donors and patients based on blood types, minor antigen profiles (like Kell), distance, and donor reliability to reduce alloimmunization risks.";
       } else {

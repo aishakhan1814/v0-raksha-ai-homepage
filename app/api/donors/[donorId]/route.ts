@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
+import type { Document, WithId } from "mongodb";
 
 export async function GET(
   req: NextRequest,
@@ -34,8 +35,8 @@ export async function GET(
         ]
       }).toArray();
       
-      transfusions = dbTransfusions.map(({ _id, ...rest }) => rest) || [];
-      transfusions.sort((a, b) => new Date(b.date || b.createdAt || 0).getTime() - new Date(a.date || a.createdAt || 0).getTime());
+      transfusions = dbTransfusions.map(({ _id, ...rest }: WithId<Document>) => rest) || [];
+      transfusions.sort((a: Document, b: Document) => new Date(b.date || b.createdAt || 0).getTime() - new Date(a.date || a.createdAt || 0).getTime());
     } catch (e) {
       console.warn("MongoDB transfusions retrieval failed, continuing with empty history:", e);
     }

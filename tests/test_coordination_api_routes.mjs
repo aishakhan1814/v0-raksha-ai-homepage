@@ -1,5 +1,9 @@
 import test from "node:test";
+import { afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { signJWT, JWT_SECRET } from "../lib/auth.ts";
 import { POST as createRequestPost, GET as listRequestsGet } from "../app/api/coordination/requests/route.ts";
 import { GET as getRequestDetails } from "../app/api/coordination/requests/[requestId]/route.ts";
@@ -10,7 +14,24 @@ import { POST as respondDonorPost } from "../app/api/coordination/requests/[requ
 import { POST as escalateRequestPost } from "../app/api/coordination/requests/[requestId]/escalate/route.ts";
 import { POST as completeRequestPost } from "../app/api/coordination/requests/[requestId]/complete/route.ts";
 import { POST as cancelRequestPost } from "../app/api/coordination/requests/[requestId]/cancel/route.ts";
-import { getCoordinationEngine } from "../lib/coordination/engine.ts";
+import { CoordinationEngine, getCoordinationEngine, setCoordinationEngineForTesting } from "../lib/coordination/engine.ts";
+import { CoordinationStore } from "../lib/coordination/store.ts";
+
+let testDataDir;
+beforeEach(() => {
+  testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "rakshai-coordination-api-tests-"));
+  setCoordinationEngineForTesting(new CoordinationEngine(new CoordinationStore({ dataDir: testDataDir })));
+  getCoordinationEngine().getStore().setDonors([{
+    donorId: "SYNTH-DONOR-COORD-API", firstName: "Synthetic", lastName: "Donor", phone: "+919000000091",
+    bloodType: "O+", city: "Hyderabad", hasConditions: "no", lastDonated: "2025-01-01",
+    extendedAntigens: [], donationCount: 1, availability: ["available"]
+  }]);
+});
+afterEach(() => {
+  setCoordinationEngineForTesting(null);
+  if (testDataDir) fs.rmSync(testDataDir, { recursive: true, force: true });
+  testDataDir = undefined;
+});
 
 async function createCookie(role = "coordinator", userId = "coord-01", email = "coord@raksha.ai") {
   const token = await signJWT({ userId, role, email }, JWT_SECRET, 3600);
@@ -84,6 +105,8 @@ test("API 3. Coordinator matches and reviews request; non-coordinator rejected w
   assert.equal(matchRes.status, 200);
   const matchData = await matchRes.json();
   assert.equal(matchData.request.status, "PENDING_COORDINATOR_REVIEW");
+  assert.deepEqual(matchData.request.mlPrioritization, { status: "UNAVAILABLE", reason: "features_missing" });
+  assert.match(matchData.message, /deterministic order was retained/i);
 
   // Non-coordinator (donor role) attempts review -> 403 Forbidden
   const donorReviewReq = new Request(`http://localhost:3000/api/coordination/requests/${requestId}/review`, {

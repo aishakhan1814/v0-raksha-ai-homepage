@@ -74,6 +74,10 @@ export interface DonorCandidate {
   isSimulated?: boolean;
 }
 
+export type MLPrioritization =
+  | { status: "APPLIED"; modelVersion: string }
+  | { status: "UNAVAILABLE"; reason: string };
+
 export interface InboundWebhookRecord {
   id: string;
   timestamp: string;
@@ -136,6 +140,8 @@ export interface BloodRequestRecord {
     targetTransfusionDate?: string;
   };
   candidates: DonorCandidate[];
+  mlPrioritization?: MLPrioritization;
+  clinicalMatchingStatus?: { status: "READY" } | { status: "BLOCKED"; reason: "antibody_history_not_recorded" };
   approvedCandidateIds: string[];
   requiredDonors: number;
   acceptedDonorsCount: number;
@@ -392,7 +398,14 @@ export default function CoordinationDashboard() {
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        showNotification(`Matched ${data.candidatesCount} compatible donor candidates`);
+        const matchingStatus = data.request?.mlPrioritization;
+        const clinicalBlock = data.request?.clinicalMatchingStatus?.status === "BLOCKED";
+        const prioritizationMessage = clinicalBlock
+          ? " Clinical antibody history is not recorded; no automated candidates were generated pending coordinator review."
+          : matchingStatus?.status === "APPLIED"
+          ? ` Retrospective engagement ordering applied (model ${matchingStatus.modelVersion}); clinical rules remain authoritative.`
+          : ` ML prioritization unavailable (${matchingStatus?.reason || "not reported"}); deterministic order retained.`;
+        showNotification(`Matched ${data.request?.candidates?.length ?? 0} compatible donor candidates.${prioritizationMessage}`);
         await fetchRequestDetails(selectedRequest.requestId);
         await fetchRequests();
       } else {
@@ -1208,6 +1221,14 @@ export default function CoordinationDashboard() {
                     Masked Contact Info · ABO & Phenotype Compatible
                   </span>
                 </div>
+
+                <p role="status" className="text-[11px] text-raksha-muted">
+                  {selectedRequest.clinicalMatchingStatus?.status === "BLOCKED"
+                    ? "Automated matching is unavailable because patient antibody history is not recorded. Coordinator review is required."
+                    : selectedRequest.mlPrioritization?.status === "APPLIED"
+                    ? `Engagement ordering used retrospective model ${selectedRequest.mlPrioritization.modelVersion} after deterministic safeguards. It does not determine clinical eligibility.`
+                    : `ML prioritization unavailable (${selectedRequest.mlPrioritization?.reason || "not run for this candidate set"}); deterministic candidate order is retained.`}
+                </p>
 
                 {selectedRequest.candidates.length === 0 ? (
                   <div className="p-8 text-center text-raksha-muted space-y-2">

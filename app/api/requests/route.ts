@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
+import type { Document, WithId } from "mongodb";
 
 export async function GET(req: NextRequest) {
   try {
@@ -24,7 +25,7 @@ export async function GET(req: NextRequest) {
     }).toArray();
 
     // Clean MongoDB _ids
-    const cleanRequests = requests.map(({ _id, ...rest }) => rest);
+    const cleanRequests = requests.map(({ _id, ...rest }: WithId<Document>) => rest);
 
     return NextResponse.json({
       success: true,

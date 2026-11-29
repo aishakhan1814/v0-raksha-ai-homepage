@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { ShieldAlert, LogOut, LayoutDashboard } from "lucide-react";
+import { clearPrivateClientState, endCurrentSession } from "../../lib/client-session";
 
 interface AuthGateProps {
   children: React.ReactNode;
@@ -15,74 +16,128 @@ const PUBLIC_ROUTES = [
   "/forgot-password",
 ];
 
+function dashboardForRole(role: string): string {
+  if (role === "coordinator") return "/console";
+  if (role === "donor") return "/dashboard/donor";
+  if (role === "patient") return "/dashboard/patient";
+  return "/signin";
+}
+
 export default function AuthGate({ children }: AuthGateProps) {
   const pathname = usePathname();
   const router = useRouter();
   
   const [loading, setLoading] = useState(true);
+  const [user, setUser] = useState<{ id: string; email: string; role: string; name: string } | null>(null);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [userRole, setUserRole] = useState<string | null>(null);
+  const userRole = user?.role || null;
   const [isAuthorized, setIsAuthorized] = useState(true);
+  const identityRef = useRef<string | null>(null);
+  const checkGeneration = useRef(0);
 
-  useEffect(() => {
-    function checkAuth() {
-      if (typeof window === "undefined") return;
-
-      const userStr = localStorage.getItem("raksha_user");
-      const user = userStr ? JSON.parse(userStr) : null;
-      
-      const isPublic = PUBLIC_ROUTES.includes(pathname);
-
-      if (!user) {
+  const checkSession = useCallback(async (forceBoundary = false) => {
+    const generation = ++checkGeneration.current;
+    try {
+      const response = await fetch("/api/auth/me", { cache: "no-store", credentials: "same-origin" });
+      const data = response.ok ? await response.json() : null;
+      if (generation !== checkGeneration.current) return;
+      const nextUser = data?.success ? data.user : null;
+      const nextIdentity = nextUser ? `${nextUser.role}:${nextUser.id}` : null;
+      if (forceBoundary || (identityRef.current !== null && identityRef.current !== nextIdentity)) {
+        clearPrivateClientState();
         setIsAuthenticated(false);
-        setUserRole(null);
-        
-        if (!isPublic) {
-          // Redirect to signin if accessing protected page
-          router.replace("/signin");
+        setUser(null);
+        setLoading(true);
+        if (!nextIdentity && !PUBLIC_ROUTES.includes(pathname)) {
+          window.location.replace("/signin");
           return;
         }
-        setIsAuthorized(true);
-        setLoading(false);
+        if (nextIdentity && identityRef.current && nextIdentity !== identityRef.current) {
+          const target = dashboardForRole(nextUser.role);
+          if (pathname.startsWith("/dashboard/") || pathname.startsWith("/console")) {
+            window.location.replace(target);
+            return;
+          }
+        }
+      }
+      identityRef.current = nextIdentity;
+      setUser(nextUser);
+      setIsAuthenticated(Boolean(nextUser));
+      if (!nextUser) clearPrivateClientState();
+      if (!nextUser && !PUBLIC_ROUTES.includes(pathname)) {
+        window.location.replace("/signin");
         return;
       }
-
-      setIsAuthenticated(true);
-      const role = user.role || "donor";
-      setUserRole(role);
-
-      // Check authorization based on path and role
-      let authorized = true;
-
-      if (pathname.startsWith("/console")) {
-        // Console requires coordinator or admin role
-        authorized = role === "coordinator" || role === "admin";
-      } else if (pathname.startsWith("/patient/search")) {
-        // Patient search requires coordinator, admin or patient role
-        authorized = role === "coordinator" || role === "admin" || role === "patient";
-      } else if (pathname.startsWith("/donor/profile")) {
-        // Donor profile details require coordinator or admin
-        authorized = role === "coordinator" || role === "admin";
-      } else if (pathname.startsWith("/dashboard/donor")) {
-        authorized = role === "donor";
-      } else if (pathname.startsWith("/dashboard/patient")) {
-        authorized = role === "patient";
+      if (nextUser) {
+        let authorized = true;
+        if (pathname.startsWith("/console")) authorized = nextUser.role === "coordinator";
+        else if (pathname.startsWith("/admin")) authorized = nextUser.role === "coordinator";
+        else if (pathname.startsWith("/patient/search")) authorized = ["coordinator", "patient"].includes(nextUser.role);
+        else if (pathname.startsWith("/donor/profile")) authorized = nextUser.role === "coordinator";
+        else if (pathname.startsWith("/dashboard/donor")) authorized = nextUser.role === "donor";
+        else if (pathname.startsWith("/dashboard/patient")) authorized = nextUser.role === "patient";
+        setIsAuthorized(authorized);
+        if (!authorized && (pathname.startsWith("/console") || pathname.startsWith("/dashboard/"))) {
+          const target = dashboardForRole(nextUser.role);
+          window.location.replace(target);
+          return;
+        }
+      } else {
+        setIsAuthorized(true);
       }
-
-      setIsAuthorized(authorized);
       setLoading(false);
+    } catch {
+      if (generation !== checkGeneration.current) return;
+      setUser(null);
+      setIsAuthenticated(false);
+      clearPrivateClientState();
+      if (!PUBLIC_ROUTES.includes(pathname)) window.location.replace("/signin");
+      else setLoading(false);
     }
+  }, [pathname]);
 
-    checkAuth();
-  }, [pathname, router]);
+  useEffect(() => {
+    setLoading(true);
+    void checkSession();
+    const accountChanged = () => { setLoading(true); void checkSession(true); };
+    const sessionEnding = () => { checkGeneration.current += 1; clearPrivateClientState(); setUser(null); setIsAuthenticated(false); setLoading(true); };
+    const storageChanged = (event: StorageEvent) => { if (event.key === "raksha_session_signal") accountChanged(); };
+    const onFocus = () => { void checkSession(); };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) { clearPrivateClientState(); window.location.reload(); }
+      else { document.documentElement.style.visibility = ""; void checkSession(); }
+    };
+    const onPageHide = () => {
+      checkGeneration.current += 1;
+      clearPrivateClientState();
+      document.documentElement.style.visibility = "hidden";
+    };
+    window.addEventListener("raksha:account-change", accountChanged);
+    window.addEventListener("raksha:session-ending", sessionEnding);
+    window.addEventListener("storage", storageChanged);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("pagehide", onPageHide);
+    const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("raksha-session") : null;
+    channel?.addEventListener("message", accountChanged);
+    return () => {
+      checkGeneration.current += 1;
+      window.removeEventListener("raksha:account-change", accountChanged);
+      window.removeEventListener("raksha:session-ending", sessionEnding);
+      window.removeEventListener("storage", storageChanged);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("pagehide", onPageHide);
+      channel?.close();
+    };
+  }, [checkSession]);
 
   // Handle Logout action
-  const handleSignOut = () => {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("raksha_user");
-      // Redirect to signin
-      window.location.href = "/signin";
-    }
+  const handleSignOut = async () => {
+    setLoading(true);
+    const ended = await endCurrentSession().catch(() => false);
+    if (ended) window.location.replace("/signin");
+    else { setLoading(false); window.alert("Sign out could not be confirmed. Please retry when the connection is restored."); }
   };
 
   // Resolve path to go to correct dashboard based on role
@@ -129,7 +184,7 @@ export default function AuthGate({ children }: AuthGateProps) {
             </p>
 
             <div style={styles.userMeta}>
-              <div>Authenticated Email: <strong style={{ color: "#FAF9F7" }}>{typeof window !== "undefined" ? JSON.parse(localStorage.getItem("raksha_user") || "{}").email : ""}</strong></div>
+              <div>Authenticated Email: <strong style={{ color: "#FAF9F7" }}>{user?.email || ""}</strong></div>
               <div style={{ marginTop: "4px" }}>Assigned Role: <strong style={{ color: "#C0152A", textTransform: "uppercase" }}>{userRole}</strong></div>
             </div>
 

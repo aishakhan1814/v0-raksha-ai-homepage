@@ -2,26 +2,35 @@
 
 import { useState, useEffect, useRef } from "react";
 import { useLanguage, Language } from "@/context/LanguageContext";
+import { endCurrentSession } from "@/lib/client-session";
 import {
   XAxis, YAxis, CartesianGrid, Tooltip,
-  ReferenceLine, ResponsiveContainer, Area, AreaChart,
+  ResponsiveContainer, Area, AreaChart,
 } from "recharts";
 
-// ── FONTS ─────────────────────────────────────────────────────────────────────
+// â”€â”€ FONTS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 const FONT_URL =
   "https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,600;1,700&family=DM+Sans:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap";
 
-// ── TYPES ─────────────────────────────────────────────────────────────────────
+// â”€â”€ TYPES â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 interface CountdownTime { d: number; h: number; m: number; s: number; }
-interface HealthPoint { month: string; hb: number | null; trans: boolean; }
-interface HistoryRecord { id: number; date: string; unit: number; hbBefore: number; hbAfter: number; donor: string; reaction: boolean; center: string; }
+interface HealthPoint { month: string; hb: number | null; }
+interface HistoryRecord {
+  id: string; date: string | null; units: number | null; hemoglobinBefore: number | null;
+  hemoglobinAfter: number | null; donorId: string | null; reaction: boolean | null;
+  center: string | null; source: string; verified: boolean;
+}
+interface HemoglobinMeasurement {
+  id: string; value: number | null; measurementDate: string | null; recordedAt: string | null;
+  source: "patient_self_reported" | "legacy_source_unknown"; verification: "verified" | "unverified";
+}
 interface Donor {
   id: number;
   initials: string;
   name: string;
   blood: string;
-  reliability: number;
-  donations: number;
+  reliability: number | null;
+  donations: number | null;
   status: string;
   primary: boolean;
   city: string;
@@ -39,23 +48,7 @@ interface CalendarEvent { type: "confirmed" | "outreach" | "unconfirmed" | "past
 interface NavItem { id: string; label: string; icon: string; }
 interface StatCard { label: string; value: string | number; unit: string; color: string; note: string; }
 
-// ── HELPERS ───────────────────────────────────────────────────────────────────
-function useCountUp(target: number, duration = 1600, trigger = true): number {
-  const [val, setVal] = useState(0);
-  useEffect(() => {
-    if (!trigger) return;
-    let start: number | null = null;
-    const step = (ts: number) => {
-      if (!start) start = ts;
-      const p = Math.min((ts - start) / duration, 1);
-      setVal(+(p * target).toFixed(1));
-      if (p < 1) requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
-  }, [target, duration, trigger]);
-  return val;
-}
-
+// â”€â”€ HELPERS â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function useCountdown(targetDate: string): CountdownTime {
   const [t, setT] = useState<CountdownTime>({ d: 0, h: 0, m: 0, s: 0 });
   useEffect(() => {
@@ -78,49 +71,19 @@ function useCountdown(targetDate: string): CountdownTime {
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
-// ── MOCK DATA ─────────────────────────────────────────────────────────────────
-const PATIENT = { id: "", name: "Loading...", age: 0, blood: "", family: "Loading...", hospital: "", city: "", coordinator: "", gender: "" };
-const NEXT_TRANSFUSION = "2026-06-15T09:00:00";
-
-const HEALTH_DATA: HealthPoint[] = [
-  { month: "Oct", hb: 7.2, trans: true }, { month: "Nov", hb: 10.8, trans: false },
-  { month: "Dec", hb: 7.8, trans: true }, { month: "Jan", hb: 11.1, trans: false },
-  { month: "Feb", hb: 7.4, trans: true }, { month: "Mar", hb: 10.4, trans: false },
-  { month: "Apr", hb: 7.6, trans: true }, { month: "May", hb: 10.4, trans: false },
-  { month: "Jun (est)", hb: null, trans: false },
-];
-
-const HISTORY: HistoryRecord[] = [
-  { id: 1, date: "Apr 18, 2026", unit: 2, hbBefore: 7.6, hbAfter: 10.8, donor: "Ramesh R.", reaction: false, center: "Rainbow TC" },
-  { id: 2, date: "Feb 10, 2026", unit: 2, hbBefore: 7.4, hbAfter: 10.4, donor: "Ramesh R.", reaction: false, center: "Rainbow TC" },
-  { id: 3, date: "Dec 12, 2025", unit: 2, hbBefore: 7.8, hbAfter: 11.1, donor: "Suresh K.", reaction: false, center: "KIMS Hospital" },
-  { id: 4, date: "Oct 5, 2025", unit: 2, hbBefore: 7.2, hbAfter: 10.8, donor: "Ramesh R.", reaction: false, center: "Rainbow TC" },
-  { id: 5, date: "Aug 1, 2025", unit: 2, hbBefore: 7.9, hbAfter: 11.3, donor: "Anita M.", reaction: false, center: "Niloufer Hospital" },
-];
-
-const DONORS: Donor[] = [
-  { id: 1, initials: "RR", name: "Ramesh R.", blood: "O+", reliability: 97, donations: 18, status: "Confirmed", primary: true, city: "Hyderabad" },
-  { id: 2, initials: "SK", name: "Suresh K.", blood: "B+", reliability: 84, donations: 11, status: "Standby", primary: false, city: "Hyderabad" },
-  { id: 3, initials: "AM", name: "Anita M.", blood: "O+", reliability: 78, donations: 7, status: "Outreach", primary: false, city: "Secunderabad" },
-];
-
-const CALENDAR_EVENTS: Record<string, CalendarEvent> = {
-  "2026-06-15": { type: "confirmed", label: "Transfusion" },
-  "2026-06-08": { type: "outreach", label: "Outreach" },
-  "2026-05-18": { type: "past", label: "Past" },
-  "2026-06-22": { type: "unconfirmed", label: "Window" },
-};
+// â”€â”€ MOCK DATA â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+const PATIENT = { id: "", name: "", age: null as number | null, blood: "", family: "", hospital: "", city: "", coordinator: "", gender: "" };
 
 const NAV: NavItem[] = [
-  { id: "home", label: "Overview", icon: "⊞" },
-  { id: "calendar", label: "Calendar", icon: "◈" },
-  { id: "donors", label: "Eligible Donors", icon: "◉" },
-  { id: "history", label: "History", icon: "▤" },
-  { id: "tracker", label: "Health Tracker", icon: "◆" },
-  { id: "passport", label: "Transfusion Passport", icon: "🪪" },
+  { id: "home", label: "Overview", icon: "âŠž" },
+  { id: "calendar", label: "Calendar", icon: "â—ˆ" },
+  { id: "donors", label: "Eligible Donors", icon: "â—‰" },
+  { id: "history", label: "History", icon: "â–¤" },
+  { id: "tracker", label: "Health Tracker", icon: "â—†" },
+  { id: "passport", label: "Transfusion Passport", icon: "ðŸªª" },
 ];
 
-// ── LOGO ──────────────────────────────────────────────────────────────────────
+// â”€â”€ LOGO â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function Logo() {
   return (
     <a href="/" style={{ display: "flex", alignItems: "center", gap: 10, textDecoration: "none", cursor: "pointer" }}>
@@ -138,35 +101,29 @@ function Logo() {
   );
 }
 
-// ── EMERGENCY MODAL ───────────────────────────────────────────────────────────
+// â”€â”€ EMERGENCY MODAL â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function EmergencyModal({ patient, donors, onClose }: { patient: typeof PATIENT; donors: Donor[]; onClose: () => void }) {
   const [sent, setSent] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
   const handleSend = async () => {
     setLoading(true);
     try {
-      const primaryDonor = donors[0];
-      if (primaryDonor) {
-        await fetch("/api/request-donor", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            donorId: primaryDonor.id ? String(primaryDonor.id) : "1",
-            donorName: primaryDonor.name || "Ramesh R.",
-            patientBloodGroup: patient.blood,
-            patientCity: patient.city,
-            diagnosis: "Thalassemia Major",
-            urgency: "CRITICAL SOS"
-          })
-        });
+      const res = await fetch("/api/request-donor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ patientId: patient.id })
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "Emergency request could not be submitted");
       }
+      setSent(true);
+      setError("");
     } catch (e) {
-      console.error("SOS Alert dispatch failed:", e);
+      setError(e instanceof Error ? e.message : "Emergency request could not be submitted");
     } finally {
       setLoading(false);
-      setSent(true);
     }
   };
   return (
@@ -174,7 +131,8 @@ function EmergencyModal({ patient, donors, onClose }: { patient: typeof PATIENT;
       <div style={{ background: "#111827", border: "1px solid #C0152A", borderRadius: 12, padding: 32, maxWidth: 480, width: "100%" }}>
         {!sent ? (
           <>
-            <div style={{ fontSize: 32, marginBottom: 12 }}>🆘</div>
+            {error && <p role="alert" style={{ color: "#FCA5A5", marginBottom: 12 }}>{error}</p>}
+            <div style={{ fontSize: 32, marginBottom: 12 }}>ðŸ†˜</div>
             <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 26, fontWeight: 700, color: "#FAF9F7", marginBottom: 8 }}>Confirm Emergency Request</div>
             <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#9CA3AF", marginBottom: 8, lineHeight: 1.6 }}>
               This will immediately alert your coordinator <strong style={{ color: "#FAF9F7" }}>{patient.coordinator}</strong>, all confirmed donors in {patient.name}'s circle, and the nearest compatible blood bank.
@@ -186,7 +144,7 @@ function EmergencyModal({ patient, donors, onClose }: { patient: typeof PATIENT;
             </div>
             <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
               <button onClick={handleSend} disabled={loading} style={{ flex: 1, background: "#C0152A", color: "#fff", border: "none", padding: "13px 20px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, cursor: "pointer", borderRadius: 0 }}>
-                {loading ? "Sending Alert…" : "CONFIRM — TRIGGER NOW"}
+                {loading ? "Sending Alertâ€¦" : "CONFIRM â€” TRIGGER NOW"}
               </button>
               <button onClick={onClose} style={{ background: "transparent", color: "#9CA3AF", border: "1px solid #6B7280", padding: "13px 20px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, cursor: "pointer", borderRadius: 0 }}>
                 Cancel
@@ -195,7 +153,7 @@ function EmergencyModal({ patient, donors, onClose }: { patient: typeof PATIENT;
           </>
         ) : (
           <div style={{ textAlign: "center", padding: "16px 0" }}>
-            <div style={{ fontSize: 48, marginBottom: 16 }}>✅</div>
+            <div style={{ fontSize: 48, marginBottom: 16 }}>âœ…</div>
             <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 26, fontWeight: 700, color: "#2CA8A0", marginBottom: 8 }}>Emergency Alert Sent</div>
             <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#9CA3AF", lineHeight: 1.7 }}>
               {patient.coordinator} has been notified.<br />
@@ -209,7 +167,7 @@ function EmergencyModal({ patient, donors, onClose }: { patient: typeof PATIENT;
   );
 }
 
-// ── RELIABILITY BAR ───────────────────────────────────────────────────────────
+// â”€â”€ RELIABILITY BAR â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function ReliabilityBar({ value }: { value: number }) {
   const [w, setW] = useState(0);
   useEffect(() => { const t = setTimeout(() => setW(value), 400); return () => clearTimeout(t); }, [value]);
@@ -220,7 +178,7 @@ function ReliabilityBar({ value }: { value: number }) {
   );
 }
 
-// ── EMERGENCY STRIP ───────────────────────────────────────────────────────────
+// â”€â”€ EMERGENCY STRIP â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function EmergencyStrip({ patient, onTrigger }: { patient: typeof PATIENT; onTrigger: () => void }) {
   return (
     <div style={{ background: "rgba(192,21,42,0.12)", border: "1px solid #C0152A", borderRadius: 10, padding: "20px 24px", marginTop: 32 }}>
@@ -230,22 +188,19 @@ function EmergencyStrip({ patient, onTrigger }: { patient: typeof PATIENT; onTri
           <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#FAF9F7" }}>Is {patient.name}'s hemoglobin critically low or you have an urgent need?</div>
         </div>
         <button onClick={onTrigger} style={{ background: "#C0152A", color: "#fff", border: "none", padding: "12px 24px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 700, cursor: "pointer", borderRadius: 0, display: "flex", alignItems: "center", gap: 8, letterSpacing: "0.5px" }}>
-          🆘 TRIGGER EMERGENCY REQUEST
+          ðŸ†˜ TRIGGER EMERGENCY REQUEST
         </button>
       </div>
     </div>
   );
 }
 
-// ── PANEL 1 — HOME ────────────────────────────────────────────────────────────
+// â”€â”€ PANEL 1 â€” HOME â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function PanelHome({ patient, countdown, nextTransfusion, onEmergency }: { patient: any; countdown: CountdownTime; nextTransfusion: string; onEmergency: () => void }) {
-  const hb = useCountUp(10.4, 1800);
-  const days = useCountUp(23, 1400);
-
   const stats: StatCard[] = [
-    { label: "Hemoglobin", value: hb.toFixed(1), unit: "g/dL", color: "#2CA8A0", note: "Within safe range" },
-    { label: "Days Since Last", value: Math.floor(days), unit: "days", color: "#D4A847", note: "Window approaching" },
-    { label: "Window Opens", value: "Jun 8", unit: "", color: "#2CA8A0", note: "Outreach triggered" },
+    { label: "Hemoglobin", value: "Unavailable", unit: "", color: "#2CA8A0", note: "No verified measurement available" },
+    { label: "Days Since Last", value: "Unavailable", unit: "", color: "#D4A847", note: "No persisted transfusion record" },
+    { label: "Window Opens", value: "Unavailable", unit: "", color: "#2CA8A0", note: "No schedule recorded" },
   ];
 
   return (
@@ -254,7 +209,7 @@ function PanelHome({ patient, countdown, nextTransfusion, onEmergency }: { patie
         <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#C0152A", letterSpacing: "1.8px", textTransform: "uppercase", marginBottom: 8 }}>Family Dashboard</div>
         <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 34, fontWeight: 700, color: "#FAF9F7", lineHeight: 1.2 }}>
           Good morning, {patient.family}.<br />
-          <span style={{ color: "#9CA3AF", fontSize: 24, fontStyle: "italic" }}>{patient.name} is in safe hands today.</span>
+          <span style={{ color: "#9CA3AF", fontSize: 24, fontStyle: "italic" }}>Patient coordination overview</span>
         </div>
       </div>
 
@@ -263,18 +218,14 @@ function PanelHome({ patient, countdown, nextTransfusion, onEmergency }: { patie
           <div>
             <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#2CA8A0", letterSpacing: "1.5px", textTransform: "uppercase", marginBottom: 8 }}>Next Transfusion</div>
             <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 26, fontWeight: 700, color: "#FAF9F7" }}>
-              {new Date(nextTransfusion).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })} · {new Date(nextTransfusion).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}
+              {nextTransfusion ? new Date(nextTransfusion).toLocaleString() : "No scheduled appointment"}
             </div>
-            <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#9CA3AF", marginTop: 4 }}>{patient.hospital} · {patient.city}</div>
-            <div style={{ display: "flex", gap: 10, marginTop: 12, flexWrap: "wrap" }}>
-              <span style={{ background: "#2CA8A0", color: "#fff", padding: "4px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 600 }}>CONFIRMED ✓</span>
-              <span style={{ color: "#2CA8A0", fontFamily: "'DM Sans', sans-serif", fontWeight: 300, fontSize: 12 }}>Backup donor also confirmed</span>
-            </div>
+            <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#9CA3AF", marginTop: 4 }}>{patient.hospital} Â· {patient.city}</div>
           </div>
           <div>
             <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10, color: "#6B7280", letterSpacing: "1.2px", textTransform: "uppercase", marginBottom: 6, textAlign: "right" }}>Countdown</div>
             <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 20, color: "#D4A847", letterSpacing: 2, textAlign: "right" }}>
-              {pad(countdown.d)}d {pad(countdown.h)}h {pad(countdown.m)}m {pad(countdown.s)}s
+              {nextTransfusion ? `${pad(countdown.d)}d ${pad(countdown.h)}h ${pad(countdown.m)}m ${pad(countdown.s)}s` : "Unavailable"}
             </div>
           </div>
         </div>
@@ -292,9 +243,7 @@ function PanelHome({ patient, countdown, nextTransfusion, onEmergency }: { patie
 
       <div style={{ background: "#111827", borderLeft: "2px solid #2CA8A0", borderRadius: "0 12px 12px 0", padding: "16px 20px" }}>
         <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10, color: "#2CA8A0", letterSpacing: "1.3px", textTransform: "uppercase", marginBottom: 6 }}>AI Insight</div>
-        <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 18, fontWeight: 600, color: "#FAF9F7", fontStyle: "italic" }}>
-          "{patient.name}'s hemoglobin trend is stable. Average post-transfusion peak: <span style={{ color: "#2CA8A0" }}>10.9 g/dL</span>. Next expected drop to threshold in ~<span style={{ color: "#D4A847" }}>22–25 days</span>."
-        </div>
+        <div style={{ fontFamily: "'DM Sans', sans-serif", color: "#9CA3AF" }}>Clinical trend insights are unavailable until verified measurements are recorded.</div>
       </div>
 
       <EmergencyStrip patient={patient} onTrigger={onEmergency} />
@@ -302,19 +251,19 @@ function PanelHome({ patient, countdown, nextTransfusion, onEmergency }: { patie
   );
 }
 
-// ── PANEL 2 — CALENDAR ────────────────────────────────────────────────────────
+// â”€â”€ PANEL 2 â€” CALENDAR â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 interface SelectedDay extends CalendarEvent { day: number; }
 
 function PanelCalendar({ patient, onEmergency }: { patient: typeof PATIENT; onEmergency: () => void }) {
   const [selectedDay, setSelectedDay] = useState<SelectedDay | null>(null);
   const today = new Date();
-  const year = 2026, month = 5;
+  const year = today.getFullYear(), month = today.getMonth();
   const firstDay = new Date(year, month, 1).getDay();
   const daysInMonth = new Date(year, month + 1, 0).getDate();
 
   const getEvent = (day: number): CalendarEvent | null => {
     const key = `${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-    return CALENDAR_EVENTS[key] ?? null;
+    return null;
   };
 
   const eventStyles: Record<CalendarEvent["type"], { bg: string; color: string }> = {
@@ -379,7 +328,7 @@ function PanelCalendar({ patient, onEmergency }: { patient: typeof PATIENT; onEm
                 {selectedDay.type === "unconfirmed" && "Donation window. Donor confirmation pending."}
               </div>
             </div>
-            <button onClick={() => setSelectedDay(null)} style={{ background: "transparent", border: "none", color: "#6B7280", cursor: "pointer", fontSize: 18 }}>✕</button>
+            <button onClick={() => setSelectedDay(null)} style={{ background: "transparent", border: "none", color: "#6B7280", cursor: "pointer", fontSize: 18 }}>âœ•</button>
           </div>
         </div>
       )}
@@ -387,7 +336,7 @@ function PanelCalendar({ patient, onEmergency }: { patient: typeof PATIENT; onEm
   );
 }
 
-// ── PANEL 3 — DONOR CIRCLE ────────────────────────────────────────────────────
+// â”€â”€ PANEL 3 â€” DONOR CIRCLE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function PanelDonors({ patient, donors, onEmergency, onOpenChat }: { patient: typeof PATIENT; donors: Donor[]; onEmergency: () => void; onOpenChat: () => void }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
@@ -408,7 +357,7 @@ function PanelDonors({ patient, donors, onEmergency, onOpenChat }: { patient: ty
                 <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 600, color: "#FAF9F7" }}>{d.name}</div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <span style={{ padding: "2px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 10, fontWeight: 600, letterSpacing: "0.8px", background: d.eligible === false ? "rgba(107,114,128,0.15)" : (d.primary ? "rgba(44,168,160,0.15)" : "rgba(212,168,71,0.15)"), color: d.eligible === false ? "#6B7280" : (d.primary ? "#2CA8A0" : "#D4A847"), border: `1px solid ${d.eligible === false ? "#6B7280" : (d.primary ? "#2CA8A0" : "#D4A847")}` }}>
-                    {d.eligible === false ? "DEFERRED" : (d.primary ? "PRIMARY" : "BACKUP")}
+                    {d.eligible === false ? "DEFERRED" : "CANDIDATE"}
                   </span>
                   {d.matchScore !== undefined && (
                     <span style={{ padding: "2px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 10, fontWeight: 600, letterSpacing: "0.8px", background: "rgba(44,168,160,0.1)", color: "#2CA8A0", border: "1px solid rgba(44,168,160,0.4)" }}>
@@ -417,7 +366,7 @@ function PanelDonors({ patient, donors, onEmergency, onOpenChat }: { patient: ty
                   )}
                 </div>
               </div>
-              <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#9CA3AF" }}>{d.blood} · {d.city} · {d.donations} donations total</div>
+              <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#9CA3AF" }}>{d.blood} Â· {d.city} Â· {d.donations} donations total</div>
               
               {/* Score Breakdown container if matchScore exists */}
               {d.matchScore !== undefined && d.scoreBreakdown && (
@@ -431,7 +380,7 @@ function PanelDonors({ patient, donors, onEmergency, onOpenChat }: { patient: ty
                   </div>
                   {d.eligible === false && (
                     <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#C0152A", marginTop: 6, fontWeight: 600 }}>
-                      ⚠️ Safety deferral: Donor has not met the mandatory 90-day donation interval.
+                      âš ï¸ Safety deferral: Donor has not met the mandatory 90-day donation interval.
                     </div>
                   )}
                 </div>
@@ -441,15 +390,15 @@ function PanelDonors({ patient, donors, onEmergency, onOpenChat }: { patient: ty
                 <div style={{ marginTop: 12 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 5 }}>
                     <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#6B7280" }}>Reliability</span>
-                    <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "#2CA8A0" }}>{d.reliability}%</span>
+                    <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "#9CA3AF" }}>{d.reliability == null ? "No verified reliability score" : `${d.reliability}%`}</span>
                   </div>
-                  <ReliabilityBar value={d.reliability} />
+                  {d.reliability != null && <ReliabilityBar value={d.reliability} />}
                 </div>
               )}
             </div>
             <div style={{ textAlign: "right" }}>
               <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: d.eligible === false ? "#6B7280" : (d.status === "Confirmed" ? "#2CA8A0" : d.status === "Standby" ? "#D4A847" : "#9CA3AF") }}>
-                {d.eligible === false ? "Deferred" : (d.status === "Confirmed" ? "✓ " + d.status : d.status)}
+                {d.eligible === false ? "Deferred" : (d.status === "Confirmed" ? "âœ“ " + d.status : d.status)}
               </span>
             </div>
           </div>
@@ -458,7 +407,7 @@ function PanelDonors({ patient, donors, onEmergency, onOpenChat }: { patient: ty
 
       <div style={{ display: "flex", gap: 12 }}>
         <button onClick={onOpenChat} style={{ background: "transparent", color: "#2CA8A0", border: "1px solid #2CA8A0", padding: "10px 22px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, cursor: "pointer", borderRadius: 0 }}>
-          Message Coordinator →
+          Message Coordinator â†’
         </button>
       </div>
       <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 300, color: "#6B7280", fontStyle: "italic", lineHeight: 1.7 }}>
@@ -468,14 +417,16 @@ function PanelDonors({ patient, donors, onEmergency, onOpenChat }: { patient: ty
   );
 }
 
-// ── PANEL 4 — HISTORY ─────────────────────────────────────────────────────────
-function PanelHistory({ patient, history, onEmergency }: { patient: typeof PATIENT; history: HistoryRecord[]; onEmergency: () => void }) {
+// â”€â”€ PANEL 4 â€” HISTORY â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+function PanelHistory({ history, hemoglobinHistory, historyState }: { history: HistoryRecord[]; hemoglobinHistory: HemoglobinMeasurement[]; historyState: "loading" | "empty" | "records" | "unavailable" }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
       <div>
         <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#C0152A", letterSpacing: "1.8px", textTransform: "uppercase", marginBottom: 8 }}>Medical Records</div>
         <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 32, fontWeight: 700, color: "#FAF9F7" }}>Transfusion History</div>
       </div>
+      {historyState === "unavailable" && <p role="alert" style={{ color: "#FCA5A5" }}>History is unavailable right now. Please retry later.</p>}
+      {historyState === "loading" && <p style={{ color: "#9CA3AF" }}>Loading persisted history…</p>}
       <div style={{ overflowX: "auto" }}>
         <table style={{ width: "100%", borderCollapse: "collapse", fontFamily: "'DM Sans', sans-serif", fontSize: 13 }}>
           <thead>
@@ -486,22 +437,32 @@ function PanelHistory({ patient, history, onEmergency }: { patient: typeof PATIE
             </tr>
           </thead>
           <tbody>
+            {history.length === 0 && historyState === "empty" && <tr><td colSpan={7} style={{ padding: 24, color: "#9CA3AF", textAlign: "center" }}>No persisted transfusion records are available.</td></tr>}
             {history.map((r, i) => (
               <tr key={r.id} style={{ background: i % 2 === 0 ? "#111827" : "#0F1A2E" }}>
-                <td style={{ padding: "12px 14px", color: "#FAF9F7", fontFamily: "'JetBrains Mono', monospace", fontSize: 12, whiteSpace: "nowrap" }}>{r.date}</td>
-                <td style={{ padding: "12px 14px", color: "#9CA3AF", textAlign: "center" }}>{r.unit}</td>
-                <td style={{ padding: "12px 14px", color: "#C0152A", fontFamily: "'JetBrains Mono', monospace", fontWeight: 500 }}>{r.hbBefore}</td>
-                <td style={{ padding: "12px 14px", color: "#2CA8A0", fontFamily: "'JetBrains Mono', monospace", fontWeight: 500 }}>{r.hbAfter}</td>
-                <td style={{ padding: "12px 14px", color: "#9CA3AF" }}>{r.donor}</td>
+                <td style={{ padding: "12px 14px", color: "#FAF9F7", fontFamily: "'JetBrains Mono', monospace", fontSize: 12, whiteSpace: "nowrap" }}>{r.date && Number.isFinite(Date.parse(r.date)) ? new Date(r.date).toLocaleDateString() : "Not recorded"}</td>
+                <td style={{ padding: "12px 14px", color: "#9CA3AF", textAlign: "center" }}>{r.units ?? "Not recorded"}</td>
+                <td style={{ padding: "12px 14px", color: "#C0152A", fontFamily: "'JetBrains Mono', monospace", fontWeight: 500 }}>{r.hemoglobinBefore ?? "Not recorded"}</td>
+                <td style={{ padding: "12px 14px", color: "#2CA8A0", fontFamily: "'JetBrains Mono', monospace", fontWeight: 500 }}>{r.hemoglobinAfter ?? "Not recorded"}</td>
+                <td style={{ padding: "12px 14px", color: "#9CA3AF" }}>{r.donorId || "Not recorded"}</td>
                 <td style={{ padding: "12px 14px" }}>
-                  {r.reaction ? <span style={{ color: "#C0152A", fontSize: 11 }}>⚠ Reaction</span> : <span style={{ color: "#1A7A4A", fontSize: 11 }}>✓ None</span>}
+                  {r.reaction === true ? <span style={{ color: "#C0152A", fontSize: 11 }}>Reaction reported</span> : r.reaction === false ? <span style={{ color: "#9CA3AF", fontSize: 11 }}>No reaction reported</span> : <span style={{ color: "#9CA3AF", fontSize: 11 }}>Not recorded</span>}
                 </td>
-                <td style={{ padding: "12px 14px", color: "#6B7280", fontSize: 12 }}>{r.center}</td>
+                <td style={{ padding: "12px 14px", color: "#6B7280", fontSize: 12 }}>{r.center || "Not recorded"}</td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+      <section aria-label="Hemoglobin measurements" style={{ background: "#111827", border: "1px solid #1e293b", padding: 16 }}>
+        <h3 style={{ color: "#FAF9F7", marginBottom: 8 }}>Hemoglobin measurements</h3>
+        {historyState === "empty" && <p style={{ color: "#9CA3AF" }}>No persisted hemoglobin measurements are available.</p>}
+        {hemoglobinHistory.map((measurement) => (
+          <p key={measurement.id} style={{ color: "#9CA3AF", marginTop: 6 }}>
+            {measurement.value ?? "Value not recorded"} {measurement.value === null ? "" : "g/dL"} · {measurement.measurementDate && Number.isFinite(Date.parse(measurement.measurementDate)) ? new Date(measurement.measurementDate).toLocaleDateString() : "Measurement date not recorded"} · {measurement.source === "patient_self_reported" ? "Patient-reported; not clinically verified" : "Legacy source unknown; unverified"}
+          </p>
+        ))}
+      </section>
       <div>
         <button
           onClick={() => window.print()}
@@ -509,14 +470,14 @@ function PanelHistory({ patient, history, onEmergency }: { patient: typeof PATIE
           onMouseEnter={e => { (e.currentTarget as HTMLButtonElement).style.background = "#C0152A"; (e.currentTarget as HTMLButtonElement).style.color = "#fff"; }}
           onMouseLeave={e => { (e.currentTarget as HTMLButtonElement).style.background = "transparent"; (e.currentTarget as HTMLButtonElement).style.color = "#C0152A"; }}
         >
-          Export for Doctor →
+          Export for Doctor â†’
         </button>
       </div>
     </div>
   );
 }
 
-// ── PANEL 5 — HEALTH TRACKER ──────────────────────────────────────────────────
+// â”€â”€ PANEL 5 â€” HEALTH TRACKER â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 interface TooltipProps { active?: boolean; payload?: Array<{ value: number }>; label?: string; }
 
 function CustomTooltip({ active, payload, label }: TooltipProps) {
@@ -525,8 +486,7 @@ function CustomTooltip({ active, payload, label }: TooltipProps) {
   return (
     <div style={{ background: "#111827", border: "1px solid #1e293b", borderRadius: 8, padding: "10px 14px" }}>
       <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12, color: "#6B7280", marginBottom: 4 }}>{label}</div>
-      <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 16, color: v < 8 ? "#C0152A" : "#2CA8A0" }}>{v ? `${v} g/dL` : "—"}</div>
-      {v < 8 && <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10, color: "#C0152A", marginTop: 4 }}>⚠ Below safe threshold</div>}
+      <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 16, color: "#9CA3AF" }}>{v ?? "Unavailable"}{v !== null ? " g/dL" : ""}</div>
     </div>
   );
 }
@@ -535,186 +495,73 @@ interface DotProps { cx?: number; cy?: number; payload?: HealthPoint; }
 
 function CustomDot({ cx, cy, payload }: DotProps) {
   if (!payload || payload.hb === null || cx === undefined || cy === undefined) return null;
-  const isLow = (payload.hb ?? 0) < 8;
-  return <circle cx={cx} cy={cy} r={isLow ? 6 : 4} fill={isLow ? "#C0152A" : "#2CA8A0"} stroke="#0D0D0D" strokeWidth={2} />;
+  return <circle cx={cx} cy={cy} r={4} fill="#2CA8A0" stroke="#0D0D0D" strokeWidth={2} />;
 }
 
-function PanelTracker({ patient, healthData, onEmergency }: { patient: typeof PATIENT; healthData: HealthPoint[]; onEmergency: () => void }) {
-  const peakPoints = healthData.filter(d => !d.trans && d.hb !== null);
-  const troughPoints = healthData.filter(d => d.trans && d.hb !== null);
-  const avgPeak = peakPoints.length > 0 ? (peakPoints.reduce((acc, d) => acc + (d.hb || 0), 0) / peakPoints.length).toFixed(1) : "10.9";
-  const avgTrough = troughPoints.length > 0 ? (troughPoints.reduce((acc, d) => acc + (d.hb || 0), 0) / troughPoints.length).toFixed(1) : "7.6";
-  const totalTrans = troughPoints.length || 9;
-
-  const trackerStats = [
-    { label: "Avg Peak Hb", value: avgPeak, unit: "g/dL", color: "#2CA8A0" },
-    { label: "Avg Trough Hb", value: avgTrough, unit: "g/dL", color: "#C0152A" },
-    { label: "Avg Cycle", value: "52", unit: "days", color: "#D4A847" },
-    { label: "Total Transfusions", value: String(totalTrans), unit: "", color: "#FAF9F7" },
-  ];
+function PanelTracker({ healthData, transfusionCount, historyState }: { healthData: HealthPoint[]; transfusionCount: number; historyState: "loading" | "empty" | "records" | "unavailable" }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
       <div>
-        <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#C0152A", letterSpacing: "1.8px", textTransform: "uppercase", marginBottom: 8 }}>AI Health Monitoring</div>
+        <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#C0152A", letterSpacing: "1.8px", textTransform: "uppercase", marginBottom: 8 }}>Recorded Measurements</div>
         <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 32, fontWeight: 700, color: "#FAF9F7" }}>Health Tracker</div>
-        <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#6B7280", marginTop: 4 }}>{patient.name}'s hemoglobin trend over the last 9 months.</div>
+        <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#6B7280", marginTop: 4 }}>Only persisted measurements are shown. No clinical interpretation is provided.</div>
       </div>
-
-      <div style={{ background: "#111827", borderRadius: 12, padding: "24px 16px 16px" }}>
-        <ResponsiveContainer width="100%" height={280}>
-          <AreaChart data={healthData} margin={{ top: 10, right: 20, left: 0, bottom: 0 }}>
-            <defs>
-              <linearGradient id="hbGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="5%" stopColor="#2CA8A0" stopOpacity={0.25} />
-                <stop offset="95%" stopColor="#2CA8A0" stopOpacity={0} />
-              </linearGradient>
-            </defs>
-            <CartesianGrid stroke="rgba(255,255,255,0.05)" vertical={false} />
-            <XAxis dataKey="month" tick={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10, fill: "#6B7280" }} axisLine={false} tickLine={false} />
-            <YAxis domain={[5, 13]} tick={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10, fill: "#6B7280" }} axisLine={false} tickLine={false} />
-            <Tooltip content={<CustomTooltip />} />
-            <ReferenceLine y={9.5} stroke="#1A7A4A" strokeDasharray="5 4" strokeWidth={1.5} label={{ value: "Safe min 9.5", fill: "#1A7A4A", fontSize: 10, fontFamily: "'DM Sans', sans-serif" }} />
-            <ReferenceLine y={7.0} stroke="#C0152A" strokeDasharray="5 4" strokeWidth={1.5} label={{ value: "Emergency 7.0", fill: "#C0152A", fontSize: 10, fontFamily: "'DM Sans', sans-serif" }} />
-            <Area type="monotone" dataKey="hb" stroke="#2CA8A0" strokeWidth={2.5} fill="url(#hbGrad)" dot={<CustomDot />} connectNulls={false} />
-          </AreaChart>
-        </ResponsiveContainer>
-      </div>
-
+      {historyState === "unavailable" && <p role="alert" style={{ color: "#FCA5A5" }}>Clinical history is unavailable right now.</p>}
+      {historyState === "loading" && <p style={{ color: "#9CA3AF" }}>Loading persisted clinical history…</p>}
+      {historyState === "empty" && <p style={{ color: "#9CA3AF" }}>No persisted clinical measurements are recorded.</p>}
+      {healthData.length > 0 && (
+        <div style={{ background: "#111827", borderRadius: 12, padding: "24px 16px 16px" }}>
+          <ResponsiveContainer width="100%" height={280}>
+            <AreaChart data={healthData} margin={{ top: 10, right: 20, left: 0, bottom: 0 }}>
+              <CartesianGrid stroke="rgba(255,255,255,0.05)" vertical={false} />
+              <XAxis dataKey="month" tick={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10, fill: "#6B7280" }} axisLine={false} tickLine={false} />
+              <YAxis domain={["auto", "auto"]} tick={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10, fill: "#6B7280" }} axisLine={false} tickLine={false} />
+              <Tooltip content={<CustomTooltip />} />
+              <Area type="monotone" dataKey="hb" stroke="#2CA8A0" strokeWidth={2.5} fill="rgba(44,168,160,0.12)" dot={<CustomDot />} connectNulls={false} />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
+      )}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 12 }}>
-        {trackerStats.map(s => (
-          <div key={s.label} style={{ background: "#111827", border: "1px solid #1e293b", borderRadius: 10, padding: "14px 16px" }}>
-            <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 22, color: s.color }}>{s.value}<span style={{ fontSize: 11, color: "#6B7280", marginLeft: 3 }}>{s.unit}</span></div>
-            <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#6B7280", marginTop: 5 }}>{s.label}</div>
+        {[
+          { label: "Persisted transfusions", value: String(transfusionCount) },
+          { label: "Recorded Hb measurements", value: String(healthData.length) },
+        ].map((stat) => (
+          <div key={stat.label} style={{ background: "#111827", border: "1px solid #1e293b", borderRadius: 10, padding: "14px 16px" }}>
+            <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 22, color: "#FAF9F7" }}>{stat.value}</div>
+            <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#6B7280", marginTop: 5 }}>{stat.label}</div>
           </div>
         ))}
       </div>
-
-      <div style={{ background: "#111827", borderLeft: "2px solid #2CA8A0", borderRadius: "0 12px 12px 0", padding: "16px 20px" }}>
-        <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10, color: "#2CA8A0", letterSpacing: "1.3px", textTransform: "uppercase", marginBottom: 6 }}>Trend Insight</div>
-        <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 18, fontWeight: 600, color: "#FAF9F7", fontStyle: "italic", lineHeight: 1.5 }}>
-          "{patient.name}'s hemoglobin pattern is consistent. Sawtooth cycle averages <span style={{ color: "#2CA8A0" }}>52 days</span>. Trough reached at day ~<span style={{ color: "#D4A847" }}>48–55</span>. Pre-emptive scheduling reduces risk by <span style={{ color: "#2CA8A0" }}>68%</span>."
-        </div>
-      </div>
-
     </div>
   );
 }
-
-// ── PANEL 6 — TRANSFUSION PASSPORT ───────────────────────────────────────────
-function PanelPassport({ patient, onEmergency, onShare, onTransfer }: { patient: typeof PATIENT; onEmergency: () => void; onShare: () => void; onTransfer: () => void }) {
+function PanelPassport({ patient, history, historyState }: { patient: typeof PATIENT; history: HistoryRecord[]; historyState: "loading" | "empty" | "records" | "unavailable" }) {
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
       <div>
-        <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#2CA8A0", letterSpacing: "1.8px", textTransform: "uppercase", marginBottom: 8 }}>Clinical Portable Record</div>
-        <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 32, fontWeight: 700, color: "#FAF9F7" }}>Transfusion Passport</div>
-        <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#6B7280", marginTop: 4 }}>
-          A secure, portable record of {patient.name}'s extended antigen profile and transfusion compatibility history. Clinically novel in India.
-        </div>
+        <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#2CA8A0", letterSpacing: "1.8px", textTransform: "uppercase", marginBottom: 8 }}>Patient Records</div>
+        <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 32, fontWeight: 700, color: "#FAF9F7" }}>Transfusion History</div>
+        <p style={{ color: "#9CA3AF", marginTop: 8 }}>This view shows records stored in RakshAI. Hospital verification and clinical validation are not integrated.</p>
       </div>
-
-      <div style={{ background: "linear-gradient(135deg, #0A1628 0%, #111827 100%)", border: "1px solid rgba(44, 168, 160, 0.4)", borderRadius: 16, padding: 28, boxShadow: "0 0 30px rgba(44, 168, 160, 0.08)" }}>
-        
-        {/* Passport Header */}
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", borderBottom: "1px solid rgba(139, 26, 42, 0.2)", paddingBottom: 20, marginBottom: 24, flexWrap: "wrap", gap: 14 }}>
-          <div>
-            <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10, color: "#2CA8A0", letterSpacing: "2px", textTransform: "uppercase", fontWeight: 600 }}>INDIAN NATIONAL THALASSEMIA REGISTRY</div>
-            <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 24, fontWeight: 700, color: "#FAF9F7", marginTop: 4 }}>Clinical Compatibility Passport</div>
-          </div>
-          <div style={{ background: "rgba(44,168,160,0.1)", border: "1px solid #2CA8A0", color: "#2CA8A0", padding: "4px 12px", fontFamily: "'JetBrains Mono', monospace", fontSize: 11, fontWeight: 600 }}>
-            PASSPORT ID: TXP-489A-09
-          </div>
-        </div>
-
-        {/* Info Grid */}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 24, marginBottom: 28 }}>
-          
-          {/* Patient Details */}
-          <div>
-            <h4 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#6B7280", letterSpacing: "1px", textTransform: "uppercase", marginBottom: 12 }}>Patient Profile</h4>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ fontSize: 14, color: "#FAF9F7" }}>Name: <strong>{patient.name} {patient.family.replace(" Family", "")}</strong></div>
-              <div style={{ fontSize: 13, color: "#9CA3AF" }}>Age / Gender: {patient.age} / {patient.gender || "Male"}</div>
-              <div style={{ fontSize: 13, color: "#9CA3AF" }}>Diagnosis: Thalassemia Major</div>
-              <div style={{ fontSize: 13, color: "#C0152A", fontWeight: 600 }}>Blood Phenotype: {patient.blood} (RhD+)</div>
-            </div>
-          </div>
-
-          {/* Extended Phenotyping */}
-          <div>
-            <h4 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#6B7280", letterSpacing: "1px", textTransform: "uppercase", marginBottom: 12 }}>Extended Antigen Profile</h4>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {["C+", "c+", "E-", "e+", "K-", "Fy(a+)", "Fy(b-)", "Jk(a+)", "Jk(b+)", "M+", "N+"].map(antigen => (
-                <span key={antigen} style={{ background: antigen.includes("+") ? "rgba(44,168,160,0.1)" : "rgba(139,26,42,0.08)", color: antigen.includes("+") ? "#2CA8A0" : "#C0152A", border: `1px solid ${antigen.includes("+") ? "rgba(44,168,160,0.3)" : "rgba(139,26,42,0.2)"}`, padding: "2px 8px", borderRadius: 4, fontFamily: "'JetBrains Mono', monospace", fontSize: 11 }}>
-                  {antigen}
-                </span>
-              ))}
-            </div>
-          </div>
-
-          {/* Antibody Screen & Reactions */}
-          <div>
-            <h4 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#6B7280", letterSpacing: "1px", textTransform: "uppercase", marginBottom: 12 }}>Antibody Screening</h4>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ background: "rgba(192,21,42,0.1)", border: "1px solid rgba(192,21,42,0.3)", borderRadius: 6, padding: "8px 12px" }}>
-                <div style={{ fontSize: 11, color: "#C0152A", fontWeight: 600 }}>ALLOANTIBODIES DETECTED</div>
-                <div style={{ fontSize: 12, color: "#FAF9F7", fontFamily: "'JetBrains Mono', monospace", marginTop: 2 }}>Anti-Kell (K), Anti-E</div>
-              </div>
-              <div style={{ background: "rgba(212,168,71,0.1)", border: "1px solid rgba(212,168,71,0.2)", borderRadius: 6, padding: "8px 12px" }}>
-                <div style={{ fontSize: 11, color: "#D4A847", fontWeight: 600 }}>REACTION HISTORY</div>
-                <div style={{ fontSize: 12, color: "#FAF9F7", marginTop: 2 }}>Febrile Non-Hemolytic (Feb 2026)</div>
-              </div>
-            </div>
-          </div>
-
-        </div>
-
-        {/* Security & Verification Footer */}
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderTop: "1px solid rgba(139, 26, 42, 0.1)", paddingTop: 20, flexWrap: "wrap", gap: 14 }}>
-          <div>
-            <div style={{ fontSize: 12, color: "#9CA3AF" }}>Verified Hospital: <strong>{patient.hospital}, {patient.city}</strong></div>
-            <div style={{ fontSize: 11, color: "#6B7280", marginTop: 2, fontFamily: "'JetBrains Mono', monospace" }}>Secure verification hash: SHA256-82f3a9d7e1bc3a...</div>
-          </div>
-          
-          {/* Mock QR Code representation */}
-          <div style={{ display: "flex", gap: 8, alignItems: "center", background: "#FAF9F7", padding: 6, borderRadius: 4 }}>
-            {/* Visual grid representing QR Code */}
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 1, width: 32, height: 32 }}>
-              {Array.from({ length: 25 }).map((_, idx) => (
-                <div key={idx} style={{ background: (idx % 2 === 0 && idx % 3 !== 0) || idx === 0 || idx === 4 || idx === 20 || idx === 24 ? "#0D0D0D" : "#FAF9F7" }} />
-              ))}
-            </div>
-            <div style={{ color: "#0D0D0D", fontSize: 9, fontFamily: "'JetBrains Mono', monospace", fontWeight: "bold", lineHeight: 1.1 }}>
-              SCAN FOR<br />PORTABILITY
-            </div>
-          </div>
-        </div>
-
+      <div style={{ background: "#111827", border: "1px solid #1e293b", borderRadius: 12, padding: 20 }}>
+        <div style={{ color: "#6B7280", fontSize: 11, textTransform: "uppercase", marginBottom: 8 }}>Registration profile</div>
+        <div style={{ color: "#FAF9F7" }}>Blood group: {patient.blood || "Not recorded"}</div>
+        <div style={{ color: "#9CA3AF", fontSize: 12, marginTop: 4 }}>Profile value; not independently verified.</div>
       </div>
-
-      {/* Action Buttons */}
-      <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
-        <button onClick={() => window.print()} style={{ background: "#2CA8A0", color: "#fff", border: "none", padding: "12px 24px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, cursor: "pointer", borderRadius: 0 }}>
-          📥 EXPORT SECURE PDF
-        </button>
-        <button onClick={onShare} style={{ background: "transparent", color: "#FAF9F7", border: "1px solid #6B7280", padding: "12px 24px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, cursor: "pointer", borderRadius: 0 }}>
-          ✉ SHARE WITH RECEIVING HOSPITAL
-        </button>
-        <button onClick={onTransfer} style={{ background: "transparent", color: "#C0152A", border: "1px solid #C0152A", padding: "12px 24px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, cursor: "pointer", borderRadius: 0 }}>
-          ✈ INITIATE CLINICAL TRANSFER
-        </button>
-      </div>
-
-      <div style={{ background: "#111827", borderRadius: 10, padding: 18, borderLeft: "2px solid #C0152A" }}>
-        <div style={{ fontSize: 12, color: "#C0152A", fontWeight: 600, textTransform: "uppercase", letterSpacing: "1px", marginBottom: 4 }}>Clinical Significance</div>
-        <div style={{ fontSize: 12, color: "#9CA3AF", lineHeight: 1.6 }}>
-          Normally in India, blood transfusion profiles are locked inside individual hospital records. If a patient transfers centers, the new blood bank has to restart compatibility screening, creating delays. The <strong>Transfusion Passport</strong> allows seamless, secure hospital-to-hospital data portability, eliminating risk and lag.
-        </div>
-      </div>
+      {historyState === "loading" && <p style={{ color: "#9CA3AF" }}>Loading persisted history…</p>}
+      {historyState === "unavailable" && <p role="alert" style={{ color: "#FCA5A5" }}>History is unavailable. No passport or transfer verification can be provided.</p>}
+      {historyState === "empty" && <p style={{ color: "#9CA3AF" }}>No persisted transfusion records are available.</p>}
+      {history.map((record) => (
+        <article key={record.id} style={{ background: "#111827", border: "1px solid #1e293b", borderRadius: 10, padding: 16 }}>
+          <h3 style={{ color: "#FAF9F7" }}>Transfusion · {record.date && Number.isFinite(Date.parse(record.date)) ? new Date(record.date).toLocaleDateString() : "Date not recorded"}</h3>
+          <p style={{ color: "#9CA3AF", marginTop: 6 }}>Units: {record.units ?? "Not recorded"}; reaction: {record.reaction === true ? "reported" : record.reaction === false ? "none reported" : "not recorded"}.</p>
+          <p style={{ color: "#9CA3AF", marginTop: 4 }}>Source: {record.source}; {record.verified ? "verified" : "not clinically verified"}.</p>
+        </article>
+      ))}
     </div>
   );
 }
-
-// ── MAIN DEFAULT EXPORT ───────────────────────────────────────────────────────
 export default function PatientDashboard() {
   const { lang: language, setLang: setLanguage } = useLanguage();
   const translating = false;
@@ -723,7 +570,7 @@ export default function PatientDashboard() {
   const [patient, setPatient] = useState({
     id: "",
     name: "Loading...",
-    age: 0,
+    age: null as number | null,
     blood: "",
     family: "Loading...",
     hospital: "",
@@ -733,8 +580,10 @@ export default function PatientDashboard() {
   });
   const [donors, setDonors] = useState<Donor[]>([]);
   const [history, setHistory] = useState<HistoryRecord[]>([]);
+  const [hemoglobinHistory, setHemoglobinHistory] = useState<HemoglobinMeasurement[]>([]);
+  const [historyState, setHistoryState] = useState<"loading" | "empty" | "records" | "unavailable">("loading");
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
-  const [nextTransfusion, setNextTransfusion] = useState("2026-06-15T09:00:00");
+  const [nextTransfusion, setNextTransfusion] = useState("");
   const countdown = useCountdown(nextTransfusion);
 
   const showToast = (message: string, type: "success" | "error" | "info" = "success") => {
@@ -745,13 +594,20 @@ export default function PatientDashboard() {
   // Local chat state removed, using global ChatWidget instead
 
   useEffect(() => {
+    const controller = new AbortController();
     async function loadData() {
+      setPatient({ id: "", name: "", age: null, blood: "", family: "", hospital: "", city: "", coordinator: "", gender: "" });
+      setDonors([]);
+      setHistory([]);
+      setHemoglobinHistory([]);
+      setHistoryState("loading");
+      setNextTransfusion("");
       try {
         let loggedInEmail = null;
         let loggedInUser = null;
         
         // Fetch session
-        const meRes = await fetch("/api/auth/me");
+        const meRes = await fetch("/api/auth/me", { cache: "no-store", signal: controller.signal });
         if (meRes.ok) {
           const meData = await meRes.json();
           if (meData.success && meData.user) {
@@ -760,16 +616,11 @@ export default function PatientDashboard() {
           }
         }
 
-        if (!loggedInEmail) {
-          const userStr = typeof window !== "undefined" ? localStorage.getItem("raksha_user") : null;
-          const user = userStr ? JSON.parse(userStr) : null;
-          loggedInEmail = user?.email?.toLowerCase();
-          loggedInUser = user;
-        }
+        if (!loggedInEmail || loggedInUser?.role !== "patient") { window.location.replace("/signin"); return; }
 
         let foundPatient = null;
         if (loggedInEmail) {
-          const res = await fetch(`/api/patient/by-email/${encodeURIComponent(loggedInEmail)}`);
+          const res = await fetch(`/api/patient/by-email/${encodeURIComponent(loggedInEmail)}`, { cache: "no-store", signal: controller.signal });
           if (res.ok) {
             const data = await res.json();
             if (data.success) {
@@ -778,91 +629,30 @@ export default function PatientDashboard() {
           }
         }
 
-        // Fallback to checking cached registration details in localStorage
-        const cachedPhone = typeof window !== "undefined" ? localStorage.getItem("patientPhone") : null;
-        const cachedName = typeof window !== "undefined" ? localStorage.getItem("patientName") : null;
-        const cachedBloodGroup = typeof window !== "undefined" ? localStorage.getItem("patientBloodGroup") : null;
-        const cachedCity = typeof window !== "undefined" ? localStorage.getItem("patientCity") : null;
-        const cachedHospital = typeof window !== "undefined" ? localStorage.getItem("patientHospital") : null;
-        const cachedAge = typeof window !== "undefined" ? localStorage.getItem("patientAge") : null;
-        const cachedCoordinator = typeof window !== "undefined" ? localStorage.getItem("patientHematologist") : null;
-        const cachedId = typeof window !== "undefined" ? localStorage.getItem("patientId") : null;
-
-        let activeBlood = "B+";
-        let activeCity = "Hyderabad";
-        let patientId = foundPatient?.patientId || foundPatient?.requestId || cachedId || "RKSH-ARJUN9";
+        if (!foundPatient?.patientId || foundPatient.patientId !== loggedInUser.userId) { window.location.replace("/signin"); return; }
+        let activeBlood = foundPatient.bloodGroup || "";
+        let activeCity = foundPatient.city || "";
+        let patientId = foundPatient.patientId;
 
         if (foundPatient) {
           activeBlood = foundPatient.bloodGroup;
-          activeCity = foundPatient.city || foundPatient.address?.split(",")?.pop()?.trim() || "Hyderabad";
+          activeCity = foundPatient.city || foundPatient.address?.split(",")?.pop()?.trim() || "";
           setPatient({
             id: patientId,
             name: foundPatient.firstName,
-            age: parseInt(foundPatient.dob ? String(new Date().getFullYear() - new Date(foundPatient.dob).getFullYear()) : "9"),
+            age: foundPatient.dob ? parseInt(String(new Date().getFullYear() - new Date(foundPatient.dob).getFullYear())) : null,
             blood: foundPatient.bloodGroup,
-            family: foundPatient.lastName ? `${foundPatient.lastName} Family` : `${foundPatient.firstName} Family`,
+            family: foundPatient.lastName || "",
             hospital: foundPatient.hospital,
             city: activeCity,
-            coordinator: foundPatient.hematologist || "Dr. Meera Iyer",
-            gender: foundPatient.gender || "Male"
+            coordinator: foundPatient.hematologist || "",
+            gender: foundPatient.gender || ""
           });
-        } else if (cachedName && cachedBloodGroup) {
-          activeBlood = cachedBloodGroup;
-          activeCity = cachedCity || "Hyderabad";
-          setPatient({
-            id: patientId,
-            name: cachedName.split(" ")[0],
-            age: parseInt(cachedAge || "9"),
-            blood: cachedBloodGroup,
-            family: cachedName.split(" ")[1] ? `${cachedName.split(" ")[1]} Family` : `${cachedName.split(" ")[0]} Family`,
-            hospital: cachedHospital || "Rainbow Thalassemia Centre",
-            city: activeCity,
-            coordinator: cachedCoordinator || "Dr. Meera Iyer",
-            gender: "Male"
-          });
-        } else if (loggedInUser) {
-          const namePart = loggedInUser.name || loggedInUser.email.split("@")[0].toUpperCase();
-          const generatedName = namePart.split(" ")[0];
-          const generatedFamily = namePart.split(" ")[1] ? `${namePart.split(" ")[1]} Family` : `${namePart} Family`;
-          setPatient({
-            id: patientId,
-            name: generatedName,
-            age: 9,
-            blood: "B+",
-            family: generatedFamily,
-            hospital: "Rainbow Hospital",
-            city: "Hyderabad",
-            coordinator: "Dr. Meera Iyer",
-            gender: "Male"
-          });
-        } else {
-          // If no active session, fetch default patient
-          const res = await fetch(`/api/patients`);
-          if (res.ok) {
-            const allPatients = await res.json();
-            const defaultPatient = allPatients.find((p: any) => p.phone === "+919876543210") || allPatients[0];
-            if (defaultPatient) {
-              activeBlood = defaultPatient.bloodGroup;
-              activeCity = defaultPatient.city || defaultPatient.address?.split(",")?.pop()?.trim() || "Hyderabad";
-              patientId = defaultPatient.patientId || defaultPatient.requestId || "RKSH-ARJUN9";
-              setPatient({
-                id: patientId,
-                name: defaultPatient.firstName,
-                age: parseInt(defaultPatient.dob ? String(new Date().getFullYear() - new Date(defaultPatient.dob).getFullYear()) : "9"),
-                blood: defaultPatient.bloodGroup,
-                family: defaultPatient.lastName ? `${defaultPatient.lastName} Family` : `${defaultPatient.firstName} Family`,
-                hospital: defaultPatient.hospital,
-                city: activeCity,
-                coordinator: defaultPatient.hematologist || "Dr. Meera Iyer",
-                gender: defaultPatient.gender || "Male"
-              });
-            }
-          }
         }
 
         // Fetch appointments
         try {
-          const aptRes = await fetch(`/api/appointments?patientId=${encodeURIComponent(patientId)}`);
+          const aptRes = await fetch(`/api/appointments?patientId=${encodeURIComponent(patientId)}`, { cache: "no-store", signal: controller.signal });
           if (aptRes.ok) {
             const apts = await aptRes.json();
             if (Array.isArray(apts) && apts.length > 0) {
@@ -878,7 +668,7 @@ export default function PatientDashboard() {
 
         // Fetch matches using local MongoDB API route /api/patient/X/matches
         try {
-          const matchRes = await fetch(`/api/patient/${encodeURIComponent(patientId)}/matches`);
+          const matchRes = await fetch(`/api/patient/${encodeURIComponent(patientId)}/matches`, { cache: "no-store", signal: controller.signal });
           if (matchRes.ok) {
             const matchData = await matchRes.json();
             if (Array.isArray(matchData) && matchData.length > 0) {
@@ -891,12 +681,21 @@ export default function PatientDashboard() {
 
         // Fetch Transfusion History from MongoDB
         try {
-          const historyRes = await fetch(`/api/patient/${encodeURIComponent(patientId)}/history`);
+          const historyRes = await fetch(`/api/patient/${encodeURIComponent(patientId)}/history`, { cache: "no-store", signal: controller.signal });
           if (historyRes.ok) {
             const historyData = await historyRes.json();
-            setHistory(historyData);
+            if (!historyData.success || !Array.isArray(historyData.records) || !Array.isArray(historyData.hemoglobinHistory)) {
+              setHistoryState("unavailable");
+            } else {
+              setHistory(historyData.records);
+              setHemoglobinHistory(historyData.hemoglobinHistory);
+              setHistoryState(historyData.records.length || historyData.hemoglobinHistory.length ? "records" : "empty");
+            }
+          } else {
+            setHistoryState("unavailable");
           }
         } catch (historyErr) {
+          setHistoryState("unavailable");
           console.error("Failed to load transfusion history:", historyErr);
         }
 
@@ -906,36 +705,34 @@ export default function PatientDashboard() {
       }
     }
     loadData();
+    const onPageShow = (event: PageTransitionEvent) => { if (event.persisted) window.location.reload(); };
+    window.addEventListener("pageshow", onPageShow);
+    return () => { controller.abort(); window.removeEventListener("pageshow", onPageShow); };
   }, []);
 
   const triggerEmergency = () => setShowEmergency(true);
 
   // Generate dynamic health data from history
-  const dynamicHealthData: HealthPoint[] = [...history]
-    .reverse()
-    .flatMap((r) => {
-      const m = r.date.split(" ")[0]; // e.g. "Apr"
-      return [
-        { month: `${m} (Pre)`, hb: r.hbBefore, trans: true },
-        { month: `${m} (Post)`, hb: r.hbAfter, trans: false }
-      ];
-    });
-
-  const showShareToast = () => {
-    showToast(`✓ Passport shared securely with ${patient.hospital}`);
-  };
-
-  const showTransferToast = () => {
-    showToast(`✓ Clinical transfer request initiated to ${patient.hospital}`);
-  };
+  const dynamicHealthData: HealthPoint[] = [
+    ...hemoglobinHistory.map((measurement) => ({
+      month: measurement.measurementDate && Number.isFinite(Date.parse(measurement.measurementDate))
+        ? new Date(measurement.measurementDate).toLocaleDateString()
+        : "Measurement date not recorded",
+      hb: measurement.value,
+    })),
+    ...history.flatMap((record) => [
+      ...(record.hemoglobinBefore === null ? [] : [{ month: record.date ? `${new Date(record.date).toLocaleDateString()} (before)` : "Transfusion date not recorded (before)", hb: record.hemoglobinBefore }]),
+      ...(record.hemoglobinAfter === null ? [] : [{ month: record.date ? `${new Date(record.date).toLocaleDateString()} (after)` : "Transfusion date not recorded (after)", hb: record.hemoglobinAfter }]),
+    ]),
+  ];
 
   const PANELS: Record<string, React.ReactNode> = {
     home: <PanelHome patient={patient} countdown={countdown} nextTransfusion={nextTransfusion} onEmergency={triggerEmergency} />,
     calendar: <PanelCalendar patient={patient} onEmergency={triggerEmergency} />,
     donors: <PanelDonors patient={patient} donors={donors} onEmergency={triggerEmergency} onOpenChat={() => window.dispatchEvent(new Event("open-raksha-chat"))} />,
-    history: <PanelHistory patient={patient} history={history} onEmergency={triggerEmergency} />,
-    tracker: <PanelTracker patient={patient} healthData={dynamicHealthData} onEmergency={triggerEmergency} />,
-    passport: <PanelPassport patient={patient} onEmergency={triggerEmergency} onShare={showShareToast} onTransfer={showTransferToast} />,
+    history: <PanelHistory history={history} hemoglobinHistory={hemoglobinHistory} historyState={historyState} />,
+    tracker: <PanelTracker healthData={dynamicHealthData} transfusionCount={history.length} historyState={historyState} />,
+    passport: <PanelPassport patient={patient} history={history} historyState={historyState} />,
   };
 
   return (
@@ -973,7 +770,7 @@ export default function PatientDashboard() {
           gap: 12,
           animation: "slide-in 0.3s cubic-bezier(0.16, 1, 0.3, 1)"
         }}>
-          <span>{toast.type === "success" ? "✓" : toast.type === "error" ? "⚠" : "ℹ"}</span>
+          <span>{toast.type === "success" ? "âœ“" : toast.type === "error" ? "âš " : "â„¹"}</span>
           <span>{toast.message}</span>
         </div>
       )}
@@ -1005,30 +802,32 @@ export default function PatientDashboard() {
 
         <div style={{ padding: "0 12px 20px", display: "flex", flexDirection: "column", gap: 12 }}>
           <button onClick={() => setShowEmergency(true)} style={{ width: "100%", background: "#C0152A", color: "#fff", border: "none", padding: "13px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 700, cursor: "pointer", borderRadius: 0, letterSpacing: "0.5px", animation: "pulse-border 2s infinite" }}>
-            🆘 EMERGENCY REQUEST
+            ðŸ†˜ EMERGENCY REQUEST
           </button>
           
           <div style={{ borderTop: "1px solid #1e293b", paddingTop: 12, display: "flex", flexDirection: "column", gap: 10, paddingLeft: 8 }}>
             <a href="/patient/search" style={{ textDecoration: "none", fontFamily: "'DM Sans', sans-serif", fontSize: "0.8rem", color: "#FAF9F7", fontWeight: 600 }}>
-              🔍 Search Patient Profiles
+              ðŸ” Search Patient Profiles
             </a>
             <button onClick={() => window.dispatchEvent(new Event("open-raksha-chat"))} style={{ background: "none", border: "none", cursor: "pointer", fontFamily: "'DM Sans', sans-serif", fontSize: "0.8rem", color: "#2CA8A0", fontWeight: 600, padding: 0, textAlign: "left" }}>
-              🤖 Raksha AI Assistant
+              ðŸ¤– Raksha AI Assistant
             </button>
             <a href="/" style={{ textDecoration: "none", fontFamily: "'DM Sans', sans-serif", fontSize: "0.8rem", color: "#6B7280", fontWeight: 600 }}>
-              ← Go to Homepage
+              â† Go to Homepage
             </a>
-            <button onClick={() => {
-              localStorage.removeItem("raksha_user");
-              window.location.href = "/signin";
+            <button onClick={async () => {
+              setPatient({ id: "", name: "", age: null, blood: "", family: "", hospital: "", city: "", coordinator: "", gender: "" });
+              setDonors([]); setHistory([]); setHemoglobinHistory([]); setNextTransfusion("");
+              await endCurrentSession().catch(() => false);
+              window.location.replace("/signin");
             }} style={{ background: "none", border: "none", cursor: "pointer", fontFamily: "'DM Sans', sans-serif", fontSize: "0.8rem", color: "#6B7280", padding: 0, textAlign: "left" }}>
-              ← Log Out
+              â† Log Out
             </button>
           </div>
 
           <div style={{ borderTop: "1px solid #1e293b", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8, paddingLeft: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.8rem", color: "#6B7280" }}>
-              <span>🌐</span>
+              <span>ðŸŒ</span>
               <span style={{ fontSize: "0.75rem", textTransform: "uppercase", letterSpacing: "0.05em", fontWeight: 600 }}>Language</span>
               {translating && <span className="w-1.5 h-1.5 rounded-full bg-raksha-teal animate-pulse" style={{ backgroundColor: '#2CA8A0', display: 'inline-block' }} />}
             </div>
@@ -1049,14 +848,14 @@ export default function PatientDashboard() {
               }}
             >
               <option value="en">English</option>
-              <option value="hi">हिन्दी (Hindi)</option>
-              <option value="te">తెలుగు (Telugu)</option>
-              <option value="mr">मराठी (Marathi)</option>
-              <option value="ta">தமிழ் (Tamil)</option>
-              <option value="bn">বাংলা (Bengali)</option>
-              <option value="gu">ગુજરાતી (Gujarati)</option>
-              <option value="pa">ਪੰਜਾਬੀ (Punjabi)</option>
-              <option value="kn">ಕನ್ನಡ (Kannada)</option>
+              <option value="hi">à¤¹à¤¿à¤¨à¥à¤¦à¥€ (Hindi)</option>
+              <option value="te">à°¤à±†à°²à±à°—à± (Telugu)</option>
+              <option value="mr">à¤®à¤°à¤¾à¤ à¥€ (Marathi)</option>
+              <option value="ta">à®¤à®®à®¿à®´à¯ (Tamil)</option>
+              <option value="bn">à¦¬à¦¾à¦‚à¦²à¦¾ (Bengali)</option>
+              <option value="gu">àª—à«àªœàª°àª¾àª¤à«€ (Gujarati)</option>
+              <option value="pa">à¨ªà©°à¨œà¨¾à¨¬à©€ (Punjabi)</option>
+              <option value="kn">à²•à²¨à³à²¨à²¡ (Kannada)</option>
             </select>
           </div>
         </div>
@@ -1080,7 +879,7 @@ export default function PatientDashboard() {
         ))}
         <button onClick={() => setShowEmergency(true)}
           style={{ background: "transparent", border: "none", cursor: "pointer", display: "flex", flexDirection: "column", alignItems: "center", gap: 3, color: "#C0152A", fontFamily: "'DM Sans', sans-serif", fontSize: 10, animation: "pulse-border 2s infinite" }}>
-          <span style={{ fontSize: 20 }}>🆘</span>SOS
+          <span style={{ fontSize: 20 }}>ðŸ†˜</span>SOS
         </button>
       </nav>
     </div>

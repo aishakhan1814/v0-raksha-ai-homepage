@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { afterEach, beforeEach } from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 // Import types, engine and helper logic
 import {
@@ -187,8 +191,17 @@ test("4. Filtering & Search: correctly filters by query, status, urgency, and bl
   assert.equal(combined[0].requestId, "REQ-102");
 });
 
+let testDataDir;
+beforeEach(() => {
+  testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "rakshai-dashboard-tests-"));
+});
+afterEach(() => {
+  if (testDataDir) fs.rmSync(testDataDir, { recursive: true, force: true });
+  testDataDir = undefined;
+});
+
 function createHarness() {
-  const store = new CoordinationStore();
+  const store = new CoordinationStore({ dataDir: testDataDir, useMongo: false });
   store.setDonors([
     {
       donorId: "D-1",

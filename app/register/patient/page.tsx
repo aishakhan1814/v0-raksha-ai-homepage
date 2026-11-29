@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
+import { announceAccountChange, clearPrivateClientState, endCurrentSession } from "../../../lib/client-session";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 interface FormPayload {
@@ -12,6 +13,7 @@ interface FormPayload {
   address: string;
   phone: string;
   email: string;
+  password: string;
   parentName: string;
   parentPhone: string;
   // Step 2
@@ -36,7 +38,7 @@ interface FormPayload {
 
 const INITIAL_FORM: FormPayload = {
   firstName: "", lastName: "", dob: "", gender: "", address: "",
-  phone: "", email: "", parentName: "", parentPhone: "",
+  phone: "", email: "", password: "", parentName: "", parentPhone: "",
   diagnosis: "", bloodGroup: "", transfusionFreq: "", hospital: "",
   hematologist: "", lastHb: "", medications: "", complication: [],
   source: "", emergencyName: "", emergencyPhone: "", emergencyRelation: "",
@@ -169,8 +171,11 @@ function Step1({ form, setForm, errors }: { form: FormPayload; setForm: React.Di
         <Field label="Mobile Number *" error={errors.phone}>
           <input type="tel" style={inputStyle(!!errors.phone)} value={form.phone} onChange={set("phone")} placeholder="+91 98765 43210" autoComplete="tel" />
         </Field>
-        <Field label="Email Address" error={errors.email}>
-          <input type="email" style={inputStyle(!!errors.email)} value={form.email} onChange={set("email")} placeholder="for notifications & reports" autoComplete="email" />
+        <Field label="Email Address *" error={errors.email}>
+          <input type="email" style={inputStyle(!!errors.email)} value={form.email} onChange={set("email")} placeholder="for sign-in and reports" autoComplete="email" />
+        </Field>
+        <Field label="Create Password *" error={errors.password}>
+          <input type="password" style={inputStyle(!!errors.password)} value={form.password} onChange={set("password")} autoComplete="new-password" />
         </Field>
         <Field label="Parent / Guardian Name *" error={errors.parentName}>
           <input style={inputStyle(!!errors.parentName)} value={form.parentName} onChange={set("parentName")} placeholder="Primary caregiver" />
@@ -206,7 +211,7 @@ function Step2({ form, setForm, errors }: { form: FormPayload; setForm: React.Di
         <p style={styles.stepP}>Accurate details help us match the right donors and alert your care team at the right time.</p>
       </div>
       <div style={styles.formGrid}>
-        <Field label="Thalassemia Type *" error={errors.diagnosis}>
+        <Field label="Self-reported diagnosis *" error={errors.diagnosis}>
           <select style={inputStyle(!!errors.diagnosis)} value={form.diagnosis} onChange={set("diagnosis")}>
             <option value="">Select diagnosis…</option>
             {["Beta Thalassemia Major","Beta Thalassemia Intermedia","Alpha Thalassemia Major (Hb Bart's)","Hemoglobin E/Beta Thalassemia","Other / Awaiting diagnosis"].map(o => <option key={o}>{o}</option>)}
@@ -218,7 +223,7 @@ function Step2({ form, setForm, errors }: { form: FormPayload; setForm: React.Di
             {["A+","A−","B+","B−","AB+","AB−","O+","O−"].map(o => <option key={o}>{o}</option>)}
           </select>
         </Field>
-        <Field label="Transfusion Frequency *" error={errors.transfusionFreq}>
+        <Field label="Self-reported transfusion frequency *" error={errors.transfusionFreq}>
           <select style={inputStyle(!!errors.transfusionFreq)} value={form.transfusionFreq} onChange={set("transfusionFreq")}>
             <option value="">Select…</option>
             {["Every 2 weeks","Every 3 weeks","Every 4 weeks","Irregular / As needed"].map(o => <option key={o}>{o}</option>)}
@@ -230,8 +235,9 @@ function Step2({ form, setForm, errors }: { form: FormPayload; setForm: React.Di
         <Field label="Treating Hematologist">
           <input style={inputStyle()} value={form.hematologist} onChange={set("hematologist")} placeholder="Dr. …" />
         </Field>
-        <Field label="Last Hb Level (g/dL)">
+        <Field label="Last Hb level (g/dL, self-reported; unverified)">
           <input type="number" style={inputStyle()} value={form.lastHb} onChange={set("lastHb")} placeholder="e.g. 7.2" step={0.1} min={2} max={18} />
+          <span style={{ color: "#9CA3AF", fontSize: "0.75rem" }}>Measurement date is not collected. This value is not clinically verified.</span>
         </Field>
         <div style={{ gridColumn: "1 / -1" }}>
           <Field label="Current Medications / Chelation Therapy">
@@ -569,6 +575,8 @@ export default function PatientRegistrationPage() {
       if (!form.gender) newErrors.gender = "Required";
       if (!form.address.trim()) newErrors.address = "Required";
       if (!form.phone.trim()) newErrors.phone = "Required";
+      if (!form.email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) newErrors.email = "Enter a valid email address";
+      if (form.password.length < 8) newErrors.password = "Use at least 8 characters";
       if (!form.parentName.trim()) newErrors.parentName = "Required";
       if (!form.parentPhone.trim()) newErrors.parentPhone = "Required";
     } else if (step === 2) {
@@ -602,14 +610,12 @@ export default function PatientRegistrationPage() {
     goToStep(currentStep + 1);
   }
 
-  function generateLocalId() {
-    return "RKSH-" + Date.now().toString(36).toUpperCase().slice(-6) + "-" + Math.floor(Math.random() * 100).toString().padStart(2, "0");
-  }
-
   async function submitForm() {
     if (!validateStep(3)) return;
     setLoading(true);
     try {
+      const ended = await endCurrentSession();
+      if (!ended) throw new Error("The previous session could not be invalidated. Please retry.");
       const res = await fetch("/api/blood/request", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -620,45 +626,21 @@ export default function PatientRegistrationPage() {
         if (data.outreach) {
           setOutreach(data.outreach);
         }
-        const generatedId = data.requestId || data.patientId || generateLocalId();
-        localStorage.setItem("patientPhone", form.phone);
-        localStorage.setItem("patientName", `${form.firstName} ${form.lastName}`.trim());
-        localStorage.setItem("patientBloodGroup", form.bloodGroup);
-        localStorage.setItem("patientCity", form.address.split(",").pop()?.trim() || "Hyderabad");
-        localStorage.setItem("patientHospital", form.hospital);
-        localStorage.setItem("patientHematologist", form.hematologist || "");
-        localStorage.setItem("patientId", generatedId);
-        const calculatedAge = form.dob ? String(new Date().getFullYear() - new Date(form.dob).getFullYear()) : "9";
-        localStorage.setItem("patientAge", calculatedAge);
-        localStorage.setItem("raksha_user", JSON.stringify({
-          email: form.email || "patient@raksha.ai",
-          role: "patient",
-          name: `${form.firstName} ${form.lastName}`.trim()
-        }));
+        const generatedId = data.patientId;
+        if (!generatedId || !data.user?.userId || data.user.role !== "patient") {
+          throw new Error("Registration response did not include the authenticated patient account");
+        }
+        clearPrivateClientState();
+        announceAccountChange();
         setPatientId(generatedId);
       } else {
         const data = await res.json().catch(() => ({}));
         showToast("⚠ " + (data.error || "Registration failed. Please try again."));
         setLoading(false);
       }
-    } catch {
-      // Network error / dev mode fallback
-      const generatedId = generateLocalId();
-      localStorage.setItem("patientPhone", form.phone);
-      localStorage.setItem("patientName", `${form.firstName} ${form.lastName}`.trim());
-      localStorage.setItem("patientBloodGroup", form.bloodGroup);
-      localStorage.setItem("patientCity", form.address.split(",").pop()?.trim() || "Hyderabad");
-      localStorage.setItem("patientHospital", form.hospital);
-      localStorage.setItem("patientHematologist", form.hematologist || "");
-      localStorage.setItem("patientId", generatedId);
-      const calculatedAge = form.dob ? String(new Date().getFullYear() - new Date(form.dob).getFullYear()) : "9";
-      localStorage.setItem("patientAge", calculatedAge);
-      localStorage.setItem("raksha_user", JSON.stringify({
-        email: form.email || "patient@raksha.ai",
-        role: "patient",
-        name: `${form.firstName} ${form.lastName}`.trim()
-      }));
-      setPatientId(generatedId);
+    } catch (err) {
+      showToast("⚠ " + (err instanceof Error ? err.message : "Registration failed. Please try again."));
+      setLoading(false);
     }
   }
 

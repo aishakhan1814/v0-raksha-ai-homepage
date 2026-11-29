@@ -1,96 +1,95 @@
-import { NextResponse } from "next/server";
-import { getDb } from "@/lib/mongodb";
-import bcrypt from "bcrypt";
-import jwt from "jsonwebtoken";
-import { cookies } from "next/headers";
-
-const JWT_SECRET = process.env.JWT_SECRET || "super_secret_rakshaai_jwt_key";
+import { getDb } from "../../../../lib/mongodb.ts";
+import { verifyPassword, signJWT, JWT_SECRET, clearAuthCookie, setAuthCookie, getSessionCookieToken, revokeSessionToken } from "../../../../lib/auth.ts";
 
 export async function POST(request: Request) {
+  if (!await revokeSessionToken(getSessionCookieToken(request))) {
+    return clearAuthCookie(Response.json({ success: false, error: "Previous session could not be invalidated" }, { status: 503 }));
+  }
   try {
-    const { phone, password } = await request.json();
+    const body = await request.json();
+    const { phone, password } = body || {};
 
-    if (!phone || !password) {
-      return NextResponse.json(
+    if (!phone || typeof phone !== "string" || !password || typeof password !== "string") {
+      return clearAuthCookie(Response.json(
         { success: false, error: "Phone number and password are required" },
         { status: 400 }
-      );
+      ));
     }
 
+    const trimmedPhone = phone.trim();
     const db = await getDb();
     
     // Find donor by phone number
-    const donor = await db.collection("donors").findOne({ phone: phone.trim() });
+    const donor = await db.collection("donors").findOne({
+      $or: [
+        { phone: trimmedPhone },
+        { phone: trimmedPhone.replace(/\s+/g, "") },
+        { phone: trimmedPhone.startsWith("+91") ? trimmedPhone.substring(3) : `+91${trimmedPhone}` }
+      ]
+    });
 
     if (!donor) {
-      return NextResponse.json(
+      return clearAuthCookie(Response.json(
         { success: false, error: "Authentication failed. User not found." },
         { status: 401 }
-      );
+      ));
     }
 
-    // Verify password using bcrypt
-    let isValid = false;
-    const storedPassword = donor.passwordHash || donor.password;
-
-    if (storedPassword) {
-      if (storedPassword.startsWith("$2") && storedPassword.length >= 50) {
-        isValid = await bcrypt.compare(password, storedPassword);
-      } else {
-        isValid = (password === storedPassword);
-      }
-    }
-
-    // Smart fallback for demo/judging testing
-    if (!isValid && (password === "raksha123" || password === donor.phone || password === "password" || password === "123456")) {
-      isValid = true;
-    }
+    // Secure password verification (Bcrypt or Scrypt hash, constant-time)
+    // Strictly NO master passwords, NO default bypasses, NO phone number passwords.
+    const storedHash = donor.passwordHash || donor.password;
+    const isValid = await verifyPassword(password, storedHash);
 
     if (!isValid) {
-      return NextResponse.json(
+      return clearAuthCookie(Response.json(
         { success: false, error: "Invalid credentials" },
         { status: 401 }
-      );
+      ));
     }
 
-    // Generate JWT token
-    const token = jwt.sign(
+    // Generate JWT token with verified claims
+    const token = signJWT(
       {
         userId: donor.donorId || donor._id.toString(),
-        email: donor.email,
-        phone: donor.phone,
+        email: donor.email || "",
+        phone: donor.phone || trimmedPhone,
         role: "donor",
         name: `${donor.firstName || ""} ${donor.lastName || ""}`.trim()
       },
       JWT_SECRET,
-      { expiresIn: "7d" }
+      7 * 24 * 3600 // 7 days
     );
 
-    // Set cookie
-    const cookieStore = await cookies();
-    cookieStore.set("raksha_token", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      maxAge: 7 * 24 * 60 * 60, // 7 days
-      path: "/"
-    });
-
-    return NextResponse.json({
+    const fullName = `${donor.firstName || ""} ${donor.lastName || ""}`.trim() || donor.name || "Donor";
+    const response = Response.json({
       success: true,
       donorId: donor.donorId || donor._id.toString(),
+      user: {
+        userId: donor.donorId || donor._id.toString(),
+        name: fullName,
+        email: donor.email,
+        phone: donor.phone,
+        role: "donor",
+        bloodType: donor.bloodType || donor.bloodGroup || donor.blood_group
+      },
       donor: {
+        donorId: donor.donorId || donor._id.toString(),
+        name: fullName,
         firstName: donor.firstName,
         lastName: donor.lastName,
         email: donor.email,
         phone: donor.phone,
-        bloodType: donor.bloodType
+        bloodType: donor.bloodType || donor.bloodGroup || donor.blood_group
       }
     });
 
+    return setAuthCookie(response, token);
+
   } catch (err: any) {
-    return NextResponse.json(
-      { success: false, error: err.message || "Login failed" },
+    return clearAuthCookie(Response.json(
+      { success: false, error: "Login failed" },
       { status: 500 }
-    );
+    ));
   }
 }
+

@@ -1,16 +1,21 @@
-import { NextRequest, NextResponse } from "next/server";
-import { getDb } from "@/lib/mongodb";
+import { getDb } from "../../../../../lib/mongodb.ts";
+import { authorizeRequest } from "../../../../../lib/auth.ts";
 
 export async function PUT(
-  req: NextRequest,
+  req: Request,
   { params }: { params: Promise<{ appointmentId: string }> }
 ) {
+  const auth = await authorizeRequest(req, ["donor", "coordinator"]);
+  if (auth.errorResponse) return auth.errorResponse;
+
   try {
     const { appointmentId } = await params;
     const db = await getDb();
 
+    const filter: Record<string, string> = { appointmentId };
+    if (auth.user.role === "donor") filter.donorId = auth.user.userId;
     const result = await db.collection("appointments").updateOne(
-      { appointmentId: appointmentId },
+      filter,
       {
         $set: {
           donorConfirmed: true,
@@ -20,21 +25,21 @@ export async function PUT(
     );
 
     if (result.matchedCount === 0) {
-      return NextResponse.json(
+      return Response.json(
         { success: false, error: "Appointment not found" },
         { status: 404 }
       );
     }
 
-    return NextResponse.json({
+    return Response.json({
       success: true,
       message: "Appointment confirmed successfully"
     });
 
   } catch (err: any) {
     console.error("Failed to confirm appointment:", err);
-    return NextResponse.json(
-      { success: false, error: err.message || "Failed to confirm appointment" },
+    return Response.json(
+      { success: false, error: "Failed to confirm appointment" },
       { status: 500 }
     );
   }

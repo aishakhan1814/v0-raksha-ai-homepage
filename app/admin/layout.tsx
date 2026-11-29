@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { verifyJWT } from "@/lib/auth";
+import { verifyAuth } from "@/lib/auth";
 
 export default async function AdminLayout({
   children,
@@ -14,14 +14,12 @@ export default async function AdminLayout({
     redirect("/signin?redirect=/admin");
   }
 
-  try {
-    const user = verifyJWT(token);
-    if (user.role !== "coordinator") {
-      redirect("/signin?error=forbidden");
-    }
-  } catch {
+  const auth = await verifyAuth(new Request("http://localhost/admin", { headers: { cookie: `raksha_token=${token}` } }));
+  if (!auth.authenticated || !auth.user) {
     redirect("/signin?redirect=/admin");
+    return null;
   }
+  if (auth.user.role !== "coordinator") redirect("/signin?error=forbidden");
 
   return <>{children}</>;
 }

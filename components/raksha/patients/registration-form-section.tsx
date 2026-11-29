@@ -53,20 +53,7 @@ export function RegistrationFormSection() {
       return;
     }
     
-    // Save to localStorage
-    const existingStr = localStorage.getItem("patient_registrations");
-    const existing = existingStr ? JSON.parse(existingStr) : [];
-    
-    const newReg = {
-      patientName: formData.patientName,
-      bloodType: formData.bloodType,
-      hospitalName: formData.hospitalName,
-      city: formData.city || "Hyderabad",
-      state: formData.state || "Telangana",
-      dateCreated: new Date().toISOString()
-    };
-    
-    localStorage.setItem("patient_registrations", JSON.stringify([newReg, ...existing]));
+    // Keep submitted patient details only in component memory; do not persist them in browser storage.
     setSubmitted(true);
   }
 

@@ -1,124 +1,160 @@
-import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
+import { getPersistentDb } from "../../../lib/mongodb.ts";
+import { getCoordinationEngine, type ActorContext } from "../../../lib/coordination/engine.ts";
+import { ABO_COMPATIBILITY_TABLE } from "../../../lib/coordination/types.ts";
+import type { BloodRequestInput } from "../../../lib/coordination/types.ts";
+import { authorizeRequest } from "../../../lib/auth.ts";
 
-export async function POST(req: NextRequest) {
+function normalizeBloodGroup(bg: string): string {
+  if (!bg) return "";
+  let cleaned = bg.trim().toUpperCase()
+    .replace(/\s*POSITIVE|\+VE/g, "+")
+    .replace(/\s*NEGATIVE|-VE/g, "-")
+    .replace(/\s+/g, "");
+  return cleaned;
+}
+
+export async function POST(req: Request) {
+  const auth = await authorizeRequest(req, ["patient", "coordinator"]);
+  if (auth.errorResponse) return auth.errorResponse;
   try {
-    const body = await req.json();
+    let body: any;
+    try {
+      body = await req.json();
+    } catch {
+      return Response.json(
+        { success: false, error: "Invalid JSON body" },
+        { status: 400 }
+      );
+    }
+
     const {
+      patientId: explicitPatientId,
+      patientName: explicitPatientName,
       donorId,
       donorName,
       patientBloodGroup,
+      bloodGroup,
       patientCity,
+      city,
+      hospital,
       diagnosis,
-      urgency,
-      phoneOverride, // Optional override for live testing
+      phoneOverride,
+      antibodyHistory
     } = body;
 
-    if (!donorId || !donorName || !patientBloodGroup || !patientCity) {
-      return NextResponse.json({ success: false, error: "Missing required fields" }, { status: 400 });
+    const engine = getCoordinationEngine();
+    const store = engine.getStore();
+    const db = await getPersistentDb();
+
+    // Resolve patient ownership from the signed session, never from body fields.
+    const patientId = auth.user.role === "patient" ? auth.user.userId : explicitPatientId;
+    if (!patientId || (auth.user.role === "patient" && explicitPatientId && explicitPatientId !== patientId)) {
+      return Response.json({ success: false, error: "Forbidden: SOS must target the authenticated patient" }, { status: 403 });
+    }
+    const patient = await db.collection("patients").findOne({ patientId });
+    if (!patient) {
+      return Response.json({ success: false, error: "Patient record not found for SOS request" }, { status: 404 });
     }
 
-    const { db } = await connectToDatabase();
-    const requestId = "REQ-" + Date.now();
-
-    // 1. Retrieve Donor details from Database to get their phone number
-    const donor = await db.collection("donors").findOne({
-      $or: [
-        { donorId: donorId },
-        { donor_id: donorId }
-      ]
-    });
-
-    // Determine target phone (use override if provided for demo testing)
-    const rawPhone = phoneOverride || donor?.phone || "";
-    let targetPhone = rawPhone.replace(/\s+/g, "");
-
-    // Format target phone to E.164 format (+91 for India by default if 10 digits)
-    if (targetPhone && !targetPhone.startsWith("+")) {
-      if (targetPhone.length === 10) {
-        targetPhone = "+91" + targetPhone;
-      } else {
-        targetPhone = "+" + targetPhone;
-      }
+    const patientName = `${patient.firstName || ""} ${patient.lastName || ""}`.trim();
+    const storedBlood = patient.bloodGroup || patient.blood_group || patient.bloodType || "";
+    const normalizedBg = normalizeBloodGroup(storedBlood);
+    const rawCity = patient.city || "";
+    if (!ABO_COMPATIBILITY_TABLE[normalizedBg] || !rawCity) {
+      return Response.json({ success: false, error: "Patient record requires a valid blood group and city before SOS" }, { status: 409 });
+    }
+    const requestedBlood = patientBloodGroup || bloodGroup;
+    if (auth.user.role === "patient" && requestedBlood && normalizeBloodGroup(requestedBlood) !== normalizedBg) {
+      return Response.json({ success: false, error: "SOS blood group must match the authenticated patient record" }, { status: 403 });
     }
 
-    // 2. Twilio automated dispatch integration
-    let twilioResult: any = { status: "not_configured" };
-    const twilioAccountSid = process.env.TWILIO_ACCOUNT_SID;
-    const twilioAuthToken = process.env.TWILIO_AUTH_TOKEN;
-    const twilioSmsFrom = process.env.TWILIO_SMS_FROM;
-    const twilioWhatsappFrom = process.env.TWILIO_WHATSAPP_FROM;
+    // 3. Duplicate SOS Protection: Check for recent active CRITICAL request
+    const existingRequests = await store.listRequests();
+    const nowMs = Date.now();
+    const activeDuplicate = existingRequests.find((r) =>
+      r.input.patientId === patientId &&
+      r.input.urgency === "CRITICAL" &&
+      r.status !== "COMPLETED" &&
+      r.status !== "CANCELLED" &&
+      r.status !== "COORDINATOR_REJECTED" &&
+      (nowMs - new Date(r.createdAt).getTime()) < 120000 // 2-minute suppression window
+    );
 
-    if (twilioAccountSid && twilioAuthToken && targetPhone) {
-      try {
-        const twilio = require("twilio");
-        const client = twilio(twilioAccountSid, twilioAuthToken);
-        
-        const messageBody = `[Raksha AI Emergency Match] Urgent blood donation request found. Blood type: ${patientBloodGroup} needed in ${patientCity} for a ${diagnosis || "Thalassemia"} patient. Ref ID: ${requestId}. Reply YES to accept.`;
-
-        let smsSid = null;
-        if (twilioSmsFrom) {
-          const smsRes = await client.messages.create({
-            body: messageBody,
-            from: twilioSmsFrom,
-            to: targetPhone,
-          });
-          smsSid = smsRes.sid;
-        }
-
-        let whatsappSid = null;
-        if (twilioWhatsappFrom) {
-          const formattedWhatsappFrom = twilioWhatsappFrom.startsWith("whatsapp:") 
-            ? twilioWhatsappFrom 
-            : `whatsapp:${twilioWhatsappFrom}`;
-          const whatsappRes = await client.messages.create({
-            body: messageBody,
-            from: formattedWhatsappFrom,
-            to: `whatsapp:${targetPhone}`,
-          });
-          whatsappSid = whatsappRes.sid;
-        }
-
-        twilioResult = {
-          status: "success",
-          smsSid,
-          whatsappSid,
-          targetPhone,
-        };
-      } catch (twilioErr: any) {
-        console.error("Twilio send failed:", twilioErr);
-        twilioResult = {
-          status: "error",
-          error: twilioErr.message || "Twilio API failure",
-          targetPhone,
-        };
-      }
+    if (activeDuplicate) {
+      return Response.json({
+        success: false,
+        error: "Duplicate emergency SOS: An active CRITICAL request is already in progress for this patient",
+        requestId: activeDuplicate.requestId,
+        status: activeDuplicate.status,
+        request: activeDuplicate
+      }, { status: 409 });
     }
 
-    // 3. Save blood request tracking record in MongoDB
-    await db.collection("blood_requests").insertOne({
-      requestId,
-      donorId,
-      donorName,
-      patientBloodGroup,
-      patientCity,
-      diagnosis: diagnosis || "Thalassemia",
-      urgency: urgency || "Standard",
-      status: "pending",
-      targetPhone,
-      twilio: twilioResult,
-      createdAt: new Date().toISOString(),
-    });
+    // 4. Create CRITICAL Blood Request via Coordination Engine
+    const requestInput: BloodRequestInput = {
+      patientId,
+      patientName: patientName || "Emergency Patient",
+      bloodGroup: normalizedBg,
+      city: rawCity,
+      unitsRequired: 1,
+      urgency: "CRITICAL",
+      hospital: hospital || "Emergency Care Unit",
+      diagnosis: patient.diagnosis || diagnosis || "Thalassemia Major (Emergency)",
+      antibodyHistory: Array.isArray(patient.antibodyHistory || patient.complication)
+        ? (patient.antibodyHistory || patient.complication)
+        : []
+    };
 
-    return NextResponse.json({
+    const actor: ActorContext = {
+      userId: auth.user.userId,
+      role: auth.user.role as "patient" | "coordinator"
+    };
+
+    const record = await engine.createRequest(requestInput, actor);
+
+    // 5. Mark as Escalated due to CRITICAL Emergency status
+    record.isEscalated = true;
+    record.escalationReason = "Emergency SOS Alert: Immediate blood requirement triggered";
+    record.escalatedAt = new Date().toISOString();
+    await store.saveRequest(record);
+
+    // 6. Automatically generate matching candidates for coordinator review
+    let matchedRecord = record;
+    try {
+      matchedRecord = await engine.generateMatches(record.requestId, {
+        userId: "system-emergency-dispatcher",
+        role: "system"
+      });
+      matchedRecord.isEscalated = true;
+      matchedRecord.escalationReason = "Emergency SOS Alert: Immediate blood requirement triggered";
+      await store.saveRequest(matchedRecord);
+    } catch (matchErr) {
+      console.warn("Auto-matching on emergency SOS fallback:", matchErr);
+    }
+
+    // 7. Notification Provider Status (Honest Reporting)
+    const hasLiveTwilio = !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN);
+    const notificationReport = hasLiveTwilio
+      ? { provider: "twilio", status: "configured", message: "Live SMS gateway active" }
+      : { provider: "mock", status: "mocked", message: "Local mock provider used. Live Twilio credentials unconfigured." };
+
+    return Response.json({
       success: true,
-      requestId,
-      targetPhone,
-      twilio: twilioResult,
-      message: `Request registered successfully. Twilio Status: ${twilioResult.status}`,
-    });
+      requestId: matchedRecord.requestId,
+      patientId,
+      status: matchedRecord.status,
+      urgency: "CRITICAL",
+      isEscalated: true,
+      notification: notificationReport,
+      request: matchedRecord,
+      message: `Emergency SOS triggered successfully with CRITICAL urgency. Notification: ${notificationReport.status}`
+    }, { status: 201 });
+
   } catch (err: any) {
-    console.error("Request donor failed:", err);
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+    console.error("Emergency SOS failed; persistent storage was not confirmed.");
+    return Response.json(
+      { success: false, error: err?.name === "DatabasePersistenceUnavailableError" || err?.name === "CoordinationPersistenceUnavailableError" ? "Persistent storage unavailable; no emergency request was confirmed." : "Emergency SOS could not be completed." },
+      { status: err?.name === "DatabasePersistenceUnavailableError" || err?.name === "CoordinationPersistenceUnavailableError" ? 503 : 500 }
+    );
   }
 }

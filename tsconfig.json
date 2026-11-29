@@ -13,6 +13,7 @@
     "esModuleInterop": true,
     "module": "esnext",
     "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
     "jsx": "react-jsx",
@@ -33,7 +34,9 @@
     "**/*.ts",
     "**/*.tsx",
     ".next/types/**/*.ts",
-    ".next/dev/types/**/*.ts"
+    ".next/dev/types/**/*.ts",
+    ".next-readiness-be18338b103f45e2b4ea051dbb8d369b/types/**/*.ts",
+    ".next-readiness-be18338b103f45e2b4ea051dbb8d369b/dev/types/**/*.ts"
   ],
   "exclude": [
     "node_modules"

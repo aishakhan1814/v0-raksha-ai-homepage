@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useLanguage, Language } from "@/context/LanguageContext";
 import { StatsPanel } from "@/components/raksha/console/stats-panel";
 import { DonorTable } from "@/components/raksha/console/donor-table";
@@ -53,21 +53,32 @@ export default function ConsolePage() {
   const [consoleData, setConsoleData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const loadGeneration = useRef(0);
+  const activeRequest = useRef<AbortController | null>(null);
 
   const loadData = async () => {
+    const generation = ++loadGeneration.current;
+    activeRequest.current?.abort();
+    const controller = new AbortController();
+    activeRequest.current = controller;
     try {
-      const res = await fetch("/api/console/data");
+      const res = await fetch("/api/console/data", { cache: "no-store", credentials: "same-origin", signal: controller.signal });
+      if (generation !== loadGeneration.current) return;
+      if (res.status === 401 || res.status === 403) { window.location.replace("/signin"); return; }
       const json = await res.json();
+      if (generation !== loadGeneration.current) return;
       if (json.success) {
         setConsoleData(json);
       } else {
+        setConsoleData(null);
         setError(json.error || "Failed to load console data");
       }
     } catch (err: any) {
+      if (generation !== loadGeneration.current || controller.signal.aborted) return;
       console.error("Failed loading console data:", err);
       setError(err.message || "Network error");
     } finally {
-      setLoading(false);
+      if (generation === loadGeneration.current) setLoading(false);
     }
   };
 
@@ -84,7 +95,7 @@ export default function ConsolePage() {
     loadData();
     // Poll data every 10 seconds for real-time console updates
     const interval = setInterval(loadData, 10000);
-    return () => clearInterval(interval);
+    return () => { clearInterval(interval); loadGeneration.current += 1; activeRequest.current?.abort(); };
   }, []);
 
   const handleTabChange = (newTab: Tab) => {

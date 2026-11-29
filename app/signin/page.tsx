@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
+import { announceAccountChange, clearPrivateClientState, endCurrentSession } from "../../lib/client-session";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 type AccountType = "patient" | "donor" | "";
@@ -136,6 +137,8 @@ export default function SignInPage() {
     setApiError("");
 
     try {
+      const ended = await endCurrentSession();
+      if (!ended) throw new Error("The previous session could not be invalidated. Please retry.");
       const res = await fetch("/api/auth/signin", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -148,44 +151,27 @@ export default function SignInPage() {
 
       if (res.ok) {
         const data = await res.json() as { role?: string };
-        let role = data.role ?? form.accountType;
-        
-        if (form.email.toLowerCase().endsWith("@raksha.ai")) {
-          role = "coordinator";
-        }
+        const role = data.role;
 
-        localStorage.setItem("raksha_user", JSON.stringify({
-          email: form.email,
-          role: role,
-          name: form.email.split("@")[0].toUpperCase()
-        }));
+        clearPrivateClientState();
+        announceAccountChange();
 
         setSuccessMsg("Sign in successful! Redirecting…");
         setTimeout(() => {
-          window.location.href = role === "donor" ? "/dashboard/donor" : role === "patient" ? "/dashboard/patient" : "/console";
+          window.location.replace(role === "donor" ? "/dashboard/donor" : role === "patient" ? "/dashboard/patient" : "/console");
         }, 800);
       } else {
         const data = await res.json().catch(() => ({})) as { error?: string; message?: string };
         setApiError(data.error ?? data.message ?? "Invalid credentials. Please try again.");
+        clearPrivateClientState();
+        announceAccountChange();
         setLoading(false);
       }
-    } catch {
-      // Backend not available — dev/preview fallback
-      let role: string = form.accountType;
-      if (form.email.toLowerCase().endsWith("@raksha.ai")) {
-        role = "coordinator";
-      }
-
-      localStorage.setItem("raksha_user", JSON.stringify({
-        email: form.email,
-        role: role,
-        name: form.email.split("@")[0].toUpperCase()
-      }));
-
-      setSuccessMsg("Redirecting to dashboard…");
-      setTimeout(() => {
-        window.location.href = role === "donor" ? "/dashboard/donor" : role === "patient" ? "/dashboard/patient" : "/console";
-      }, 800);
+    } catch (error) {
+      clearPrivateClientState();
+      announceAccountChange();
+      setApiError(error instanceof Error ? error.message : "Sign in failed. Please retry.");
+      setLoading(false);
     }
   }
 

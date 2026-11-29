@@ -27,6 +27,7 @@ import { CoordinationStore, getCoordinationStore } from "./store.ts";
 import { NotificationDispatcher } from "./notifications/dispatcher.ts";
 import { MockNotificationProvider } from "./notifications/mock-provider.ts";
 import { maskPhoneNumber } from "./notifications/interface.ts";
+import { buildDonorStatusFeatures, predictDonorStatus } from "../ml/donor-status.ts";
 
 export interface ActorContext {
   userId: string;
@@ -42,6 +43,7 @@ const CITY_COORDS: Record<string, { lat: number; lon: number }> = {
   mumbai: { lat: 19.076, lon: 72.8777 },
   pune: { lat: 18.5204, lon: 73.8567 },
   bangalore: { lat: 12.9716, lon: 77.5946 },
+  bengaluru: { lat: 12.9716, lon: 77.5946 },
   chennai: { lat: 13.0827, lon: 80.2707 },
   delhi: { lat: 28.7041, lon: 77.1025 },
   kolkata: { lat: 22.5726, lon: 88.3639 },
@@ -65,6 +67,20 @@ function haversineDistance(lat1: number, lon1: number, lat2: number, lon2: numbe
       Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return parseFloat((R * c).toFixed(1));
+}
+
+async function mapWithConcurrency<T, R>(items: T[], concurrency: number, mapper: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= items.length) return;
+      results[index] = await mapper(items[index]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 export class CoordinationEngine {
@@ -137,7 +153,7 @@ export class CoordinationEngine {
   /**
    * STAGE 1 & 2: Blood Request Creation & Validation
    */
-  async createRequest(input: BloodRequestInput, actor: ActorContext): Promise<BloodRequestRecord> {
+  async createRequest(input: BloodRequestInput, actor: ActorContext, stableRequestId?: string): Promise<BloodRequestRecord> {
     // 1. Input Validation
     if (!input.patientId || !input.patientId.trim()) {
       throw new Error("Missing required field: patientId");
@@ -164,7 +180,7 @@ export class CoordinationEngine {
     const units = input.unitsRequired && input.unitsRequired > 0 ? input.unitsRequired : 1;
     const urgency = input.urgency || "ROUTINE";
     const now = new Date().toISOString();
-    const requestId = `REQ-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+    const requestId = stableRequestId || `REQ-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
 
     const record: BloodRequestRecord = {
       requestId,
@@ -188,7 +204,9 @@ export class CoordinationEngine {
     };
 
     const auditEvent: AuditEvent = {
-      eventId: `EVT-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+      eventId: stableRequestId
+        ? `EVT-REQUEST-CREATED-${stableRequestId}`
+        : `EVT-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
       timestamp: now,
       fromStatus: "CREATED",
       toStatus: "CREATED",
@@ -228,8 +246,15 @@ export class CoordinationEngine {
 
     const donors = await this.store.getDonors();
     const patientBlood = request.input.bloodGroup;
-    const patientCity = (request.input.city || "hyderabad").toLowerCase().trim();
-    const pCoords = CITY_COORDS[patientCity] || { lat: 17.385, lon: 78.4867 };
+    const patientCity = request.input.city.toLowerCase().trim();
+    const pCoords = CITY_COORDS[patientCity] || (
+      Number.isFinite(request.input.latitude) && Number.isFinite(request.input.longitude)
+        ? { lat: request.input.latitude as number, lon: request.input.longitude as number }
+        : null
+    );
+    if (!pCoords) {
+      throw new Error("Patient location is unavailable; matching cannot estimate a distance.");
+    }
     const antibodyHistory = request.input.antibodyHistory || [];
     const maxCandidates = options.maxCandidates || 5;
     const maxDistanceKm = options.maxDistanceKm || 100;
@@ -238,16 +263,20 @@ export class CoordinationEngine {
     const candidates: DonorCandidate[] = [];
 
     for (const d of donors) {
-      const donorId = d.donorId || d.donor_id || `DNR-${Math.random().toString(36).substring(2, 7)}`;
+      if (request.input.antibodyHistoryStatus === "not_recorded") break;
+      const donorId = d.donorId || d.donor_id;
+      if (!donorId) continue;
       const donorBlood = (d.bloodType || d.bloodGroup || d.blood_group || "").trim().toUpperCase();
       const donorCity = (d.city || "").toLowerCase().trim();
-      const donorCoords = CITY_COORDS[donorCity] || {
-        lat: d.latitude || d.lat || 17.385,
-        lon: d.longitude || d.lon || 78.4867
-      };
+      const donorCoords = CITY_COORDS[donorCity] || (
+        Number.isFinite(d.latitude ?? d.lat) && Number.isFinite(d.longitude ?? d.lon)
+          ? { lat: Number(d.latitude ?? d.lat), lon: Number(d.longitude ?? d.lon) }
+          : null
+      );
+      if (!donorCoords) continue;
 
       // 0. Hard Filter: Donor Opt-Out Status (Respect donor communication preferences)
-      const donorPhone = d.phone || d.mobile || d.phoneNumber || "+919876543210";
+      const donorPhone = d.phone || d.mobile || d.phoneNumber || "";
       const isOptedOut = await this.store.isDonorOptedOut(donorId, donorPhone);
       if (isOptedOut) continue;
 
@@ -257,32 +286,31 @@ export class CoordinationEngine {
       if (!isAboCompatible) continue;
 
       // 2. Hard Filter: Medical Eligibility (self-reported conditions)
-      const hasConditions = d.hasConditions === "yes" || d.has_conditions === true || d.hasConditions === true;
-      if (hasConditions) continue;
+      const conditionStatus = d.hasConditions ?? d.has_conditions;
+      if (!(conditionStatus === "no" || conditionStatus === false)) continue;
+      const persistedEligibility = d.eligibilityStatus ?? d.eligibility_status;
+      if (typeof persistedEligibility === "string" && persistedEligibility.trim().toLowerCase() === "not eligible") continue;
 
       // 3. Proximity Distance
       const dist = haversineDistance(pCoords.lat, pCoords.lon, donorCoords.lat, donorCoords.lon);
       if (dist > maxDistanceKm) continue;
 
       // 4. Activity Interval (90-day minimum for whole blood)
-      let daysSinceLast = 999;
-      if (d.lastDonated || d.last_donation_date || d.last_donated) {
-        try {
-          const lastDate = new Date(d.lastDonated || d.last_donation_date || d.last_donated);
-          daysSinceLast = Math.floor((refDate.getTime() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
-        } catch {
-          daysSinceLast = 999;
-        }
-      }
+      const lastDonationValue = d.lastDonated || d.last_donation_date || d.last_donated;
+      if (!lastDonationValue) continue;
+      const lastDate = new Date(lastDonationValue);
+      if (!Number.isFinite(lastDate.getTime()) || lastDate.getTime() > refDate.getTime()) continue;
+      const daysSinceLast = Math.floor((refDate.getTime() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
       const activityStatus = daysSinceLast >= 90 ? "ACTIVE" : "INACTIVE";
       if (activityStatus === "INACTIVE") continue;
 
       // 5. Minor Antigen Matching (Alloimmunization Risk)
       let isAntigenCompatible = true;
       let alloimmunizationRisk: "LOW" | "MODERATE" | "HIGH" = "LOW";
-      const extendedAntigens = d.extendedAntigens || d.extended_antigens || [];
+      const extendedAntigens = d.extendedAntigens ?? d.extended_antigens;
 
       if (antibodyHistory.length > 0) {
+        if (!Array.isArray(extendedAntigens)) continue;
         const conflicts = antibodyHistory.filter((ab) => extendedAntigens.includes(ab));
         if (conflicts.length > 0) {
           isAntigenCompatible = false;
@@ -300,13 +328,13 @@ export class CoordinationEngine {
       let compositeScore = Math.round(0.4 * 100 + 0.3 * distanceScore + 0.2 * activityScore + 0.1 * antigenScore);
 
       const donorName = `${d.firstName || ""} ${d.lastName || ""}`.trim() || d.donor_name || "Anonymous Donor";
-      const rawPhone = d.phone || d.mobile || "+919876543210";
+      const rawPhone = d.phone || d.mobile || "";
 
       candidates.push({
         donorId,
         donorName,
         bloodGroup: donorBlood,
-        city: d.city || "Hyderabad",
+        city: d.city || "Location unavailable",
         distanceKm: dist,
         isAboCompatible,
         isAntigenCompatible,
@@ -320,9 +348,49 @@ export class CoordinationEngine {
       });
     }
 
-    // Sort descending by compositeScore
+    // Deterministic compatibility/clinical rules choose the candidate set first.
+    // ML can only reorder this already-filtered shortlist; it cannot add or remove donors.
     candidates.sort((a, b) => b.compositeScore - a.compositeScore);
     request.candidates = candidates.slice(0, maxCandidates);
+    request.clinicalMatchingStatus = request.input.antibodyHistoryStatus === "not_recorded"
+      ? { status: "BLOCKED", reason: "antibody_history_not_recorded" }
+      : { status: "READY" };
+    if (request.candidates.length === 0) {
+      request.mlPrioritization = { status: "UNAVAILABLE", reason: "no_candidates" };
+    } else {
+      const donorById = new Map(donors.map((donor) => [donor.donorId || donor.donor_id, donor]));
+      const shortlistFeatures = request.candidates.map((candidate) => {
+        const donor = donorById.get(candidate.donorId);
+        return donor ? buildDonorStatusFeatures(donor) : null;
+      });
+
+      if (shortlistFeatures.some((features) => features === null)) {
+        request.mlPrioritization = { status: "UNAVAILABLE", reason: "features_missing" };
+      } else {
+        const outcomes = await mapWithConcurrency(shortlistFeatures as NonNullable<typeof shortlistFeatures[number]>[], 4, (features) =>
+          predictDonorStatus(features)
+        );
+        if (outcomes.every((outcome) => outcome.ok)) {
+          const predictions = outcomes.map((outcome) => outcome.ok ? outcome.prediction : null);
+          const activeProbabilityByDonor = new Map(request.candidates.map((candidate, index) => [
+            candidate.donorId,
+            predictions[index]!.probabilities.active,
+          ]));
+          request.candidates.sort((a, b) =>
+            (activeProbabilityByDonor.get(b.donorId)! - activeProbabilityByDonor.get(a.donorId)!) ||
+            (b.compositeScore - a.compositeScore) ||
+            a.donorId.localeCompare(b.donorId)
+          );
+          request.mlPrioritization = { status: "APPLIED", modelVersion: predictions[0]!.model_version };
+        } else {
+          const unavailable = outcomes.find((outcome) => !outcome.ok);
+          request.mlPrioritization = {
+            status: "UNAVAILABLE",
+            reason: unavailable && !unavailable.ok ? unavailable.reason : "upstream_error",
+          };
+        }
+      }
+    }
 
     this.validateTransition(request.status, "PENDING_COORDINATOR_REVIEW");
     await this.recordAuditEvent(
@@ -331,7 +399,7 @@ export class CoordinationEngine {
       "MATCHES_GENERATED",
       actor,
       `Generated ${request.candidates.length} compatible candidates for coordinator review`,
-      { candidatesCount: request.candidates.length }
+      { candidatesCount: request.candidates.length, mlPrioritization: request.mlPrioritization }
     );
 
     return request;
@@ -719,4 +787,8 @@ export function getCoordinationEngine(): CoordinationEngine {
     _engineInstance = new CoordinationEngine();
   }
   return _engineInstance;
+}
+
+export function setCoordinationEngineForTesting(engine: CoordinationEngine | null): void {
+  _engineInstance = engine;
 }

@@ -32,9 +32,9 @@ export default function PatientSearchPage() {
     city: "",
     latitude: 0,
     longitude: 0,
-    transfusion_count: 0,
+    transfusion_count: null as number | null,
     last_transfusion_date: "",
-    diagnosis: "Thalassemia",
+    diagnosis: "",
     antibody_history: [] as string[],
   });
 
@@ -267,12 +267,13 @@ export default function PatientSearchPage() {
               />
             </div>
             <div>
-              {label("Diagnosis")}
+              {label("Self-reported diagnosis (optional)")}
               <select
                 value={form.diagnosis}
                 onChange={(e) => setForm((f) => ({ ...f, diagnosis: e.target.value }))}
                 style={{ ...inputStyle, cursor: "pointer" }}
               >
+                <option value="">Not recorded</option>
                 <option>Thalassemia</option>
                 <option>Sickle Cell Anemia</option>
                 <option>Aplastic Anemia</option>
@@ -283,12 +284,13 @@ export default function PatientSearchPage() {
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "20px", marginBottom: "24px" }}>
             <div>
-              {label("Prior Transfusions")}
+              {label("Prior transfusions (optional; self-reported)")}
               <input
                 type="number"
                 min={0}
-                value={form.transfusion_count}
-                onChange={(e) => setForm((f) => ({ ...f, transfusion_count: parseInt(e.target.value) || 0 }))}
+                value={form.transfusion_count ?? ""}
+                placeholder="Not recorded"
+                onChange={(e) => setForm((f) => ({ ...f, transfusion_count: e.target.value === "" ? null : Number(e.target.value) }))}
                 style={inputStyle}
               />
             </div>

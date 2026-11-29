@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from "react";
 import { Navbar } from "@/components/raksha/navbar";
 import { Footer } from "@/components/raksha/footer";
+import { endCurrentSession } from "@/lib/client-session";
 
 // ─── Interfaces ──────────────────────────────────────────────────────────────
 interface Donor {
@@ -46,7 +47,7 @@ type TabType = "dashboard" | "donors" | "patients" | "register" | "config" | "ou
 
 export default function AdminPage() {
   // Auth state
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [isAuthenticated, setIsAuthenticated] = useState(true);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState("");
@@ -92,13 +93,19 @@ export default function AdminPage() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const apiUrl = process.env.NEXT_PUBLIC_API_URL || "https://bqg26gk0l4.execute-api.ap-south-1.amazonaws.com/dev";
 
-  // Check session cache on mount
+  // The server layout authenticates and authorizes the coordinator session.
   useEffect(() => {
-    const isAuth = sessionStorage.getItem("raksha_admin_auth") === "true";
-    if (isAuth) {
-      setIsAuthenticated(true);
-      fetchDatabaseData();
-    }
+    let active = true;
+    fetch("/api/auth/me", { cache: "no-store", credentials: "same-origin" })
+      .then((response) => response.ok ? response.json() : null)
+      .then((data) => {
+        if (!active) return;
+        if (!data?.success || data.user?.role !== "coordinator") { window.location.replace("/signin"); return; }
+        setIsAuthenticated(true);
+        void fetchDatabaseData();
+      })
+      .catch(() => { if (active) window.location.replace("/signin"); });
+    return () => { active = false; };
   }, []);
 
   // Animated background grid canvas
@@ -165,36 +172,18 @@ export default function AdminPage() {
     }
   }
 
-  // Handle Login
+  // Use the shared authentication flow; never authenticate a local demo account.
   function handleLogin(e: React.FormEvent) {
     e.preventDefault();
-    setLoginLoading(true);
-    setLoginError("");
-    
-    // Demo administrator credentials
-    if (email.trim().toLowerCase() === "admin@raksha.ai" && password === "admin@raksha2026") {
-      setTimeout(() => {
-        setIsAuthenticated(true);
-        sessionStorage.setItem("raksha_admin_auth", "true");
-        setLoginLoading(false);
-        fetchDatabaseData();
-      }, 700);
-    } else {
-      setTimeout(() => {
-        setLoginError("Invalid administrator credentials. Access Denied.");
-        setLoginLoading(false);
-      }, 500);
-    }
+    window.location.replace("/signin");
   }
 
   // Handle Logout
-  function handleLogout() {
-    sessionStorage.removeItem("raksha_admin_auth");
-    setIsAuthenticated(false);
-    setEmail("");
-    setPassword("");
+  async function handleLogout() {
     setDonors([]);
     setPatients([]);
+    await endCurrentSession().catch(() => false);
+    window.location.replace("/signin");
   }
 
   // Delete Donor

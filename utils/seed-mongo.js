@@ -1,4 +1,4 @@
-const { MongoClient } = require("mongodb");
+﻿const { MongoClient } = require("mongodb");
 const fs = require("fs");
 const path = require("path");
 
@@ -23,7 +23,7 @@ try {
 const MONGODB_URI = process.env.MONGODB_URI || "mongodb://localhost:27017/raksha";
 
 async function main() {
-  console.log("Connecting to MongoDB at:", MONGODB_URI);
+  console.log("Connecting to configured MongoDB endpoint.");
   const client = new MongoClient(MONGODB_URI);
   
   try {
@@ -113,3 +113,4 @@ async function main() {
 }
 
 main();
+

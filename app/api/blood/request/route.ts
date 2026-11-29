@@ -1,5 +1,9 @@
-import { NextResponse } from "next/server";
-import { getDb } from "@/lib/mongodb";
+import crypto from "node:crypto";
+import { getDb, getPersistentDb } from "../../../../lib/mongodb.ts";
+import { getCoordinationEngine, type ActorContext } from "../../../../lib/coordination/engine.ts";
+import { ABO_COMPATIBILITY_TABLE } from "../../../../lib/coordination/types.ts";
+import type { BloodRequestInput } from "../../../../lib/coordination/types.ts";
+import { authorizeRequest, verifyAuth, hashPassword, verifyPassword, signJWT, JWT_SECRET } from "../../../../lib/auth.ts";
 
 const CITY_COORDS: Record<string, { lat: number; lon: number }> = {
   hyderabad: { lat: 17.385, lon: 78.4867 },
@@ -22,9 +26,28 @@ const CITY_COORDS: Record<string, { lat: number; lon: number }> = {
   nizamabad: { lat: 18.6725, lon: 78.0941 },
 };
 
+function normalizeBloodGroup(bg: string): string {
+  if (!bg) return "";
+  let cleaned = bg.trim().toUpperCase()
+    .replace(/\s*POSITIVE|\+VE/g, "+")
+    .replace(/\s*NEGATIVE|-VE/g, "-")
+    .replace(/\s+/g, "");
+  return cleaned;
+}
+
 export async function POST(request: Request) {
+  let isNewSignupForError = false;
   try {
-    const body = await request.json();
+    let body: any;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json(
+        { success: false, error: "Invalid JSON payload" },
+        { status: 400 }
+      );
+    }
+
     const {
       firstName,
       lastName,
@@ -42,111 +65,333 @@ export async function POST(request: Request) {
       hematologist,
       lastHb,
       medications,
-      complication, // Antibody history (array)
-      source,
+      complication,
       emergencyName,
       emergencyPhone,
       emergencyRelation,
       donorCount,
+      unitsRequired,
+      urgency,
       notif,
       consent1,
-      consent2
+      consent2,
+      patientId: customPatientId,
+      password
     } = body;
 
+    // This endpoint supports first-time patient signup. Existing patient records
+    // can only submit another request after authenticating as that patient.
+    const auth = await verifyAuth(request);
+    const authenticatedUser = auth.authenticated ? auth.user : null;
+    if (auth.authenticated && !authenticatedUser) {
+      return Response.json({ success: false, error: "Authentication required" }, { status: 401 });
+    }
+    const hasAuthHeader = !!request.headers.get("authorization");
+    const hasAuthCookie = /(?:^|;\s*)raksha_token=/.test(request.headers.get("cookie") || "");
+    if ((hasAuthHeader || hasAuthCookie) && !auth.authenticated) {
+      return Response.json({ success: false, error: "Authentication required" }, { status: 401 });
+    }
+    if (authenticatedUser && authenticatedUser.role !== "patient") {
+      return Response.json({ success: false, error: "Forbidden: patient access required" }, { status: 403 });
+    }
+
+    // 1. Validate required fields
     if (!firstName || !lastName || !phone || !bloodGroup || !address) {
-      return NextResponse.json(
+      return Response.json(
         { success: false, error: "Missing required fields (Name, Phone, Blood Group, Address)" },
         { status: 400 }
       );
     }
 
-    const db = await getDb();
+    const normalizedBg = normalizeBloodGroup(bloodGroup);
+    if (!ABO_COMPATIBILITY_TABLE[normalizedBg]) {
+      return Response.json(
+        {
+          success: false,
+          error: `Invalid blood group '${bloodGroup}'. Must be one of: ${Object.keys(ABO_COMPATIBILITY_TABLE).join(", ")}`
+        },
+        { status: 400 }
+      );
+    }
+
+    const db = await getPersistentDb();
     
     // Resolve city and coordinates
     const city = address.split(",").pop()?.trim() || "Hyderabad";
     const cityKey = city.toLowerCase();
-    const coords = CITY_COORDS[cityKey] || { lat: 17.385, lon: 78.4867 };
+    const coords = CITY_COORDS[cityKey];
+    if (!coords) return Response.json({ success: false, error: "A supported city is required; location cannot be inferred" }, { status: 400 });
 
-    // Generate IDs
-    const randCode = Math.random().toString(36).substring(2, 6).toUpperCase();
-    const patientId = `RKSH-${firstName.toUpperCase().substring(0, 4)}${randCode}`;
-    const requestId = `REQ-${Date.now()}`;
+    // 2. Resolve patient identity from the verified session, or create a new
+    // account only when email/password are supplied and the identifiers are unused.
+    const cleanPhone = phone.trim();
+    const cleanEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+    let patientId: string;
+    let patientRecord: any = null;
+    const isNewSignup = !authenticatedUser;
+    isNewSignupForError = isNewSignup;
 
-    // 1. Insert patient profile
-    const newPatient = {
+    if (isNewSignup) {
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || typeof password !== "string" || password.length < 8) {
+        return Response.json({ success: false, error: "A valid email and password of at least 8 characters are required to register" }, { status: 400 });
+      }
+      const existing = await db.collection("patients").findOne({ $or: [{ email: cleanEmail }, { phone: cleanPhone }] });
+      if (existing) {
+        const matchingIdentifiers = existing.email === cleanEmail && existing.phone === cleanPhone;
+        const resumable = existing.signupStatus === "request_pending" && matchingIdentifiers &&
+          await verifyPassword(password, existing.passwordHash);
+        if (!resumable) {
+          return Response.json({ success: false, error: "An account already exists for this email or phone. Sign in to continue." }, { status: 409 });
+        }
+        patientRecord = existing;
+        patientId = existing.patientId;
+      } else {
+        const signupKey = crypto.createHmac("sha256", JWT_SECRET)
+          .update(`${cleanEmail}|${cleanPhone}`)
+          .digest("hex");
+        patientId = `RKSH-${signupKey.slice(0, 20).toUpperCase()}`;
+      }
+    } else {
+      patientId = authenticatedUser.userId;
+      if (customPatientId && customPatientId !== patientId) {
+        return Response.json({ success: false, error: "Forbidden: patient requests must use the authenticated patient identity" }, { status: 403 });
+      }
+      patientRecord = await db.collection("patients").findOne({ patientId });
+      if (!patientRecord) {
+        return Response.json({ success: false, error: "Patient record not found for authenticated request" }, { status: 404 });
+      }
+    }
+
+    // 3. Build the new patient profile. Authenticated patient profiles are read-only here.
+    const reportedComplications = Array.isArray(complication)
+      ? complication
+      : complication
+      ? [String(complication)]
+      : [];
+
+    const patientDoc = {
       patientId,
-      firstName,
-      lastName,
-      phone: phone.trim(),
-      email: email ? email.trim() : "",
-      bloodGroup,
-      rhFactor: bloodGroup.includes("+") ? "Positive" : "Negative",
-      blood_group: bloodGroup.includes("+") ? `${bloodGroup[0]} Positive` : `${bloodGroup[0]} Negative`,
+      firstName: firstName.trim(),
+      lastName: lastName.trim(),
+      phone: cleanPhone,
+      email: cleanEmail,
+      bloodGroup: normalizedBg,
+      rhFactor: normalizedBg.includes("+") ? "Positive" : "Negative",
+      blood_group: normalizedBg.includes("+") ? `${normalizedBg[0]} Positive` : `${normalizedBg[0]} Negative`,
       city,
       state: "",
       latitude: coords.lat,
       longitude: coords.lon,
-      dob,
-      gender,
-      diagnosis: diagnosis || "Thalassemia Major",
-      transfusionCount: parseInt(donorCount) || 0,
-      transfusionFreq: transfusionFreq || "Every 21 days",
-      hospital: hospital || "Rainbow Hospital",
-      hematologist: hematologist || "Staff Physician",
+      dob: dob || "",
+      gender: gender || "",
+      diagnosis: diagnosis || null,
+      transfusionCount: donorCount === undefined || donorCount === null || donorCount === "" ? null : (parseInt(donorCount) || 0),
+      transfusionFreq: transfusionFreq || null,
+      hospital: hospital || null,
+      hematologist: hematologist || null,
       medications: medications || "",
       parentName: parentName || "",
       parentPhone: parentPhone || "",
       emergencyName: emergencyName || "",
       emergencyPhone: emergencyPhone || "",
       emergencyRelation: emergencyRelation || "",
-      antibodyHistory: Array.isArray(complication) ? complication : [],
-      complication: Array.isArray(complication) ? complication : [],
+      antibodyHistory: null,
+      antibodyHistorySource: "not_recorded",
+      complication: reportedComplications,
       assignedDonors: [],
-      hemoglobinHistory: [
-        {
-          date: new Date().toISOString().split("T")[0],
-          hb: parseFloat(lastHb) || 8.0
-        }
-      ],
+      hemoglobinHistory: lastHb !== undefined && lastHb !== null && lastHb !== "" && Number.isFinite(Number(lastHb))
+        ? [{ measurementDate: null, hb: Number(lastHb), recordedAt: new Date().toISOString(), source: "patient_self_reported", verified: false }]
+        : [],
       notif: notif || ["sms", "whatsapp"],
       consent1: !!consent1,
       consent2: !!consent2,
       isActive: true,
-      createdAt: new Date().toISOString(),
+      ...(isNewSignup && !patientRecord ? { passwordHash: await hashPassword(password) } : {}),
       updatedAt: new Date().toISOString()
     };
 
-    await db.collection("patients").insertOne(newPatient);
+    if (isNewSignup && !patientRecord) {
+      if (!hospital?.trim()) {
+        return Response.json({ success: false, error: "Hospital is required to create the initial coordination request" }, { status: 400 });
+      }
+      const signupKey = crypto.createHmac("sha256", JWT_SECRET)
+        .update(`${cleanEmail}|${cleanPhone}`)
+        .digest("hex");
+      const stableRequestId = `REQ-INITIAL-${signupKey.slice(0, 24).toUpperCase()}`;
+      patientRecord = {
+        ...patientDoc,
+        _id: `patient-signup-${signupKey}`,
+        signupStatus: "request_pending",
+        initialRequestId: stableRequestId,
+        createdAt: new Date().toISOString()
+      };
+      const reservation = await db.collection("patients").updateOne(
+        { _id: patientRecord._id },
+        { $setOnInsert: patientRecord },
+        { upsert: true }
+      );
+      if (reservation?.acknowledged === false) throw new Error("Patient signup reservation was not acknowledged");
+      patientRecord = await db.collection("patients").findOne({ _id: patientRecord._id });
+      if (!patientRecord) throw new Error("Patient signup reservation could not be read back");
+      if (patientRecord.email !== cleanEmail || patientRecord.phone !== cleanPhone) {
+        return Response.json({ success: false, error: "An account already exists for this email or phone. Sign in to continue." }, { status: 409 });
+      }
+      patientId = patientRecord.patientId;
+    } else if (isNewSignup) {
+      // A prior attempt reserved this account before request persistence failed.
+      // Retry resumes the same patient and stable initial request identity.
+      patientRecord = await db.collection("patients").findOne({ patientId });
+      if (!patientRecord || patientRecord.signupStatus !== "request_pending") {
+        return Response.json({ success: false, error: "Signup recovery is unavailable; sign in or contact support." }, { status: 409 });
+      }
+    }
 
-    // 2. Insert blood request
-    const newRequest = {
-      requestId,
+    // 4. Duplicate Request Protection via Coordination Engine Store
+    const engine = getCoordinationEngine();
+    const initialRequestId = isNewSignup ? patientRecord.initialRequestId : undefined;
+    const recoveredInitialRequest = initialRequestId
+      ? await engine.getStore().getRequest(initialRequestId)
+      : null;
+    const existingRequests = recoveredInitialRequest ? [] : await engine.getStore().listRequests();
+    const activeDuplicate = existingRequests.find((r) =>
+      r.input.patientId === patientId &&
+      r.status !== "COMPLETED" &&
+      r.status !== "CANCELLED" &&
+      r.status !== "COORDINATOR_REJECTED" &&
+      r.input.bloodGroup === normalizedBg
+    );
+
+    if (activeDuplicate) {
+      return Response.json({
+        success: false,
+        error: "Duplicate request: An active blood request already exists for this patient",
+        requestId: activeDuplicate.requestId,
+        status: activeDuplicate.status,
+        request: activeDuplicate
+      }, { status: 409 });
+    }
+
+    // 5. Create Blood Request conforming strictly to BloodRequestRecord schema
+    const units = parseInt(unitsRequired) || parseInt(donorCount) || 1;
+    const standardUrgency = (urgency === "CRITICAL" || urgency === "URGENT") ? urgency : "ROUTINE";
+
+    // For authenticated requests, use clinical and identity values from the
+    // stored patient record instead of accepting a body-supplied identity.
+    const requestBloodGroup = isNewSignup ? normalizedBg : normalizeBloodGroup(patientRecord.bloodGroup || patientRecord.blood_group || "");
+    if (!ABO_COMPATIBILITY_TABLE[requestBloodGroup]) {
+      return Response.json({ success: false, error: "Patient record has an invalid blood group; coordinator review is required" }, { status: 409 });
+    }
+    const requestCity = isNewSignup ? city : (patientRecord.city || city);
+    const requestHospital = isNewSignup ? (patientRecord.hospital || hospital || "") : (patientRecord.hospital || hospital || "");
+    const hasCoordinatorRecordedAntibodies = Array.isArray(patientRecord.antibodyHistory) && patientRecord.antibodyHistorySource === "coordinator_recorded";
+    const requestAntibodies = hasCoordinatorRecordedAntibodies ? patientRecord.antibodyHistory : undefined;
+
+    const requestInput: BloodRequestInput = {
       patientId,
-      patientName: `${firstName} ${lastName}`.trim(),
-      patientBloodGroup: bloodGroup,
-      patientCity: city,
-      diagnosis: diagnosis || "Thalassemia Major",
-      urgency: "Standard",
-      status: "pending",
-      requestedAt: new Date().toISOString(),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      patientName: isNewSignup ? `${firstName} ${lastName}`.trim() : `${patientRecord.firstName || ""} ${patientRecord.lastName || ""}`.trim(),
+      bloodGroup: requestBloodGroup,
+      city: requestCity,
+      latitude: isNewSignup ? coords.lat : patientRecord.latitude,
+      longitude: isNewSignup ? coords.lon : patientRecord.longitude,
+      unitsRequired: units,
+      urgency: standardUrgency,
+      diagnosis: isNewSignup ? (diagnosis || null) : (patientRecord.diagnosis || diagnosis || null),
+      hospital: requestHospital,
+      hematologist: isNewSignup ? (hematologist || null) : (patientRecord.hematologist || null),
+      antibodyHistory: requestAntibodies,
+      antibodyHistoryStatus: hasCoordinatorRecordedAntibodies ? "recorded" : "not_recorded"
     };
 
-    await db.collection("blood_requests").insertOne(newRequest);
+    const actor: ActorContext = {
+      userId: authenticatedUser?.userId ?? patientId,
+      role: "patient",
+      email: authenticatedUser?.email ?? cleanEmail
+    };
 
-    return NextResponse.json({
+    const record = recoveredInitialRequest || await engine.createRequest(requestInput, actor, initialRequestId);
+
+    if (isNewSignup) {
+      const completion = await db.collection("patients").updateOne(
+        { patientId, signupStatus: "request_pending", initialRequestId },
+        { $set: { signupStatus: "complete", initialRequestCompletedAt: new Date().toISOString() } }
+      );
+      if (completion?.acknowledged === false || completion?.matchedCount === 0) {
+        throw new Error("Patient signup completion was not acknowledged");
+      }
+    }
+
+    const response = Response.json({
       success: true,
-      requestId,
+      requestId: record.requestId,
       patientId,
-      message: "Patient registered and blood request created successfully"
-    });
+      status: record.status,
+      request: record,
+      user: isNewSignup ? {
+        userId: patientId,
+        email: cleanEmail,
+        phone: cleanPhone,
+        role: "patient",
+        name: `${firstName} ${lastName}`.trim()
+      } : {
+        userId: authenticatedUser?.userId ?? patientId,
+        email: authenticatedUser?.email ?? cleanEmail,
+        phone: authenticatedUser?.phone ?? cleanPhone,
+        role: "patient",
+        name: authenticatedUser?.name ?? `${firstName} ${lastName}`.trim()
+      },
+      message: isNewSignup
+        ? "Patient account registered and coordination blood request created successfully"
+        : "Coordination blood request created successfully"
+    }, { status: 201 });
+
+    if (isNewSignup) {
+      const token = signJWT({
+        userId: patientId,
+        email: cleanEmail,
+        phone: cleanPhone,
+        role: "patient",
+        name: `${firstName} ${lastName}`.trim()
+      }, JWT_SECRET, 7 * 24 * 3600);
+      response.headers.set("Set-Cookie", `raksha_token=${token}; Path=/; Max-Age=${7 * 24 * 60 * 60}; HttpOnly; SameSite=Lax${process.env.NODE_ENV === "production" ? "; Secure" : ""}`);
+    }
+    return response;
 
   } catch (err: any) {
-    console.error("Patient registration and blood request failed:", err);
-    return NextResponse.json(
-      { success: false, error: err.message || "Request failed" },
-      { status: 500 }
+    console.error("Patient registration or blood request failed; persistent storage was not confirmed.");
+    const isDbError = err.name === "DatabaseConnectionError" || err.name === "DatabasePersistenceUnavailableError" || err.name === "CoordinationPersistenceUnavailableError" || (err.message && err.message.includes("DatabaseConnectionError"));
+    const statusCode = isNewSignupForError || isDbError ? 503 : (err.message && err.message.includes("Invalid")) ? 400 : 500;
+
+    return Response.json(
+      { success: false, error: isDbError ? "Persistent storage unavailable; no request was confirmed." : "Request could not be completed." },
+      { status: statusCode }
     );
+  }
+}
+
+export async function GET(request: Request) {
+  const auth = await authorizeRequest(request, ["patient", "coordinator"]);
+  if (auth.errorResponse) return auth.errorResponse;
+  try {
+    const url = new URL(request.url);
+    const requestedPatientId = url.searchParams.get("patientId");
+    if (auth.user.role === "patient" && requestedPatientId && requestedPatientId !== auth.user.userId) {
+      return Response.json({ success: false, error: "Forbidden: patients may only view their own requests" }, { status: 403 });
+    }
+    const engine = getCoordinationEngine();
+    const requests = await engine.getStore().listRequests();
+
+    const patientId = auth.user.role === "patient" ? auth.user.userId : requestedPatientId;
+    const filtered = patientId ? requests.filter((r) => r.input.patientId === patientId) : requests;
+
+    return Response.json({
+      success: true,
+      count: filtered.length,
+      requests: filtered
+    });
+  } catch (err: any) {
+    return Response.json({
+      success: false,
+      error: "Unable to read persisted blood requests."
+    }, { status: err?.name === "CoordinationPersistenceUnavailableError" ? 503 : 500 });
   }
 }

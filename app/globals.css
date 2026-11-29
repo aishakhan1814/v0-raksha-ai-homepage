@@ -18,6 +18,9 @@
   --raksha-muted: #6B7280;
   --raksha-gold: #D4A847;
   --raksha-green: #1A7A4A;
+  --raksha-font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --raksha-font-display: Georgia, "Times New Roman", serif;
+  --raksha-font-mono: Consolas, "Courier New", monospace;
   
   /* Base design tokens */
   --background: var(--raksha-deep);
@@ -43,9 +46,9 @@
 }
 
 @theme inline {
-  --font-sans: var(--font-sans), 'DM Sans', system-ui, sans-serif;
-  --font-display: var(--font-display), 'Cormorant Garamond', Georgia, serif;
-  --font-mono: var(--font-mono), 'JetBrains Mono', monospace;
+  --font-sans: var(--raksha-font-sans);
+  --font-display: var(--raksha-font-display);
+  --font-mono: var(--raksha-font-mono);
   
   /* Raksha Colors */
   --color-raksha-crimson: var(--raksha-crimson);

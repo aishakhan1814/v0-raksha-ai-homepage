@@ -1,13 +1,54 @@
 {
-  "experimentalServices": {
+  "services": {
     "frontend": {
-      "routePrefix": "/",
-      "framework": "nextjs"
+      "root": ".",
+      "framework": "nextjs",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "backend",
+          "format": "url",
+          "env": "BACKEND_URL"
+        }
+      ]
     },
     "backend": {
       "root": "backend",
       "entrypoint": "app.main:app",
-      "routePrefix": "/_/backend"
+      "rewrites": [
+        {
+          "source": "/_/backend/:path(.*)?",
+          "destination": "/:path"
+        }
+      ],
+      "bindings": [
+        {
+          "type": "service",
+          "service": "frontend",
+          "format": "url",
+          "env": "FRONTEND_URL"
+        }
+      ]
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/_/backend(/.*)?",
+      "destination": {
+        "service": "backend"
+      }
+    },
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "frontend"
+      }
+    }
+  ],
+  "build": {
+    "env": {
+      "NEXT_PUBLIC_FRONTEND_URL": "/",
+      "NEXT_PUBLIC_BACKEND_URL": "/_/backend"
     }
   }
 }

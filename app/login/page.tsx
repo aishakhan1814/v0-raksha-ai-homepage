@@ -1,10 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { announceAccountChange, clearPrivateClientState, endCurrentSession } from "../../lib/client-session";
 
 export default function LoginPage() {
-  const router = useRouter();
   const [phone, setPhone] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
@@ -21,6 +20,8 @@ export default function LoginPage() {
     setError("");
 
     try {
+      const ended = await endCurrentSession();
+      if (!ended) throw new Error("The previous session could not be invalidated. Please retry.");
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -30,22 +31,18 @@ export default function LoginPage() {
       const data = await res.json();
 
       if (res.ok && data.success) {
-        // Store user in localstorage for legacy dashboard wiring
-        localStorage.setItem("raksha_user", JSON.stringify({
-          phone: data.donor?.phone,
-          email: data.donor?.email || "",
-          role: "donor",
-          name: `${data.donor?.firstName || ""} ${data.donor?.lastName || ""}`.trim()
-        }));
-        localStorage.setItem("donorPhone", data.donor?.phone);
-        localStorage.setItem("donorName", `${data.donor?.firstName || ""} ${data.donor?.lastName || ""}`.trim());
-
-        router.push("/dashboard/donor");
+        clearPrivateClientState();
+        announceAccountChange();
+        window.location.replace("/dashboard/donor");
       } else {
         setError(data.error || "Authentication failed");
+        clearPrivateClientState();
+        announceAccountChange();
       }
     } catch (err) {
-      setError("Network error. Please try again.");
+      clearPrivateClientState();
+      announceAccountChange();
+      setError(err instanceof Error ? err.message : "Network error. Please try again.");
     } finally {
       setLoading(false);
     }

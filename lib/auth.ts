@@ -1,6 +1,17 @@
 import crypto from "crypto";
+import { getPersistentDb } from "./mongodb.ts";
 
-export const JWT_SECRET = process.env.JWT_SECRET || "super_secret_rakshaai_jwt_key";
+const DEVELOPMENT_JWT_SECRET = "super_secret_rakshaai_jwt_key";
+const configuredJwtSecret = process.env.JWT_SECRET?.trim();
+
+if (
+  process.env.NODE_ENV === "production" &&
+  (!configuredJwtSecret || configuredJwtSecret === DEVELOPMENT_JWT_SECRET || configuredJwtSecret.length < 32)
+) {
+  throw new Error("JWT_SECRET must be set to a non-default value of at least 32 characters in production.");
+}
+
+export const JWT_SECRET = configuredJwtSecret || DEVELOPMENT_JWT_SECRET;
 
 export interface AuthSession {
   userId: string;
@@ -9,6 +20,7 @@ export interface AuthSession {
   role: "coordinator" | "donor" | "patient" | string;
   name?: string;
   exp?: number;
+  jti?: string;
 }
 
 export interface AuthVerificationResult {
@@ -49,7 +61,7 @@ export function verifyJWT(token: string, secret: string = JWT_SECRET): AuthSessi
     throw new Error("invalid_token");
   }
 
-  if (payload.exp && Math.floor(Date.now() / 1000) > payload.exp) {
+  if (payload.exp && Math.floor(Date.now() / 1000) >= payload.exp) {
     throw new Error("expired_token");
   }
 
@@ -64,6 +76,7 @@ export function verifyJWT(token: string, secret: string = JWT_SECRET): AuthSessi
     role: payload.role,
     name: payload.name || "",
     exp: payload.exp,
+    jti: payload.jti,
   };
 }
 
@@ -77,7 +90,7 @@ export function signJWT(
 ): string {
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
   const exp = Math.floor(Date.now() / 1000) + expiresInSeconds;
-  const body = Buffer.from(JSON.stringify({ ...payload, exp })).toString("base64url");
+  const body = Buffer.from(JSON.stringify({ ...payload, iat: Math.floor(Date.now() / 1000), jti: payload.jti || crypto.randomUUID(), exp })).toString("base64url");
   const signature = crypto.createHmac("sha256", secret).update(`${header}.${body}`).digest("base64url");
   return `${header}.${body}.${signature}`;
 }
@@ -127,11 +140,78 @@ export async function verifyAuth(req?: Request): Promise<AuthVerificationResult>
 
   try {
     const user = verifyJWT(token, JWT_SECRET);
+    if (await isSessionRevoked(token)) {
+      return { authenticated: false, user: null, error: "invalid_token" };
+    }
     return { authenticated: true, user };
   } catch (err: any) {
     const errorType = err.message === "expired_token" ? "expired_token" : "invalid_token";
     return { authenticated: false, user: null, error: errorType };
   }
+}
+
+async function isSessionRevoked(token: string): Promise<boolean> {
+  try {
+    const db = await getPersistentDb();
+    const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+    return Boolean(await db.collection("revoked_sessions").findOne({ _id: tokenHash }));
+  } catch {
+    // Fail closed when a revocable session cannot be checked.
+    return true;
+  }
+}
+
+export async function revokeSessionToken(token?: string | null): Promise<boolean> {
+  if (!token) return true;
+  let session: AuthSession;
+  try {
+    session = verifyJWT(token, JWT_SECRET);
+  } catch (error: any) {
+    // An expired or malformed token cannot authenticate and needs only cookie clearing.
+    if (error?.message === "expired_token" || error?.message === "invalid_token" || error?.message === "missing_token") return true;
+    return false;
+  }
+  try {
+    const db = await getPersistentDb();
+    const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+    const expiresAt = new Date((session.exp || Math.floor(Date.now() / 1000)) * 1000);
+    await db.collection("revoked_sessions").updateOne(
+      { _id: tokenHash },
+      { $setOnInsert: { jti: session.jti, tokenHash, userId: session.userId, role: session.role, expiresAt, revokedAt: new Date() } },
+      { upsert: true }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getRequestAuthToken(request: Request): string | null {
+  const authorization = request.headers.get("authorization");
+  if (authorization?.toLowerCase().startsWith("bearer ")) return authorization.substring(7).trim();
+  const cookie = request.headers.get("cookie")?.match(/(?:^|;\s*)raksha_token=([^;]+)/);
+  return cookie?.[1] || null;
+}
+
+export function getSessionCookieToken(request: Request): string | null {
+  const cookie = request.headers.get("cookie")?.match(/(?:^|;\s*)raksha_token=([^;]+)/);
+  return cookie?.[1] || null;
+}
+
+export function setAuthCookie(response: Response, token: string, maxAge = 7 * 24 * 60 * 60): Response {
+  response.headers.set("Cache-Control", "private, no-store, max-age=0, must-revalidate");
+  response.headers.set("Pragma", "no-cache");
+  response.headers.set("Vary", "Cookie");
+  response.headers.set("Set-Cookie", `raksha_token=${token}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${process.env.NODE_ENV === "production" ? "; Secure" : ""}`);
+  return response;
+}
+
+export function clearAuthCookie(response: Response): Response {
+  response.headers.set("Cache-Control", "private, no-store, max-age=0, must-revalidate");
+  response.headers.set("Pragma", "no-cache");
+  response.headers.set("Vary", "Cookie");
+  response.headers.append("Set-Cookie", `raksha_token=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; HttpOnly; SameSite=Lax${process.env.NODE_ENV === "production" ? "; Secure" : ""}`);
+  return response;
 }
 
 /**
@@ -179,3 +259,75 @@ export async function authorizeRequest(
 export async function authorizeCoordinator(req: Request) {
   return authorizeRequest(req, ["coordinator"]);
 }
+
+/**
+ * Hashes a plaintext password using crypto.scrypt with a 16-byte random salt.
+ * Formats as: scrypt$<salt_hex>$<hash_hex>
+ */
+export async function hashPassword(password: string): Promise<string> {
+  if (!password || typeof password !== "string") {
+    throw new Error("Password must be a non-empty string");
+  }
+  const salt = crypto.randomBytes(16).toString("hex");
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (err, derivedKey) => {
+      if (err) return reject(err);
+      resolve(`scrypt$${salt}$${derivedKey.toString("hex")}`);
+    });
+  });
+}
+
+/**
+ * Synchronous version of hashPassword.
+ */
+export function hashPasswordSync(password: string): string {
+  if (!password || typeof password !== "string") {
+    throw new Error("Password must be a non-empty string");
+  }
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derivedKey = crypto.scryptSync(password, salt, 64);
+  return `scrypt$${salt}$${derivedKey.toString("hex")}`;
+}
+
+/**
+ * Verifies a plaintext password against a stored hash using constant-time comparison.
+ * Supports:
+ * - Scrypt hashes: scrypt$<salt>$<hash>
+ * - Bcrypt hashes: $2a$, $2b$, $2y$ (via dynamic import if bcrypt is available)
+ * NEVER accepts hardcoded bypasses or plaintext fallbacks.
+ */
+export async function verifyPassword(password: string, storedHash?: string | null): Promise<boolean> {
+  if (!password || !storedHash || typeof storedHash !== "string") {
+    return false;
+  }
+
+  // 1. Scrypt hash verification
+  if (storedHash.startsWith("scrypt$")) {
+    const parts = storedHash.split("$");
+    if (parts.length !== 3) return false;
+    const [, salt, expectedHashHex] = parts;
+    try {
+      const expectedBuffer = Buffer.from(expectedHashHex, "hex");
+      const derivedKey = crypto.scryptSync(password, salt, 64);
+      if (expectedBuffer.length !== derivedKey.length) {
+        return false;
+      }
+      return crypto.timingSafeEqual(expectedBuffer, derivedKey);
+    } catch {
+      return false;
+    }
+  }
+
+  // 2. Bcrypt hash verification (for legacy records)
+  if (storedHash.startsWith("$2")) {
+    try {
+      const bcrypt = await import("bcrypt");
+      return await bcrypt.compare(password, storedHash);
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+

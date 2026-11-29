@@ -1,6 +1,3 @@
-import Anthropic from "@anthropic-ai/sdk";
-import { GoogleGenerativeAI } from "@google/generative-ai";
-
 const HEMATOLOGY_GUIDELINES = `
 TRANSFUSION COMPATIBILITY & CLINICAL GUIDELINES FOR THALASSEMIA:
 1. Major Compatibility (ABO and RhD):
@@ -25,7 +22,7 @@ export async function rerankMatchesWithRAG(patient: any, matches: any[]): Promis
   const antibodyHistory = patient.antibody_history || patient.complication || [];
 
   const anthropicKey = process.env.ANTHROPIC_API_KEY;
-  const geminiKey = process.env.GEMINI_API_KEY || process.env.NEXT_PUBLIC_GEMINI_API_KEY;
+  const geminiKey = process.env.GEMINI_API_KEY;
 
   const systemPrompt = `You are a Clinical Hematologist AI Agent. Your task is to review the top 5 blood donor candidates matched for a Thalassemia patient, apply medical guidelines, and output a JSON list of updated donor matches.
 
@@ -70,15 +67,18 @@ Do not include any introductory or concluding text, only the raw JSON array.`;
   // 1. Try Anthropic Claude
   if (anthropicKey && !anthropicKey.startsWith("your_")) {
     try {
-      const anthropic = new Anthropic({ apiKey: anthropicKey });
-      const response = await anthropic.messages.create({
-        model: "claude-3-5-sonnet-latest",
-        max_tokens: 1000,
-        system: "You are a clinical hematologist agent. You must only output a valid JSON array of objects, with no markdown tags.",
-        messages: [{ role: "user", content: systemPrompt }],
-      });
-      const text = (response.content.find((c: any) => c.type === "text") as any)?.text || "";
-      jsonResult = parseLLMJsonArray(text);
+      const AnthropicPkg = (await import("@anthropic-ai/sdk").catch(() => null))?.default;
+      if (AnthropicPkg) {
+        const anthropic = new AnthropicPkg({ apiKey: anthropicKey });
+        const response = await anthropic.messages.create({
+          model: "claude-3-5-sonnet-latest",
+          max_tokens: 1000,
+          system: "You are a clinical hematologist agent. You must only output a valid JSON array of objects, with no markdown tags.",
+          messages: [{ role: "user", content: systemPrompt }],
+        });
+        const text = (response.content.find((c: any) => c.type === "text") as any)?.text || "";
+        jsonResult = parseLLMJsonArray(text);
+      }
     } catch (err) {
       console.error("RAG Reranker: Claude call failed:", err);
     }
@@ -87,11 +87,14 @@ Do not include any introductory or concluding text, only the raw JSON array.`;
   // 2. Try Gemini Fallback
   if (jsonResult.length === 0 && geminiKey) {
     try {
-      const genAI = new GoogleGenerativeAI(geminiKey);
-      const model = genAI.getGenerativeModel({ model: "gemini-3.1-flash-lite" });
-      const result = await model.generateContent(systemPrompt);
-      const text = result.response.text();
-      jsonResult = parseLLMJsonArray(text);
+      const GooglePkg = (await import("@google/generative-ai").catch(() => null))?.GoogleGenerativeAI;
+      if (GooglePkg) {
+        const genAI = new GooglePkg(geminiKey);
+        const model = genAI.getGenerativeModel({ model: "gemini-3.1-flash-lite" });
+        const result = await model.generateContent(systemPrompt);
+        const text = result.response.text();
+        jsonResult = parseLLMJsonArray(text);
+      }
     } catch (err) {
       console.error("RAG Reranker: Gemini fallback failed:", err);
     }

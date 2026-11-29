@@ -10,6 +10,13 @@ import fs from "fs";
 import path from "path";
 import type { BloodRequestRecord, AuditEvent, RequestStatus, DonorOptOutRecord } from "./types.ts";
 
+export class CoordinationPersistenceUnavailableError extends Error {
+  constructor(message = "Persistent coordination storage is unavailable.") {
+    super(message);
+    this.name = "CoordinationPersistenceUnavailableError";
+  }
+}
+
 export class CoordinationStore {
   private memoryRequests: Map<string, BloodRequestRecord> = new Map();
   private memoryAuditLogs: Map<string, AuditEvent[]> = new Map();
@@ -20,9 +27,19 @@ export class CoordinationStore {
   private dataDir: string;
   private optOutFilePath: string;
   private dedupFilePath: string;
+  private useMongo: boolean;
+  private dbProvider?: () => Promise<any>;
 
-  constructor() {
-    this.dataDir = path.join(process.cwd(), "data");
+  constructor(options: { dataDir?: string; useMongo?: boolean; dbProvider?: () => Promise<any> } = {}) {
+    if ((options.dataDir || options.useMongo === false || options.dbProvider) && !process.env.NODE_TEST_CONTEXT) {
+      throw new CoordinationPersistenceUnavailableError("Scoped or memory-only coordination storage is restricted to automated tests.");
+    }
+    this.dataDir = options.dataDir || path.join(process.cwd(), "data");
+    this.useMongo = options.useMongo !== false;
+    this.dbProvider = options.dbProvider;
+    if (!this.useMongo && process.env.NODE_ENV === "production") {
+      throw new CoordinationPersistenceUnavailableError("Persistent coordination storage is required in production.");
+    }
     this.optOutFilePath = path.join(this.dataDir, "donor_opt_outs.json");
     this.dedupFilePath = path.join(this.dataDir, "webhook_dedup.json");
     this.loadOptOutsFromDisk();
@@ -40,7 +57,7 @@ export class CoordinationStore {
         }
       }
     } catch {
-      // Ignore disk load error
+      throw new CoordinationPersistenceUnavailableError("Unable to read persisted donor opt-out state.");
     }
   }
 
@@ -54,7 +71,7 @@ export class CoordinationStore {
         }
       }
     } catch {
-      // Ignore disk load error
+      throw new CoordinationPersistenceUnavailableError("Unable to read persisted webhook deduplication state.");
     }
   }
 
@@ -66,7 +83,7 @@ export class CoordinationStore {
       const uniqueList = Array.from(new Set(this.memoryOptOuts.values()));
       fs.writeFileSync(this.optOutFilePath, JSON.stringify(uniqueList, null, 2), "utf-8");
     } catch {
-      // Fallback
+      throw new CoordinationPersistenceUnavailableError("Unable to persist donor opt-out state.");
     }
   }
 
@@ -78,7 +95,31 @@ export class CoordinationStore {
       const obj = Object.fromEntries(this.memoryWebhookDedup.entries());
       fs.writeFileSync(this.dedupFilePath, JSON.stringify(obj, null, 2), "utf-8");
     } catch {
-      // Fallback
+      throw new CoordinationPersistenceUnavailableError("Unable to persist webhook deduplication state.");
+    }
+  }
+
+  private async getMongoDb(): Promise<any> {
+    try {
+      let db: any;
+      if (this.dbProvider) {
+        db = await this.dbProvider();
+      } else {
+        const mongo = await import("../mongodb.ts");
+        db = await mongo.getDb();
+      }
+      if (db?.isInMemory && !process.env.NODE_TEST_CONTEXT) {
+        throw new Error("ephemeral database rejected");
+      }
+      return db;
+    } catch {
+      throw new CoordinationPersistenceUnavailableError();
+    }
+  }
+
+  private assertAcknowledged(result: any): void {
+    if (result?.acknowledged === false) {
+      throw new Error("database write was not acknowledged");
     }
   }
 
@@ -87,66 +128,59 @@ export class CoordinationStore {
    */
   async saveRequest(record: BloodRequestRecord): Promise<void> {
     const cloned = JSON.parse(JSON.stringify(record));
-    this.memoryRequests.set(record.requestId, cloned);
-
-    try {
-      // Attempt MongoDB write if available
-      const mongo = await import("../mongodb.ts").catch(() => null);
-      if (mongo && typeof mongo.getDb === "function") {
-        const db = await mongo.getDb();
-        await db.collection("blood_requests").updateOne(
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
+        const result = await db.collection("blood_requests").updateOne(
           { requestId: record.requestId },
           { $set: cloned },
           { upsert: true }
         );
+        this.assertAcknowledged(result);
+      } catch {
+        throw new CoordinationPersistenceUnavailableError("Unable to persist blood request.");
       }
-    } catch {
-      // In-memory fallback is active
     }
+    this.memoryRequests.set(record.requestId, cloned);
   }
 
   /**
    * Retrieves a blood request record by ID.
    */
   async getRequest(requestId: string): Promise<BloodRequestRecord | null> {
-    if (this.memoryRequests.has(requestId)) {
+    if (!this.useMongo && this.memoryRequests.has(requestId)) {
       return JSON.parse(JSON.stringify(this.memoryRequests.get(requestId)!));
     }
 
     try {
-      const mongo = await import("../mongodb.ts").catch(() => null);
-      if (mongo && typeof mongo.getDb === "function") {
-        const db = await mongo.getDb();
-        const doc = await db.collection("blood_requests").findOne({ requestId });
-        if (doc) {
-          const { _id, ...rest } = doc;
-          return rest as BloodRequestRecord;
-        }
+      if (!this.useMongo) return null;
+      const db = await this.getMongoDb();
+      const doc = await db.collection("blood_requests").findOne({ requestId });
+      if (doc) {
+        const { _id, ...rest } = doc;
+        return rest as BloodRequestRecord;
       }
+      return null;
     } catch {
-      // Fallback
+      throw new CoordinationPersistenceUnavailableError("Unable to read blood request from persistent storage.");
     }
-
-    return null;
   }
 
   /**
    * Lists all blood requests, optionally filtered by status.
    */
   async listRequests(statusFilter?: RequestStatus): Promise<BloodRequestRecord[]> {
-    let list = Array.from(this.memoryRequests.values());
-
-    if (list.length === 0) {
+    let list: BloodRequestRecord[];
+    if (!this.useMongo) {
+      list = Array.from(this.memoryRequests.values());
+    } else {
       try {
-        const mongo = await import("../mongodb.ts").catch(() => null);
-        if (mongo && typeof mongo.getDb === "function") {
-          const db = await mongo.getDb();
-          const query = statusFilter ? { status: statusFilter } : {};
-          const docs = await db.collection("blood_requests").find(query).toArray();
-          list = docs.map(({ _id, ...rest }) => rest as BloodRequestRecord);
-        }
+        const db = await this.getMongoDb();
+        const query = statusFilter ? { status: statusFilter } : {};
+        const docs = await db.collection("blood_requests").find(query).toArray();
+        list = docs.map(({ _id, ...rest }: any) => rest as BloodRequestRecord);
       } catch {
-        // Fallback
+        throw new CoordinationPersistenceUnavailableError("Unable to list blood requests from persistent storage.");
       }
     }
 
@@ -161,19 +195,24 @@ export class CoordinationStore {
    */
   async saveAuditEvent(event: AuditEvent): Promise<void> {
     const reqId = event.metadata?.requestId || "GLOBAL";
-    const existing = this.memoryAuditLogs.get(reqId) || [];
-    existing.push(JSON.parse(JSON.stringify(event)));
-    this.memoryAuditLogs.set(reqId, existing);
-
-    try {
-      const mongo = await import("../mongodb.ts").catch(() => null);
-      if (mongo && typeof mongo.getDb === "function") {
-        const db = await mongo.getDb();
-        await db.collection("coordination_audit_logs").insertOne(event);
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
+        const result = await db.collection("coordination_audit_logs").updateOne(
+          { eventId: event.eventId },
+          { $set: event },
+          { upsert: true }
+        );
+        this.assertAcknowledged(result);
+      } catch {
+        throw new CoordinationPersistenceUnavailableError("Unable to persist coordination audit event.");
       }
-    } catch {
-      // In-memory fallback
     }
+    const existing = this.memoryAuditLogs.get(reqId) || [];
+    const existingIndex = existing.findIndex((item) => item.eventId === event.eventId);
+    if (existingIndex >= 0) existing[existingIndex] = JSON.parse(JSON.stringify(event));
+    else existing.push(JSON.parse(JSON.stringify(event)));
+    this.memoryAuditLogs.set(reqId, existing);
   }
 
   /**
@@ -181,60 +220,40 @@ export class CoordinationStore {
    */
   async getAuditTrail(requestId: string): Promise<AuditEvent[]> {
     const inMem = this.memoryAuditLogs.get(requestId);
-    if (inMem && inMem.length > 0) {
+    if (!this.useMongo && inMem && inMem.length > 0) {
       return JSON.parse(JSON.stringify(inMem));
     }
 
     try {
-      const mongo = await import("../mongodb.ts").catch(() => null);
-      if (mongo && typeof mongo.getDb === "function") {
-        const db = await mongo.getDb();
-        const docs = await db.collection("coordination_audit_logs").find({ "metadata.requestId": requestId }).sort({ timestamp: 1 }).toArray();
-        if (docs.length > 0) {
-          return docs.map(({ _id, ...rest }) => rest as AuditEvent);
-        }
-      }
+      if (!this.useMongo) return [];
+      const db = await this.getMongoDb();
+      const docs = await db.collection("coordination_audit_logs").find({ "metadata.requestId": requestId }).sort({ timestamp: 1 }).toArray();
+      return docs.map(({ _id, ...rest }: any) => rest as AuditEvent);
     } catch {
-      // In-memory fallback
+      throw new CoordinationPersistenceUnavailableError("Unable to read coordination audit trail from persistent storage.");
     }
-
-    return [];
   }
 
   /**
-   * Loads donor pool from MongoDB or local seed data.
+   * Loads registered donors only. Static sample donors must never influence live matching.
    */
   async getDonors(): Promise<any[]> {
     if (this.cachedDonors && this.cachedDonors.length > 0) {
       return this.cachedDonors;
     }
 
-    let donors: any[] = [];
+    let dbDonors: any[] = [];
     try {
-      const mongo = await import("../mongodb.ts").catch(() => null);
+      const mongo = this.useMongo ? await import("../mongodb.ts").catch(() => null) : null;
       if (mongo && typeof mongo.getDb === "function") {
         const db = await mongo.getDb();
-        donors = await db.collection("donors").find({}).toArray();
+        dbDonors = await db.collection("donors").find({}).toArray();
       }
     } catch {
-      // Fallback to seed data
+      throw new CoordinationPersistenceUnavailableError("Unable to read registered donors from persistent storage.");
     }
-
-    if (!donors || donors.length === 0) {
-      try {
-        const seedPath = path.join(process.cwd(), "public", "seed_data.json");
-        if (fs.existsSync(seedPath)) {
-          const raw = fs.readFileSync(seedPath, "utf-8");
-          const parsed = JSON.parse(raw);
-          donors = parsed.donors || [];
-        }
-      } catch {
-        donors = [];
-      }
-    }
-
-    this.cachedDonors = donors;
-    return donors;
+    this.cachedDonors = dbDonors;
+    return dbDonors;
   }
 
   public setDonors(donors: any[]): void {
@@ -253,17 +272,19 @@ export class CoordinationStore {
     }
     this.persistOptOuts();
 
-    try {
-      const mongo = await import("../mongodb.ts").catch(() => null);
-      if (mongo && typeof mongo.getDb === "function") {
-        const db = await mongo.getDb();
-        await db.collection("donor_opt_outs").updateOne(
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
+        const result = await db.collection("donor_opt_outs").updateOne(
           { phoneNormalized: record.phoneNormalized },
           { $set: record },
           { upsert: true }
         );
+        this.assertAcknowledged(result);
+      } catch {
+        throw new CoordinationPersistenceUnavailableError("Unable to persist donor opt-out state.");
       }
-    } catch {}
+    }
   }
 
   /**
@@ -285,10 +306,9 @@ export class CoordinationStore {
       }
     }
 
-    try {
-      const mongo = await import("../mongodb.ts").catch(() => null);
-      if (mongo && typeof mongo.getDb === "function") {
-        const db = await mongo.getDb();
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
         const queries: any[] = [];
         if (donorId) queries.push({ donorId });
         if (rawPhone) queries.push({ phoneNormalized: rawPhone });
@@ -296,8 +316,10 @@ export class CoordinationStore {
           const doc = await db.collection("donor_opt_outs").findOne({ $or: queries });
           if (doc) return true;
         }
+      } catch {
+        throw new CoordinationPersistenceUnavailableError("Unable to verify donor opt-out state from persistent storage.");
       }
-    } catch {}
+    }
 
     return false;
   }
@@ -306,6 +328,19 @@ export class CoordinationStore {
    * Removes opt-out status (e.g., when donor replies START).
    */
   async removeDonorOptOut(donorId?: string, rawPhone?: string): Promise<void> {
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
+        const queries: any[] = [];
+        if (donorId) queries.push({ donorId });
+        if (rawPhone) queries.push({ phoneNormalized: rawPhone });
+        if (queries.length > 0) {
+          await db.collection("donor_opt_outs").deleteMany({ $or: queries });
+        }
+      } catch {
+        throw new CoordinationPersistenceUnavailableError("Unable to update donor opt-out state.");
+      }
+    }
     if (donorId) this.memoryOptOuts.delete(donorId);
     if (rawPhone) {
       const cleaned = rawPhone.replace(/[\s\-\(\)\.]/g, "").toLowerCase();
@@ -313,19 +348,6 @@ export class CoordinationStore {
       this.memoryOptOuts.delete(`+91${cleaned}`);
     }
     this.persistOptOuts();
-
-    try {
-      const mongo = await import("../mongodb.ts").catch(() => null);
-      if (mongo && typeof mongo.getDb === "function") {
-        const db = await mongo.getDb();
-        const queries: any[] = [];
-        if (donorId) queries.push({ donorId });
-        if (rawPhone) queries.push({ phoneNormalized: rawPhone });
-        if (queries.length > 0) {
-          await db.collection("donor_opt_outs").deleteMany({ $or: queries });
-        }
-      }
-    } catch {}
   }
 
   /**

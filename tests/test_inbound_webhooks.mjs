@@ -21,6 +21,10 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { afterEach, beforeEach } from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 import { SmsWebhookAdapter } from "../lib/coordination/webhooks/adapters/sms-adapter.ts";
 import { WhatsAppWebhookAdapter } from "../lib/coordination/webhooks/adapters/whatsapp-adapter.ts";
@@ -28,8 +32,7 @@ import { WebhookProcessor } from "../lib/coordination/webhooks/processor.ts";
 import { normalizeInboundResponse, normalizePhoneNumber } from "../lib/coordination/webhooks/normalizer.ts";
 import {
   validateWebhookTimestamp,
-  globalDeduplicator,
-  globalRateLimiter,
+  WebhookRateLimiter,
   MockSignatureVerifier,
   TwilioSignatureVerifier,
   WhatsAppSignatureVerifier,
@@ -40,12 +43,24 @@ import { CoordinationEngine } from "../lib/coordination/engine.ts";
 import { MockNotificationProvider } from "../lib/coordination/notifications/mock-provider.ts";
 import { NotificationDispatcher } from "../lib/coordination/notifications/dispatcher.ts";
 
+let testDataDir;
+beforeEach(() => {
+  testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "rakshai-webhook-tests-"));
+});
+afterEach(() => {
+  if (testDataDir) fs.rmSync(testDataDir, { recursive: true, force: true });
+  testDataDir = undefined;
+});
+
 function createHarness() {
-  const store = new CoordinationStore();
+  const store = new CoordinationStore({ dataDir: testDataDir, useMongo: false });
   const mockProvider = new MockNotificationProvider();
   const dispatcher = new NotificationDispatcher({ provider: mockProvider, maxRetries: 3, initialBackoffMs: 10 });
   const engine = new CoordinationEngine(store, dispatcher);
-  const processor = new WebhookProcessor(engine);
+  const processor = new WebhookProcessor(engine, {
+    deduplicator: new WebhookDeduplicator({ filePath: path.join(testDataDir, "webhook_dedup.json") }),
+    rateLimiter: new WebhookRateLimiter()
+  });
 
   // Seed verified donors
   store.setDonors([
@@ -587,10 +602,23 @@ test("14. HTTP Route Endpoints: SMS and WhatsApp GET/POST routes return valid co
   assert.equal(smsGetData.channel, "SMS");
 
   // WhatsApp Challenge GET
-  const waChallengeReq = new Request("http://localhost/api/coordination/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=rakshaai_webhook_verify_token&hub.challenge=test_challenge_123");
-  const waGetRes = await getWa(waChallengeReq);
-  const waGetText = await waGetRes.text();
-  assert.equal(waGetText, "test_challenge_123");
+  const verificationToken = "synthetic-whatsapp-verification-token";
+  const previousVerifyToken = process.env.WHATSAPP_VERIFY_TOKEN;
+  const waChallengeReq = new Request(`http://localhost/api/coordination/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=${verificationToken}&hub.challenge=test_challenge_123`);
+  try {
+    process.env.WHATSAPP_VERIFY_TOKEN = verificationToken;
+    const waGetRes = await getWa(waChallengeReq);
+    const waGetText = await waGetRes.text();
+    assert.equal(waGetText, "test_challenge_123");
+    const wrongTokenRes = await getWa(new Request("http://localhost/api/coordination/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=test"));
+    assert.equal(wrongTokenRes.status, 403);
+    delete process.env.WHATSAPP_VERIFY_TOKEN;
+    const unconfiguredRes = await getWa(waChallengeReq);
+    assert.equal(unconfiguredRes.status, 503);
+  } finally {
+    if (previousVerifyToken === undefined) delete process.env.WHATSAPP_VERIFY_TOKEN;
+    else process.env.WHATSAPP_VERIFY_TOKEN = previousVerifyToken;
+  }
 
   // SMS POST with invalid signature
   const smsBadReq = new Request("http://localhost/api/coordination/webhooks/sms", {
@@ -802,7 +830,8 @@ test("19. Production Signature Hardening: mock signatures are strictly forbidden
 });
 
 test("20. Persistent Webhook Deduplication: message IDs survive deduplicator reboots", () => {
-  const dedup1 = new WebhookDeduplicator();
+  const dedupFilePath = path.join(testDataDir, "webhook_dedup.json");
+  const dedup1 = new WebhookDeduplicator({ filePath: dedupFilePath });
   dedup1.clear();
 
   const msgId = `MSG-PERSIST-${Date.now()}`;
@@ -810,7 +839,7 @@ test("20. Persistent Webhook Deduplication: message IDs survive deduplicator reb
   assert.equal(dedup1.isDuplicate(msgId), true);
 
   // New instance simulates process reboot
-  const dedup2 = new WebhookDeduplicator();
+  const dedup2 = new WebhookDeduplicator({ filePath: dedupFilePath });
   assert.equal(dedup2.isDuplicate(msgId), true);
 
   dedup2.clear();

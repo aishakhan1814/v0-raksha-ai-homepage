@@ -50,10 +50,12 @@ export default function DonorProfilePage({ params }: PageProps) {
   // States
   const [donor, setDonor] = useState<any>(null);
   const [transfusions, setTransfusions] = useState<any[]>([]);
-  const [prediction, setPrediction] = useState<string>("Active");
-  const [confidence, setConfidence] = useState<number>(0);
+  const [prediction, setPrediction] = useState<string>("");
+  const [confidence, setConfidence] = useState<number | null>(null);
+  const [modelVersion, setModelVersion] = useState<string>("");
   const [evaluatedAt, setEvaluatedAt] = useState<string>("");
   const [factors, setFactors] = useState<any>(null);
+  const [predictionError, setPredictionError] = useState<string>("");
 
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string>("");
@@ -84,109 +86,34 @@ export default function DonorProfilePage({ params }: PageProps) {
         setDonor(d);
         setTransfusions(donorData.transfusions || []);
 
-        // 2. Prepare payload for Model API
-        const bloodType = d.bloodType || d.bloodGroup || d.blood_group || "O+";
-        const city = d.city || "";
-        const donationCount = d.donationCount || d.donation_count || d.donations_till_date || 0;
-        const totalCalls = d.totalCalls || d.total_calls || 5.0;
-        const frequencyInDays = d.frequencyInDays || d.frequency_in_days || 90.0;
-        const registrationDate = d.registrationDate || d.registration_date || "2023-01-01";
-        const lastDonated = d.lastDonated || d.last_donation_date || d.last_donated || "2024-01-01";
-        const lastContacted = d.lastContacted || d.last_contacted_date || d.last_contacted || "2024-01-01";
-        const hasConditions = d.hasConditions === "yes" || d.has_conditions === true || d.hasConditions === true;
-        const feedbackScore = d.feedbackScore || d.feedback_score || 5.0;
-
-        const resolvedCoords = getCoords(city, d.latitude || d.lat || 0, d.longitude || d.lon || 0);
-
-        const predictPayload = {
-          donor_id: donorId,
-          blood_group: bloodType,
-          city: city,
-          latitude: resolvedCoords.lat,
-          longitude: resolvedCoords.lon,
-          cycle_of_donations: parseFloat((donationCount / 2).toFixed(1)),
-          donations_till_date: parseFloat(donationCount),
-          total_calls: parseFloat(totalCalls),
-          frequency_in_days: parseFloat(frequencyInDays),
-          registration_date: registrationDate,
-          last_donation_date: lastDonated,
-          last_contacted_date: lastContacted,
-          has_conditions: hasConditions,
-          feedback_score: parseFloat(feedbackScore),
-        };
-
-        // 3. Call Model API Predict
+        // 2. The authenticated server route resolves only persisted model
+        // features and calls the server-configured ML endpoint.
         try {
-          const modelApiUrl = process.env.NEXT_PUBLIC_MODEL_API || "https://raksha-model-api.onrender.com";
-          const predRes = await fetch(`${modelApiUrl}/predict`, {
+          const predRes = await fetch("/api/ml/predict-donor", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(predictPayload),
+            body: JSON.stringify({ donorId }),
+            cache: "no-store",
           });
-          const predData = await predRes.json();
-
-          if (predData.success) {
-            setPrediction(predData.prediction);
-            setConfidence(predData.confidence);
-            setEvaluatedAt(predData.evaluated_at);
-            setFactors(predData.factors);
-
-            // Animate SVG ring and score bars
-            const targetOffset = 219.9 - (219.9 * predData.confidence) / 100;
-            setTimeout(() => {
-              setDashOffset(targetOffset);
-              setAnimateBars(true);
-            }, 100);
-          } else {
-            throw new Error("Prediction API failed");
+          const predData = await predRes.json().catch(() => ({}));
+          if (!predRes.ok || !predData.success || !predData.prediction) {
+            throw new Error(predData.error || `Retrospective assessment unavailable (HTTP ${predRes.status})`);
           }
+
+          const result = predData.prediction;
+          setPrediction(result.status_label);
+          setConfidence(Math.round((result.status_label === "Inactive"
+            ? result.probabilities.inactive
+            : result.probabilities.active) * 100));
+          setModelVersion(result.model_version);
+          setEvaluatedAt(new Date().toISOString());
+          const classProbability = result.status_label === "Inactive"
+            ? result.probabilities.inactive
+            : result.probabilities.active;
+          setDashOffset(219.9 - 219.9 * classProbability);
+          setFactors(null);
         } catch (predErr) {
-          console.warn("Model predict API failed, running local heuristics fallback:", predErr);
-          
-          // Local Heuristic Fallback Prediction
-          const today = new Date();
-          let daysSinceLast = 999;
-          if (lastDonated) {
-            try {
-              daysSinceLast = Math.floor((today.getTime() - new Date(lastDonated).getTime()) / (1000 * 60 * 60 * 24));
-            } catch {}
-          }
-          const isPredictionActive = daysSinceLast >= 90;
-          const fallbackConf = isPredictionActive ? 85.0 : 40.0;
-          const fallbackLabel = isPredictionActive ? "Active" : "Inactive";
-          
-          setPrediction(fallbackLabel);
-          setConfidence(fallbackConf);
-          setEvaluatedAt(new Date().toISOString().replace("T", " ").substring(0, 19));
-          setFactors({
-            recency: {
-              label: "Last donation",
-              score: Math.max(0, Math.min(100, (1 - daysSinceLast / 365) * 100)),
-              detail: `${daysSinceLast} days ago`
-            },
-            engagement: {
-              label: "Last contacted",
-              score: 80,
-              detail: "Contacted recently"
-            },
-            loyalty: {
-              label: "Time registered",
-              score: 90,
-              detail: "Registered donor"
-            },
-            cycle: {
-              label: "Donation cycles",
-              score: Math.min(100, (predictPayload.cycle_of_donations / 10) * 100),
-              detail: `${predictPayload.cycle_of_donations} cycles completed`
-            }
-          });
-
-          // Animate SVG ring and score bars fallback
-          const targetOffset = 219.9 - (219.9 * fallbackConf) / 100;
-          setTimeout(() => {
-            setDashOffset(targetOffset);
-            setAnimateBars(true);
-          }, 100);
+          setPredictionError(predErr instanceof Error ? predErr.message : "Retrospective ML assessment unavailable");
         }
 
       } catch (err: any) {
@@ -315,10 +242,11 @@ export default function DonorProfilePage({ params }: PageProps) {
     ? d.availability
     : "Not Configured";
 
-  let likelihood = "Low";
-  if (prediction === "Active") {
-    likelihood = confidence >= 80 ? "High" : "Moderate";
-  }
+  const predictionColor = prediction === "Active"
+    ? "#2CA8A0"
+    : prediction === "Inactive"
+      ? "#C0152A"
+      : "#9CA3AF";
 
   return (
     <div
@@ -466,13 +394,13 @@ export default function DonorProfilePage({ params }: PageProps) {
                 display: "inline-flex",
                 alignItems: "center",
                 gap: "8px",
-                background: prediction === "Active" ? "rgba(44,168,160,0.1)" : "rgba(192,21,42,0.1)",
-                border: `1px solid ${prediction === "Active" ? "#2CA8A0" : "#C0152A"}`,
+                background: `${predictionColor}18`,
+                border: `1px solid ${predictionColor}`,
                 borderRadius: "2px",
                 padding: "6px 14px",
                 fontSize: "0.78rem",
                 fontWeight: 600,
-                color: prediction === "Active" ? "#2CA8A0" : "#C0152A",
+                color: predictionColor,
               }}
             >
               <span
@@ -480,11 +408,12 @@ export default function DonorProfilePage({ params }: PageProps) {
                   width: "6px",
                   height: "6px",
                   borderRadius: "50%",
-                  background: prediction === "Active" ? "#2CA8A0" : "#C0152A",
+                  background: predictionColor,
                   display: "inline-block",
                 }}
               />
-              Live AI Status: {prediction} · {confidence}% confidence
+              Retrospective model result: {prediction || "Unavailable"}
+              {confidence !== null ? ` · ${confidence}% predicted-class probability` : ""}
             </div>
           </div>
 
@@ -544,7 +473,9 @@ export default function DonorProfilePage({ params }: PageProps) {
                 ◈ RAKSHA AI — LIVE DONOR ASSESSMENT
               </div>
               <div style={{ fontSize: "0.75rem", color: "#6B7280" }}>
-                Evaluated {evaluatedAt || "just now"} · XGBoost · Trained on 7,033 donors · ROC-AUC 0.9999
+                {prediction
+                  ? `Evaluated ${evaluatedAt} · XGBoost model v${modelVersion || "unknown"}`
+                  : predictionError || "No model assessment is available for this donor."}
               </div>
             </div>
 
@@ -558,7 +489,7 @@ export default function DonorProfilePage({ params }: PageProps) {
                     cy="40"
                     r="35"
                     fill="transparent"
-                    stroke={prediction === "Active" ? "#2CA8A0" : "#C0152A"}
+                    stroke={predictionColor}
                     strokeWidth="6"
                     strokeDasharray="219.9"
                     strokeDashoffset={dashOffset}
@@ -574,16 +505,16 @@ export default function DonorProfilePage({ params }: PageProps) {
                     fill="#FAF9F7"
                     style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "0.95rem", fontWeight: 700 }}
                   >
-                    {confidence}%
+                    {confidence === null ? "—" : `${confidence}%`}
                   </text>
                 </svg>
               </div>
               <div>
                 <div style={{ fontSize: "0.62rem", textTransform: "uppercase", letterSpacing: "0.1em", color: "#6B7280" }}>
-                  Model Confidence
+                  Predicted-Class Probability
                 </div>
-                <div style={{ fontSize: "0.95rem", fontWeight: 600, color: prediction === "Active" ? "#2CA8A0" : "#C0152A" }}>
-                  {prediction} Prediction
+                <div style={{ fontSize: "0.95rem", fontWeight: 600, color: predictionColor }}>
+                  {prediction || "Unavailable"}
                 </div>
               </div>
             </div>
@@ -626,7 +557,9 @@ export default function DonorProfilePage({ params }: PageProps) {
           {/* Prediction statement */}
           <div style={{ background: "rgba(44,168,160,0.05)", borderLeft: "3px solid #2CA8A0", padding: "16px 20px" }}>
             <p style={{ margin: 0, fontSize: "0.85rem", lineHeight: 1.5, color: "#FAF9F7" }}>
-              This donor shows <strong style={{ color: prediction === "Active" ? "#2CA8A0" : "#C0152A" }}>{likelihood}</strong> likelihood of active donation based on their donation history, engagement frequency, and platform activity.
+              {prediction
+                ? `Retrospective platform-engagement class: ${prediction}. This experimental result is not a prospective forecast, donor-availability guarantee, or clinical eligibility decision.`
+                : "No prediction is shown unless the remote model returns a valid result from persisted donor features. This retrospective assessment is not a clinical eligibility decision."}
             </p>
           </div>
         </div>

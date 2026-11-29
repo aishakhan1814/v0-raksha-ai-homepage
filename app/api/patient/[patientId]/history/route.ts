@@ -1,116 +1,168 @@
-import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
+import crypto from "node:crypto";
+import { authorizeRequest } from "../../../../../lib/auth.ts";
+import { DatabasePersistenceUnavailableError, getPersistentDb } from "../../../../../lib/mongodb.ts";
 
-export async function GET(
-  req: NextRequest,
-  { params }: { params: Promise<{ patientId: string }> }
-) {
+type RouteContext = { params: Promise<{ patientId: string }> };
+type TransfusionInput = {
+  date: string;
+  units?: number | null;
+  hemoglobinBefore?: number | null;
+  hemoglobinAfter?: number | null;
+  donorId?: string | null;
+  reaction?: boolean | null;
+  center?: string | null;
+  hospitalName?: string | null;
+  outcome?: string | null;
+};
+
+function privateJson(body: unknown, status = 200): Response {
+  return Response.json(body, {
+    status,
+    headers: {
+      "Cache-Control": "private, no-store, max-age=0, must-revalidate",
+      Pragma: "no-cache",
+      Vary: "Cookie",
+    },
+  });
+}
+
+function optionalNumber(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value === "") return null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
+  return value;
+}
+
+function validDate(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && Number.isFinite(Date.parse(value));
+}
+
+function safeRecord(record: any) {
+  return {
+    id: String(record.transfusionId || record._id?.toString?.() || ""),
+    category: "transfusion",
+    date: typeof record.date === "string" ? record.date : null,
+    units: typeof record.units === "number" ? record.units : null,
+    hemoglobinBefore: typeof record.hemoglobinBefore === "number" ? record.hemoglobinBefore : null,
+    hemoglobinAfter: typeof record.hemoglobinAfter === "number" ? record.hemoglobinAfter : null,
+    donorId: typeof record.donorId === "string" ? record.donorId : null,
+    reaction: typeof record.reaction === "boolean" ? record.reaction : null,
+    center: typeof record.center === "string" ? record.center : typeof record.hospitalName === "string" ? record.hospitalName : null,
+    outcome: typeof record.outcome === "string" ? record.outcome : null,
+    recordedAt: typeof record.recordedAt === "string" ? record.recordedAt : typeof record.createdAt === "string" ? record.createdAt : null,
+    recordedBy: typeof record.recordedBy === "string" ? record.recordedBy : null,
+    source: typeof record.source === "string" ? record.source : "legacy_source_unknown",
+    verified: record.verified === true,
+  };
+}
+
+function safeHemoglobinMeasurement(measurement: any, index: number) {
+  return {
+    id: `hemoglobin-${index + 1}`,
+    category: "hemoglobin_measurement",
+    value: typeof measurement?.hb === "number" && Number.isFinite(measurement.hb) ? measurement.hb : null,
+    measurementDate: typeof measurement?.measurementDate === "string" ? measurement.measurementDate : null,
+    recordedAt: typeof measurement?.recordedAt === "string" ? measurement.recordedAt : null,
+    source: measurement?.source === "patient_self_reported" ? "patient_self_reported" : "legacy_source_unknown",
+    verification: measurement?.verified === true ? "verified" : "unverified",
+  };
+}
+
+async function resolvePatientId(request: Request, params: RouteContext["params"]): Promise<{ patientId: string } | { response: Response }> {
+  const auth = await authorizeRequest(request, ["patient", "coordinator"]);
+  if (auth.errorResponse) return { response: privateJson({ success: false, error: "Authentication required" }, auth.errorResponse.status) };
+  const { patientId: pathId } = await params;
+  const decodedId = decodeURIComponent(pathId).trim();
+  if (!decodedId) return { response: privateJson({ success: false, error: "Patient history unavailable" }, 404) };
+  if (auth.user.role === "patient" && decodedId !== auth.user.userId) {
+    return { response: privateJson({ success: false, error: "Forbidden" }, 403) };
+  }
+  return { patientId: auth.user.role === "patient" ? auth.user.userId : decodedId };
+}
+
+export async function GET(request: Request, { params }: RouteContext) {
+  const identity = await resolvePatientId(request, params);
+  if ("response" in identity) return identity.response;
   try {
-    const { patientId } = await params;
-    const decodedId = decodeURIComponent(patientId).trim();
-    const { db } = await connectToDatabase();
-    
-    // 1. Fetch patient to align details
-    let patient = await db.collection("patients").findOne({
-      $or: [
-        { requestId: decodedId },
-        { patientId: decodedId }
-      ]
+    const db = await getPersistentDb();
+    const patient = await db.collection("patients").findOne({ patientId: identity.patientId });
+    if (!patient) return privateJson({ success: false, error: "Patient history unavailable" }, 404);
+
+    const transfusions = await db.collection("transfusions").find({
+      $or: [{ patientId: identity.patientId }, { patient_id: identity.patientId }],
+    }).toArray();
+    transfusions.sort((a: any, b: any) => {
+      const aTime = Date.parse(a.date || "") || 0;
+      const bTime = Date.parse(b.date || "") || 0;
+      return bTime - aTime;
     });
 
-    // Fallback: If query was by requestId, but it wasn't saved on patients document
-    if (!patient && decodedId.startsWith("REQ-")) {
-      const requestDoc = await db.collection("blood_requests").findOne({ requestId: decodedId });
-      if (requestDoc && requestDoc.patientId) {
-        patient = await db.collection("patients").findOne({ patientId: requestDoc.patientId });
-      }
+    const records = transfusions.map(safeRecord);
+    const hemoglobinHistory = Array.isArray(patient.hemoglobinHistory)
+      ? patient.hemoglobinHistory.map(safeHemoglobinMeasurement)
+      : [];
+    return privateJson({ success: true, records, hemoglobinHistory });
+  } catch (error) {
+    if (error instanceof DatabasePersistenceUnavailableError) {
+      return privateJson({ success: false, error: "Patient history is temporarily unavailable" }, 503);
     }
+    return privateJson({ success: false, error: "Patient history is temporarily unavailable" }, 500);
+  }
+}
 
-    // 2. Fetch transfusions from MongoDB
-    let transfusions = await db.collection("transfusions").find({
-      $or: [
-        { patientId: decodedId },
-        { patient_id: decodedId },
-        ...(patient ? [{ patientId: patient.patientId }, { patient_id: patient.patientId }] : [])
-      ]
-    }).toArray();
+export async function POST(request: Request, { params }: RouteContext) {
+  const auth = await authorizeRequest(request, ["coordinator"]);
+  if (auth.errorResponse) return privateJson({ success: false, error: "Authentication or coordinator authorization required" }, auth.errorResponse.status);
 
-    // 3. Dynamic Seeding if no history records exist
-    if (transfusions.length === 0) {
-      console.log(`No transfusion history found for ${decodedId}, seeding realistic records...`);
-      
-      // Get compatible donors from same city if possible
-      const patientCity = patient?.city || (patient?.address?.split(",")?.pop()?.trim() || "Hyderabad");
-      const patientBlood = patient?.bloodGroup || "B+";
-      const compatibleDonors = await db.collection("donors").find({
-        city: { $regex: new RegExp("^" + patientCity + "$", "i") }
-      }).limit(3).toArray();
-      
-      const seededDonors = compatibleDonors.length > 0 ? compatibleDonors : [
-        { donorId: "RKD-O+-RR8822", firstName: "Ramesh", lastName: "R." },
-        { donorId: "RKD-B+-SK1122", firstName: "Suresh", lastName: "K." }
-      ];
-
-      const outcomes = ["Success", "Success", "Minor Fever Reaction", "Success", "Success"];
-      const dates = ["2026-04-18", "2026-02-10", "2025-12-12", "2025-10-05", "2025-08-01"];
-      const hbsBefore = [7.6, 7.4, 7.8, 7.2, 7.9];
-      const hbsAfter = [10.8, 10.4, 11.1, 10.8, 11.3];
-
-      const recordsToSeed = dates.map((date, idx) => {
-        const donor = seededDonors[idx % seededDonors.length];
-        return {
-          transfusionId: `TX-${10000 + idx + 1}`,
-          donorId: (donor as any).donorId || (donor as any).donor_id || "RKD-O+-RR8822",
-          patientId: decodedId,
-          date,
-          hemoglobinBefore: hbsBefore[idx],
-          hemoglobinAfter: hbsAfter[idx],
-          units: 2,
-          reaction: outcomes[idx].includes("Reaction"),
-          center: patient?.hospital || "Rainbow TC",
-          createdAt: new Date().toISOString()
-        };
-      });
-
-      await db.collection("transfusions").insertMany(recordsToSeed as any);
-      transfusions = recordsToSeed as any;
+  try {
+    const { patientId: pathId } = await params;
+    const patientId = decodeURIComponent(pathId).trim();
+    if (!patientId) return privateJson({ success: false, error: "Patient ID is required" }, 400);
+    let input: TransfusionInput;
+    try {
+      input = await request.json();
+    } catch {
+      return privateJson({ success: false, error: "Invalid request body" }, 400);
     }
-
-    // Sort by date descending
-    transfusions.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-
-    // 4. Enrich transfusion records with donor details from MongoDB
-    const enrichedHistory = [];
-    for (const t of transfusions) {
-      const donor = await db.collection("donors").findOne({
-        $or: [
-          { donorId: t.donorId },
-          { donor_id: t.donorId }
-        ]
-      });
-      const donorName = donor 
-        ? `${donor.firstName} ${donor.lastName ? donor.lastName.charAt(0) + "." : ""}`.trim()
-        : "Ramesh R.";
-      
-      enrichedHistory.push({
-        id: t.transfusionId || t._id?.toString(),
-        date: new Date(t.date).toLocaleDateString("en-US", {
-          month: "short",
-          day: "numeric",
-          year: "numeric"
-        }),
-        unit: t.units || 2,
-        hbBefore: t.hemoglobinBefore,
-        hbAfter: t.hemoglobinAfter,
-        donor: donorName,
-        reaction: t.reaction || false,
-        center: t.center || t.hospital || "Rainbow TC"
-      });
+    if (!input || typeof input !== "object" || Array.isArray(input) || !validDate(input.date)) {
+      return privateJson({ success: false, error: "A valid transfusion date is required" }, 400);
     }
+    const units = optionalNumber(input.units);
+    const hemoglobinBefore = optionalNumber(input.hemoglobinBefore);
+    const hemoglobinAfter = optionalNumber(input.hemoglobinAfter);
+    const invalidOptionalNumber = (value: unknown, parsed: number | null | undefined) => value !== undefined && parsed === undefined;
+    if (invalidOptionalNumber(input.units, units) || (units != null && (!Number.isInteger(units) || units < 1)) || invalidOptionalNumber(input.hemoglobinBefore, hemoglobinBefore) || invalidOptionalNumber(input.hemoglobinAfter, hemoglobinAfter) || (input.reaction !== undefined && input.reaction !== null && typeof input.reaction !== "boolean")) {
+      return privateJson({ success: false, error: "Clinical history fields have invalid types or values" }, 400);
+    }
+    const db = await getPersistentDb();
+    const patient = await db.collection("patients").findOne({ patientId });
+    if (!patient) return privateJson({ success: false, error: "Patient history unavailable" }, 404);
 
-    return NextResponse.json(enrichedHistory);
-  } catch (err: any) {
-    console.error("API transfusion history fetch failed:", err);
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+    const recordedAt = new Date().toISOString();
+    const record = {
+      transfusionId: `TX-${crypto.randomUUID()}`,
+      category: "transfusion",
+      patientId,
+      date: new Date(input.date).toISOString(),
+      units: units ?? null,
+      hemoglobinBefore: hemoglobinBefore ?? null,
+      hemoglobinAfter: hemoglobinAfter ?? null,
+      donorId: typeof input.donorId === "string" && input.donorId.trim() ? input.donorId.trim() : null,
+      reaction: input.reaction ?? null,
+      center: typeof input.center === "string" && input.center.trim() ? input.center.trim() : typeof input.hospitalName === "string" && input.hospitalName.trim() ? input.hospitalName.trim() : null,
+      outcome: typeof input.outcome === "string" && input.outcome.trim() ? input.outcome.trim() : null,
+      recordedAt,
+      recordedBy: auth.user.userId,
+      source: "coordinator_entered",
+      verified: false,
+    };
+    const result = await db.collection("transfusions").insertOne(record);
+    if (result?.acknowledged === false) throw new DatabasePersistenceUnavailableError();
+    return privateJson({ success: true, record: safeRecord(record) }, 201);
+  } catch (error) {
+    if (error instanceof DatabasePersistenceUnavailableError) {
+      return privateJson({ success: false, error: "Patient history could not be saved" }, 503);
+    }
+    return privateJson({ success: false, error: "Patient history could not be saved" }, 500);
   }
 }

@@ -1,9 +1,9 @@
-"use client";
+﻿"use client";
 
 import { useState, useEffect, useRef } from "react";
-import { getPrediction } from "@/utils/predictDonor";
+import { announceAccountChange, clearPrivateClientState, endCurrentSession } from "../../../lib/client-session";
 
-// ─── STYLES ───────────────────────────────────────────────────────────────────
+// â”€â”€â”€ STYLES â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 const CSS = `
 @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,600;1,700&family=DM+Sans:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
 
@@ -50,7 +50,7 @@ body {
   z-index: 0;
 }
 
-/* ── TOP BAR ── */
+/* â”€â”€ TOP BAR â”€â”€ */
 .topbar {
   position: sticky;
   top: 0;
@@ -149,7 +149,7 @@ body {
 }
 .topbar-right a:hover { color: var(--teal-l); }
 
-/* ── MAIN LAYOUT ── */
+/* â”€â”€ MAIN LAYOUT â”€â”€ */
 .page-body {
   max-width: 1200px;
   margin: 0 auto;
@@ -162,7 +162,7 @@ body {
   z-index: 1;
 }
 
-/* ── FORM PANEL ── */
+/* â”€â”€ FORM PANEL â”€â”€ */
 .form-panel {
   min-height: 600px;
 }
@@ -516,7 +516,7 @@ body {
 }
 .btn-back:hover { color: var(--white); }
 
-/* ── SUCCESS SCREEN ── */
+/* â”€â”€ SUCCESS SCREEN â”€â”€ */
 .success-screen {
   min-height: 60vh;
   display: flex;
@@ -627,7 +627,7 @@ body {
 }
 .btn-outline-sm:hover { border-color: var(--white); }
 
-/* ── SIDEBAR ── */
+/* â”€â”€ SIDEBAR â”€â”€ */
 .sidebar {
   position: sticky;
   top: 96px;
@@ -777,7 +777,7 @@ body {
   text-align: center;
 }
 
-/* ── WHAT HAPPENS NEXT ── */
+/* â”€â”€ WHAT HAPPENS NEXT â”€â”€ */
 .next-section {
   background: #060C16;
   border-top: 1px solid var(--wine);
@@ -854,7 +854,7 @@ body {
   line-height: 1.65;
 }
 
-/* ── BOTTOM BAR ── */
+/* â”€â”€ BOTTOM BAR â”€â”€ */
 .bottom-bar {
   background: var(--navy);
   border-top: 1px solid var(--wine);
@@ -892,7 +892,7 @@ body {
   color: var(--white);
 }
 
-/* ── RESPONSIVE ── */
+/* â”€â”€ RESPONSIVE â”€â”€ */
 @media (max-width: 960px) {
   .page-body { grid-template-columns: 1fr; padding: 32px 24px 0; }
   .sidebar { position: static; margin-top: 40px; }
@@ -930,7 +930,7 @@ body {
 }
 `;
 
-// ─── DATA ─────────────────────────────────────────────────────────────────────
+// â”€â”€â”€ DATA â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 const BLOOD_TYPES = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"];
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const STATES = ["Andhra Pradesh","Bihar","Delhi","Gujarat","Karnataka","Kerala","Madhya Pradesh","Maharashtra","Punjab","Rajasthan","Tamil Nadu","Telangana","Uttar Pradesh","West Bengal","Other"];
@@ -943,7 +943,7 @@ const CITIES: Record<string, string[]> = {
   "Delhi": ["New Delhi","Dwarka","Rohini","Noida","Gurugram"],
 };
 
-// ─── SHIELD LOGO ─────────────────────────────────────────────────────────────
+// â”€â”€â”€ SHIELD LOGO â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function Shield({ size = 32 }: { size?: number }) {
   const h = size * (56 / 48);
   return (
@@ -956,7 +956,7 @@ function Shield({ size = 32 }: { size?: number }) {
   );
 }
 
-// ─── PROGRESS BAR ────────────────────────────────────────────────────────────
+// â”€â”€â”€ PROGRESS BAR â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function ProgressBar({ step }: { step: number }) {
   const steps = ["Personal Details", "Medical & Availability", "Consent & Confirm"];
   return (
@@ -967,7 +967,7 @@ function ProgressBar({ step }: { step: number }) {
           return (
             <div key={i} style={{ display: "flex", alignItems: "center", flex: i < steps.length - 1 ? 1 : "initial" }}>
               <div className={`prog-dot ${state}`} title={s}>
-                {state === "done" ? "✓" : i + 1}
+                {state === "done" ? "âœ“" : i + 1}
               </div>
               {i < steps.length - 1 && (
                 <div className="prog-line-seg" style={{ background: i + 1 < step ? "var(--teal)" : "var(--surface2)" }} />
@@ -976,12 +976,12 @@ function ProgressBar({ step }: { step: number }) {
           );
         })}
       </div>
-      <div className="step-label">Step {step} of 3 — {steps[step - 1]}</div>
+      <div className="step-label">Step {step} of 3 â€” {steps[step - 1]}</div>
     </div>
   );
 }
 
-// ─── SIDEBAR ─────────────────────────────────────────────────────────────────
+// â”€â”€â”€ SIDEBAR â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function Sidebar({ step }: { step: number }) {
   const steps = [
     { name: "Personal Details", desc: "Name, age, blood type, location" },
@@ -1004,7 +1004,7 @@ function Sidebar({ step }: { step: number }) {
           return (
             <div className={`sidebar-step-item ${state}`} key={i}>
               <div className={`sidebar-step-dot ${state}`}>
-                {state === "done" ? "✓" : i + 1}
+                {state === "done" ? "âœ“" : i + 1}
               </div>
               <div className="sidebar-step-info">
                 <div className="sidebar-step-name">{s.name}</div>
@@ -1018,14 +1018,14 @@ function Sidebar({ step }: { step: number }) {
         <div className="sidebar-trust-title">Why we need this</div>
         {trust.map((t, i) => (
           <div className="trust-item" key={i}>
-            <div className="trust-icon">✓</div>
+            <div className="trust-icon">âœ“</div>
             <span className="trust-text">{t}</span>
           </div>
         ))}
       </div>
       <div className="sidebar-quote">
         <p className="sidebar-quote-text">"I donated for the first time last year. Raksha matched me in 22 minutes. The family called me. I cried."</p>
-        <span className="sidebar-quote-author">— Pradeep S., Donor · Hyderabad</span>
+        <span className="sidebar-quote-author">â€” Pradeep S., Donor Â· Hyderabad</span>
       </div>
       <div className="sidebar-stats">
         <div className="sidebar-stat">
@@ -1045,10 +1045,10 @@ function Sidebar({ step }: { step: number }) {
   );
 }
 
-// ─── TYPES ───────────────────────────────────────────────────────────────────
+// â”€â”€â”€ TYPES â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 interface FormData {
   // Step 1
-  firstName: string; lastName: string; phone: string; email: string;
+  firstName: string; lastName: string; phone: string; email: string; password: string;
   age: string; gender: string; bloodType: string; state: string; city: string;
   // Step 2
   lastDonated: string; donationCount: string; weight: string;
@@ -1060,7 +1060,7 @@ interface FormData {
 
 type Errors = Partial<Record<keyof FormData, string>>;
 
-// ─── STEP 1 ───────────────────────────────────────────────────────────────────
+// â”€â”€â”€ STEP 1 â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function Step1({ data, onChange, errors }: { data: FormData; onChange: (k: keyof FormData, v: any) => void; errors: Errors }) {
   const cities = data.state ? (CITIES[data.state] || []) : [];
   return (
@@ -1094,6 +1094,12 @@ function Step1({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
           <label className="field-label">Email Address</label>
           <input className="field-input" type="email" placeholder="arjun@email.com" value={data.email} onChange={e => onChange("email", e.target.value)} />
         </div>
+      </div>
+
+      <div className="field-group">
+        <label className="field-label">Account Password <span className="req">*</span></label>
+        <input className={`field-input ${errors.password ? "error" : ""}`} type="password" autoComplete="new-password" minLength={8} value={data.password} onChange={e => onChange("password", e.target.value)} />
+        {errors.password && <span className="field-error">{errors.password}</span>}
       </div>
 
       <div className="field-row">
@@ -1151,7 +1157,7 @@ function Step1({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
   );
 }
 
-// ─── STEP 2 ───────────────────────────────────────────────────────────────────
+// â”€â”€â”€ STEP 2 â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function Step2({ data, onChange, errors }: { data: FormData; onChange: (k: keyof FormData, v: any) => void; errors: Errors }) {
   const toggleDay = (day: string) => {
     const next = data.availability.includes(day) ? data.availability.filter(d => d !== day) : [...data.availability, day];
@@ -1217,9 +1223,9 @@ function Step2({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
           <label className="field-label">Preferred Time</label>
           <select className="field-select" value={data.preferredTime} onChange={e => onChange("preferredTime", e.target.value)}>
             <option value="">Any time</option>
-            <option value="morning">Morning (6am–12pm)</option>
-            <option value="afternoon">Afternoon (12pm–6pm)</option>
-            <option value="evening">Evening (6pm–10pm)</option>
+            <option value="morning">Morning (6amâ€“12pm)</option>
+            <option value="afternoon">Afternoon (12pmâ€“6pm)</option>
+            <option value="evening">Evening (6pmâ€“10pm)</option>
           </select>
         </div>
         <div className="field-group">
@@ -1238,13 +1244,13 @@ function Step2({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
   );
 }
 
-// ─── STEP 3 ───────────────────────────────────────────────────────────────────
+// â”€â”€â”€ STEP 3 â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function Step3({ data, onChange, errors }: { data: FormData; onChange: (k: keyof FormData, v: any) => void; errors: Errors }) {
   const consents = [
     { key: "consentShare" as keyof FormData, label: "Share with patients", body: "I consent to my <strong>blood type and general location</strong> being shared with verified Thalassemia patients and their caregivers when I am matched." },
     { key: "consentNotify" as keyof FormData, label: "Receive notifications", body: "I consent to receive <strong>WhatsApp and SMS alerts</strong> when a patient near me urgently needs my blood type. I can opt out in <strong>one WhatsApp message</strong> at any time." },
     { key: "consentData" as keyof FormData, label: "Data usage", body: "I understand my data is stored with <strong>explicit consent flags in DynamoDB</strong> and is <strong>DPDP Act compliant</strong>. We never sell your data." },
-    { key: "consentAge" as keyof FormData, label: "Age & health declaration", body: "I confirm I am <strong>between 18–65 years old</strong>, weigh above 45kg, and am in generally good health as per the information provided." },
+    { key: "consentAge" as keyof FormData, label: "Age & health declaration", body: "I confirm I am <strong>between 18â€“65 years old</strong>, weigh above 45kg, and am in generally good health as per the information provided." },
   ];
   return (
     <div className="form-step-enter">
@@ -1262,7 +1268,7 @@ function Step3({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
           <div className="summary-item"><span className="summary-key">Phone</span><span className="summary-val">{data.phone}</span></div>
           <div className="summary-item"><span className="summary-key">Age / Gender</span><span className="summary-val">{data.age} / {data.gender}</span></div>
           <div className="summary-item"><span className="summary-key">Location</span><span className="summary-val">{data.city}, {data.state}</span></div>
-          <div className="summary-item"><span className="summary-key">Available</span><span className="summary-val">{data.availability.join(", ") || "—"}</span></div>
+          <div className="summary-item"><span className="summary-key">Available</span><span className="summary-val">{data.availability.join(", ") || "â€”"}</span></div>
         </div>
       </div>
 
@@ -1272,7 +1278,7 @@ function Step3({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
         {consents.map((c) => (
           <div className="check-item" key={c.key as string} onClick={() => onChange(c.key, !data[c.key])}>
             <div className={`check-box ${data[c.key] ? "checked" : ""}`} style={{ cursor: "pointer" }}>
-              <span className="check-tick">✓</span>
+              <span className="check-tick">âœ“</span>
             </div>
             <span className="check-text" dangerouslySetInnerHTML={{ __html: c.body }} />
           </div>
@@ -1283,21 +1289,17 @@ function Step3({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
   );
 }
 
-// ─── MAIN PAGE ────────────────────────────────────────────────────────────────
+// â”€â”€â”€ MAIN PAGE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 export default function DonorRegisterPage() {
   const [step, setStep] = useState(1);
   const [submitted, setSubmitted] = useState(false);
   const [loading, setLoading] = useState(false);
   const [donorId, setDonorId] = useState("");
   const [errors, setErrors] = useState<Errors>({});
-  const [aiPrediction, setAiPrediction] = useState<{
-    prediction: string;
-    confidence: number;
-  } | null>(null);
   const formRef = useRef<HTMLDivElement>(null);
 
   const [form, setForm] = useState<FormData>({
-    firstName: "", lastName: "", phone: "", email: "",
+    firstName: "", lastName: "", phone: "", email: "", password: "",
     age: "", gender: "", bloodType: "", state: "", city: "",
     lastDonated: "", donationCount: "", weight: "",
     hasConditions: "", conditions: "",
@@ -1317,8 +1319,9 @@ export default function DonorRegisterPage() {
     if (!form.firstName.trim()) errs.firstName = "First name is required";
     if (!form.lastName.trim()) errs.lastName = "Last name is required";
     if (!form.phone.match(/^[+]?[\d\s\-()]{8,15}$/)) errs.phone = "Enter a valid phone number";
+    if (form.password.length < 8) errs.password = "Use at least 8 characters";
     const age = parseInt(form.age);
-    if (!form.age || isNaN(age) || age < 18 || age > 65) errs.age = "Age must be 18–65";
+    if (!form.age || isNaN(age) || age < 18 || age > 65) errs.age = "Age must be 18â€“65";
     if (!form.gender) errs.gender = "Please select gender";
     if (!form.bloodType) errs.bloodType = "Please select your blood type";
     if (!form.state) errs.state = "Please select your state";
@@ -1354,6 +1357,8 @@ export default function DonorRegisterPage() {
     if (!validate3()) return;
     setLoading(true);
     try {
+      const ended = await endCurrentSession();
+      if (!ended) throw new Error("The previous session could not be invalidated. Please retry.");
       const res = await fetch("/api/donor/register", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1362,42 +1367,15 @@ export default function DonorRegisterPage() {
       if (res.ok) {
         const data = await res.json();
         setDonorId(data.donorId);
-
-        // Store donor details in localStorage for dynamic dashboard loading
-        localStorage.setItem("donorPhone", form.phone);
-        localStorage.setItem("donorName", `${form.firstName} ${form.lastName}`.trim());
-        localStorage.setItem("donorBloodGroup", form.bloodType);
-        localStorage.setItem("donorCity", form.city);
-        localStorage.setItem("donorDonations", form.donationCount || "0");
-        localStorage.setItem("donorLastDonated", form.lastDonated || "");
-        localStorage.setItem("raksha_user", JSON.stringify({
-          email: form.email || "donor@raksha.ai",
-          role: "donor",
-          name: `${form.firstName} ${form.lastName}`.trim()
-        }));
-
-        const pred = await getPrediction({
-          cycle_of_donations: parseInt(form.donationCount) || 0,
-          donations_till_date: parseInt(form.donationCount) || 0,
-          total_calls: 0,
-          frequency_in_days: 90,
-          registration_date: new Date().toISOString().split("T")[0],
-          last_donation_date: form.lastDonated || new Date().toISOString().split("T")[0],
-          last_contacted_date: new Date().toISOString().split("T")[0],
+        const loginRes = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ phone: form.phone, password: form.password }),
         });
-        setAiPrediction(pred);
-
-        if (pred) {
-          // Send this back to your backend to store against the donor
-          await fetch("/api/donor/update-status", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              donorId: data.donorId,
-              aiStatus: pred.prediction,
-              aiConfidence: pred.confidence,
-            }),
-          });
+        if (loginRes.ok) {
+          const loginData = await loginRes.json();
+          clearPrivateClientState();
+          announceAccountChange();
         }
       } else {
         const data = await res.json().catch(() => ({}));
@@ -1406,22 +1384,10 @@ export default function DonorRegisterPage() {
         return;
       }
     } catch (err) {
-      console.error("Fallback simulation", err);
-      const id = `RKD-${form.bloodType}-${Math.random().toString(36).slice(2,7).toUpperCase()}`;
-      setDonorId(id);
-
-      // Store local simulation fallback details in localStorage too!
-      localStorage.setItem("donorPhone", form.phone);
-      localStorage.setItem("donorName", `${form.firstName} ${form.lastName}`.trim());
-      localStorage.setItem("donorBloodGroup", form.bloodType);
-      localStorage.setItem("donorCity", form.city);
-      localStorage.setItem("donorDonations", form.donationCount || "0");
-      localStorage.setItem("donorLastDonated", form.lastDonated || "");
-      localStorage.setItem("raksha_user", JSON.stringify({
-        email: form.email || "donor@raksha.ai",
-        role: "donor",
-        name: `${form.firstName} ${form.lastName}`.trim()
-      }));
+      console.error("Donor registration request failed.");
+      alert("Registration could not be confirmed. Please retry; no local account was created.");
+      setLoading(false);
+      return;
     }
     setLoading(false);
     setSubmitted(true);
@@ -1439,7 +1405,7 @@ export default function DonorRegisterPage() {
     <>
       <style dangerouslySetInnerHTML={{ __html: CSS }} />
 
-      {/* ── TOP BAR ── */}
+      {/* â”€â”€ TOP BAR â”€â”€ */}
       <header className="topbar">
         <a href="/" className="logo-wrap">
           <Shield size={28} />
@@ -1451,57 +1417,20 @@ export default function DonorRegisterPage() {
         </div>
       </header>
 
-      {/* ── SUCCESS SCREEN ── */}
+      {/* â”€â”€ SUCCESS SCREEN â”€â”€ */}
       {submitted ? (
         <div className="success-screen grain">
           <div className="success-shield">
             <Shield size={64} />
           </div>
           <div className="success-check-wrap">
-            <div className="success-check">✓</div>
+            <div className="success-check">âœ“</div>
           </div>
           <h2 className="success-h2">You're registered,<br />{form.firstName}.</h2>
           <p className="success-sub">
-            Welcome to the Raksha AI donor network. Your profile is under review. You'll receive a WhatsApp confirmation shortly.
+            Your profile was recorded. Clinical screening and coordinator review are still required; no availability or eligibility has been confirmed.
           </p>
           <div className="success-id">Donor ID: {donorId}</div>
-          {aiPrediction && (
-            <div style={{
-              background: "rgba(44,168,160,0.08)",
-              border: "1px solid #2CA8A0",
-              borderRadius: 10,
-              padding: "16px 24px",
-              marginBottom: 24,
-              textAlign: "center",
-            }}>
-              <div style={{
-                fontFamily: "'DM Sans',sans-serif",
-                fontSize: "0.65rem",
-                letterSpacing: "0.18em",
-                color: "#9B2335",
-                textTransform: "uppercase",
-                marginBottom: 6,
-              }}>
-                RAKSHA AI INITIAL ASSESSMENT
-              </div>
-              <div style={{
-                fontFamily: "'Cormorant Garamond',serif",
-                fontSize: "1.3rem",
-                fontWeight: 700,
-                color: "#2CA8A0",
-                marginBottom: 4,
-              }}>
-                ✓ {aiPrediction.prediction} Donor — {aiPrediction.confidence}% confidence
-              </div>
-              <div style={{
-                fontFamily: "'DM Sans',sans-serif",
-                fontSize: "0.78rem",
-                color: "#6B7280",
-              }}>
-                Evaluated by XGBoost model trained on 7,033 donors · ROC-AUC 0.9999
-              </div>
-            </div>
-          )}
           <div className="success-ctas">
             <a href="/dashboard/donor" className="btn-teal">Go to Dashboard</a>
             <a href="/" className="btn-outline-sm">Back to Home</a>
@@ -1509,7 +1438,7 @@ export default function DonorRegisterPage() {
         </div>
       ) : (
         <>
-          {/* ── FORM + SIDEBAR ── */}
+          {/* â”€â”€ FORM + SIDEBAR â”€â”€ */}
           <div className="page-body grain" ref={formRef}>
             {/* FORM */}
             <div className="form-panel">
@@ -1520,21 +1449,21 @@ export default function DonorRegisterPage() {
               {step < 3 ? (
                 <>
                   <button className="btn-continue" onClick={handleContinue}>
-                    Continue <span style={{ fontSize: "1rem" }}>→</span>
+                    Continue <span style={{ fontSize: "1rem" }}>â†’</span>
                   </button>
                   {step > 1 && (
                     <button className="btn-back" onClick={() => { setStep(s => s - 1); setErrors({}); setTimeout(scrollToForm, 50); }}>
-                      ← Back
+                      â† Back
                     </button>
                   )}
                 </>
               ) : (
                 <>
                   <button className="btn-submit" onClick={handleSubmit} disabled={loading}>
-                    {loading ? <><span className="spinner" /> Submitting…</> : <>Complete Registration →</>}
+                    {loading ? <><span className="spinner" /> Submittingâ€¦</> : <>Complete Registration â†’</>}
                   </button>
                   <button className="btn-back" onClick={() => { setStep(2); setErrors({}); setTimeout(scrollToForm, 50); }}>
-                    ← Back to Step 2
+                    â† Back to Step 2
                   </button>
                 </>
               )}
@@ -1544,7 +1473,7 @@ export default function DonorRegisterPage() {
             <Sidebar step={step} />
           </div>
 
-          {/* ── WHAT HAPPENS NEXT ── */}
+          {/* â”€â”€ WHAT HAPPENS NEXT â”€â”€ */}
           <section className="next-section">
             <div className="next-inner">
               <div className="next-title-wrap">
@@ -1565,7 +1494,7 @@ export default function DonorRegisterPage() {
         </>
       )}
 
-      {/* ── BOTTOM REASSURANCE BAR ── */}
+      {/* â”€â”€ BOTTOM REASSURANCE BAR â”€â”€ */}
       <div className="bottom-bar">
         <span className="bottom-bar-text">Questions? We're here to help.</span>
         <ul className="bottom-bar-links">

@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { verifyJWT } from "@/lib/auth";
+import { verifyAuth } from "@/lib/auth";
 
 export default async function ConsoleLayout({
   children,
@@ -14,14 +14,12 @@ export default async function ConsoleLayout({
     redirect("/signin?redirect=/console");
   }
 
-  try {
-    const user = verifyJWT(token);
-    if (user.role !== "coordinator") {
-      redirect("/signin?error=forbidden");
-    }
-  } catch {
+  const auth = await verifyAuth(new Request("http://localhost/console", { headers: { cookie: `raksha_token=${token}` } }));
+  if (!auth.authenticated || !auth.user) {
     redirect("/signin?redirect=/console");
+    return null;
   }
+  if (auth.user.role !== "coordinator") redirect("/signin?error=forbidden");
 
   return <>{children}</>;
 }
