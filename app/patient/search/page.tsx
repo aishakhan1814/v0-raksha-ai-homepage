@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { useRouter } from "next/navigation";
 import ClinicalDispatchModal from "@/components/raksha/clinical-dispatch-modal";
 
@@ -40,31 +40,11 @@ export default function PatientSearchPage() {
 
   const [results, setResults] = useState<any>(null);
   const [loading, setLoading] = useState(false);
-  const [scanCount, setScanCount] = useState(0);
   const [error, setError] = useState("");
   const [toast, setToast] = useState<Toast>({ show: false, message: "", type: "success" });
   const [requestingId, setRequestingId] = useState<string | null>(null);
   const [dispatchModalOpen, setDispatchModalOpen] = useState(false);
   const [selectedDonorForDispatch, setSelectedDonorForDispatch] = useState<any>(null);
-
-  // Animate scanCount during loading state
-  useEffect(() => {
-    let interval: any;
-    if (loading) {
-      interval = setInterval(() => {
-        setScanCount((prev) => {
-          if (prev >= 7033) {
-            return 7033;
-          }
-          const step = Math.floor(Math.random() * 380) + 180;
-          return Math.min(prev + step, 7033);
-        });
-      }, 70);
-    } else {
-      setScanCount(0);
-    }
-    return () => clearInterval(interval);
-  }, [loading]);
 
   const toggle = (ab: string) =>
     setForm((f) => ({
@@ -388,7 +368,7 @@ export default function PatientSearchPage() {
                     animation: "spin 0.7s linear infinite",
                   }}
                 />
-                Scanning {scanCount} donors · Running XGBoost model…
+                Searching compatible donors…
               </>
             ) : (
               "Run Donor Match →"
