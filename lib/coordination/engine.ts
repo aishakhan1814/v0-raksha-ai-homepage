@@ -25,7 +25,7 @@ import {
 } from "./types.ts";
 import { CoordinationStore, getCoordinationStore } from "./store.ts";
 import { NotificationDispatcher } from "./notifications/dispatcher.ts";
-import { MockNotificationProvider } from "./notifications/mock-provider.ts";
+import { buildNotificationProvider } from "./notifications/provider-factory.ts";
 import { maskPhoneNumber } from "./notifications/interface.ts";
 
 export interface ActorContext {
@@ -77,7 +77,7 @@ export class CoordinationEngine {
     this.dispatcher =
       dispatcher ||
       new NotificationDispatcher({
-        provider: new MockNotificationProvider(),
+        provider: buildNotificationProvider(),
         maxRetries: 3,
         store: this.store
       });
