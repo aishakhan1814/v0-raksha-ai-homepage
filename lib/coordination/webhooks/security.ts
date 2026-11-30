@@ -262,14 +262,19 @@ export class WebhookDeduplicator {
   private cache: Map<string, { timestamp: number; requestId?: string; donorId?: string }> = new Map();
   private maxEntries: number = 5000;
   private ttlMs: number = 24 * 60 * 60 * 1000; // 24 hours
-  private filePath: string;
+  private filePath?: string;
   private loadedFromDisk = false;
 
   constructor(options: { filePath?: string } = {}) {
-    this.filePath = options.filePath || path.join(process.cwd(), "data", "webhook_dedup.json");
+    if (options.filePath) {
+      this.filePath = options.filePath;
+    } else if (process.env.NODE_ENV !== "production" || process.env.NODE_TEST_CONTEXT) {
+      this.filePath = path.join(process.cwd(), "data", "webhook_dedup.json");
+    }
   }
 
   private loadFromDisk(): void {
+    if (!this.filePath || process.env.NODE_ENV === "production") return;
     try {
       if (fs.existsSync(this.filePath)) {
         const raw = fs.readFileSync(this.filePath, "utf-8");
@@ -284,6 +289,7 @@ export class WebhookDeduplicator {
   }
 
   private saveToDisk(): void {
+    if (!this.filePath || process.env.NODE_ENV === "production") return;
     try {
       const dataDir = path.dirname(this.filePath);
       if (!fs.existsSync(dataDir)) {
@@ -334,7 +340,7 @@ export class WebhookDeduplicator {
     this.cache.clear();
     this.loadedFromDisk = true;
     try {
-      if (fs.existsSync(this.filePath)) {
+      if (this.filePath && fs.existsSync(this.filePath)) {
         fs.unlinkSync(this.filePath);
       }
     } catch {}

@@ -93,8 +93,12 @@ export class CoordinationEngine {
       dispatcher ||
       new NotificationDispatcher({
         provider: new MockNotificationProvider(),
-        maxRetries: 3
+        maxRetries: 3,
+        store: this.store
       });
+    if (dispatcher && !(dispatcher as any).hasStore?.()) {
+      (dispatcher as any).setStore?.(this.store);
+    }
   }
 
   public getDispatcher(): NotificationDispatcher {
@@ -498,8 +502,10 @@ export class CoordinationEngine {
 
     // 1. Idempotency protection: If this exact key was already dispatched, return existing record
     const dispatchKey = idempotencyKey || `IDEMP-OUTREACH-${requestId}`;
+    const alreadyDispatchedInStore = await this.store.hasIdempotencyKey(dispatchKey);
     if (
       this.dispatcher.hasExecuted(dispatchKey) ||
+      alreadyDispatchedInStore ||
       (request.outreachDispatchedAt && request.auditTrail.some((e) => e.metadata?.idempotencyKey === dispatchKey))
     ) {
       return request; // Idempotent return without duplicate notifications
@@ -583,7 +589,14 @@ export class CoordinationEngine {
       }
     );
 
-    this.dispatcher.recordIdempotency(dispatchKey);
+    await this.dispatcher.recordIdempotency(dispatchKey);
+    await this.store.saveIdempotencyKey(dispatchKey, {
+      requestId: request.requestId,
+      status: "DISPATCHED",
+      deliveryStatus: "DELIVERED",
+      timestamp: now.getTime(),
+      dispatchedCount: approvedCandidates.length
+    });
 
     return request;
   }

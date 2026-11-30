@@ -56,6 +56,7 @@ export class WebhookProcessor {
     rawBody: string
   ): Promise<WebhookProcessResult> {
     const rawLength = rawBody ? rawBody.length : 0;
+    const store = this.engine.getStore();
 
     // ─── STEP 1: Provider Signature Verification ──────────────────────────────
     const sigResult = await adapter.verifySignature(req, rawBody);
@@ -101,7 +102,12 @@ export class WebhookProcessor {
     }
 
     // ─── STEP 4: Deduplication Check (providerMessageId) ───────────────────────
-    if (this.deduplicator.isDuplicate(inbound.providerMessageId)) {
+    // Prefer store as the single authoritative source of truth for deduplication across instances
+    const isStoreDuplicate = await store.isWebhookDuplicate(inbound.providerMessageId);
+    if (isStoreDuplicate) {
+      if (this.deduplicator && typeof this.deduplicator.isDuplicate === "function") {
+        this.deduplicator.isDuplicate(inbound.providerMessageId);
+      }
       return {
         success: true,
         statusCode: 200,
@@ -110,6 +116,23 @@ export class WebhookProcessor {
         message: `Duplicate webhook delivery ignored for message ${inbound.providerMessageId}`
       };
     }
+
+    // Fast in-process cache check
+    if (this.deduplicator && typeof this.deduplicator.isDuplicate === "function" && this.deduplicator.isDuplicate(inbound.providerMessageId)) {
+      return {
+        success: true,
+        statusCode: 200,
+        intent: "UNKNOWN",
+        duplicate: true,
+        message: `Duplicate webhook delivery ignored for message ${inbound.providerMessageId}`
+      };
+    }
+
+    // Authoritative recording in persistent store
+    await store.saveWebhookDedup(inbound.providerMessageId, {
+      fromPhone: maskedPhone,
+      channel: inbound.channel
+    });
 
     // ─── STEP 5: Sliding-Window Rate Limiting ──────────────────────────────────
     const rateKey = inbound.fromPhone || "anonymous_sender";
@@ -146,7 +169,6 @@ export class WebhookProcessor {
 
     // ─── STEP 7B: Handle OPT_OUT Intent (STOP / Unsubscribe) ──────────────────
     if (normalized.intent === "OPT_OUT") {
-      const store = this.engine.getStore();
       const donors = await store.getDonors();
       const normalizedFromPhone = normalizePhoneNumber(inbound.fromPhone);
 
@@ -210,7 +232,6 @@ export class WebhookProcessor {
     }
 
     // ─── STEP 8: Resolve Donor and Active Blood Request ───────────────────────
-    const store = this.engine.getStore();
     const donors = await store.getDonors();
     const normalizedFromPhone = normalizePhoneNumber(inbound.fromPhone);
 

@@ -14,6 +14,7 @@ export interface DispatcherOptions {
   provider: INotificationProvider;
   maxRetries?: number;
   initialBackoffMs?: number;
+  store?: any;
 }
 
 export class NotificationDispatcher {
@@ -21,11 +22,21 @@ export class NotificationDispatcher {
   private maxRetries: number;
   private initialBackoffMs: number;
   private idempotencyCache: Map<string, NotificationRecord> = new Map();
+  private store?: any;
 
   constructor(options: DispatcherOptions) {
     this.provider = options.provider;
     this.maxRetries = options.maxRetries !== undefined ? options.maxRetries : 3;
     this.initialBackoffMs = options.initialBackoffMs !== undefined ? options.initialBackoffMs : 100;
+    this.store = options.store;
+  }
+
+  public setStore(store: any): void {
+    this.store = store;
+  }
+
+  public hasStore(): boolean {
+    return !!this.store;
   }
 
   public setProvider(provider: INotificationProvider): void {
@@ -39,7 +50,10 @@ export class NotificationDispatcher {
     const key = payload.idempotencyKey;
 
     // 1. Idempotency Check: Prevent duplicate sends
-    const cached = this.idempotencyCache.get(key);
+    let cached = this.idempotencyCache.get(key);
+    if (!cached && this.store && typeof this.store.getIdempotencyKey === "function") {
+      cached = await this.store.getIdempotencyKey(key);
+    }
     if (cached) {
       if (cached.deliveryStatus === "DELIVERED" || cached.deliveryStatus === "SENT") {
         return {
@@ -94,14 +108,21 @@ export class NotificationDispatcher {
     };
 
     this.idempotencyCache.set(key, record);
+    if (this.store && typeof this.store.saveIdempotencyKey === "function") {
+      await this.store.saveIdempotencyKey(key, record);
+    }
     return record;
   }
 
   /**
    * Records an idempotency key as executed.
    */
-  public recordIdempotency(key: string, record?: any): void {
-    this.idempotencyCache.set(key, record || { deliveryStatus: "DELIVERED" });
+  public async recordIdempotency(key: string, record?: any): Promise<void> {
+    const data = record || { deliveryStatus: "DELIVERED" };
+    this.idempotencyCache.set(key, data);
+    if (this.store && typeof this.store.saveIdempotencyKey === "function") {
+      await this.store.saveIdempotencyKey(key, data);
+    }
   }
 
   /**

@@ -129,6 +129,20 @@ export interface DonorOptOutRecord {
   reason?: string;
 }
 
+export interface WebhookDedupRecord {
+  providerMessageId: string;
+  timestamp: number;
+  createdAt?: string | Date;
+  metadata?: Record<string, any>;
+}
+
+export interface IdempotencyRecord {
+  key: string;
+  data: any;
+  createdAt?: string | Date;
+  timestamp?: number;
+}
+
 export interface BloodRequestRecord {
   requestId: string;
   status: RequestStatus;
