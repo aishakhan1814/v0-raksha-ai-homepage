@@ -12,7 +12,7 @@ const faqs = [
   {
     question: "How do you find compatible donors?",
     answer:
-      "Our AI matches donors by blood type, antigen profile, location, and availability. We maintain a verified network of regular donors who've been screened and are committed to helping patients like your child.",
+      "Our system matches donors by blood type, antigen profile, location, and availability using clinical compatibility protocols. We maintain a verified network of regular donors who've been screened and are committed to helping patients like your child.",
   },
   {
     question: "What happens in an emergency?",

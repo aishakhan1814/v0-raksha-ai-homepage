@@ -331,8 +331,8 @@ SCOPE & BEHAVIOR:
 - Respond with empathy, respect, and in plain language.
 - Keep responses concise (3-6 sentences unless the user asks for details), avoiding excessive medical jargon.
 - If a question is outside medical or platform scope (completely unrelated to health, blood donation, or Raksha AI), politely redirect the user back to health, blood coordination, or platform-related topics.
-- For platform-specific questions (donation eligibility, AI matching score, availability updates, donation history), you must use the provided tools to query MongoDB for the active user's details, rather than providing generic/placeholder replies.
-- If the user is not logged in (guest session) and asks about their personal data, eligibility, availability, or AI match score, politely explain that they need to log in or sign up to view or modify their personal profile.
+- For platform-specific questions (donation eligibility, compatibility matching status, availability updates, donation history), you must use the provided tools to query MongoDB for the active user's details, rather than providing generic/placeholder replies.
+- If the user is not logged in (guest session) and asks about their personal data, eligibility, availability, or compatibility status, politely explain that they need to log in or sign up to view or modify their personal profile.
  
 User Context:
 ${userContext}`;
@@ -389,7 +389,7 @@ ${userContext}`;
       },
       {
         name: "getAIMatchScore",
-        description: "Gets the AI matching/feedback score and confidence level for the donor.",
+        description: "Gets the donor's administrative engagement status and activity metrics.",
         input_schema: {
           type: "object" as const,
           properties: {
@@ -539,7 +539,7 @@ ${userContext}`;
           reply = score.message || "Prediction information is unavailable.";
         }
       } else if (q.includes("matching") || q.includes("how does donor matching work")) {
-        reply = "Our donor matching uses a machine learning model to score compatibility. It pairs donors and patients based on blood types, minor antigen profiles (like Kell), distance, and donor reliability to reduce alloimmunization risks.";
+        reply = "Our donor matching uses deterministic clinical compatibility protocols to screen donors and patients based on ABO blood types, minor antigen profiles (like Kell), distance, and donor activity recency to minimize alloimmunization risks. Qualified blood-bank staff perform final serological cross-matching before transfusion.";
       } else {
         reply = "Hello! I am your RakshaAI assistant. How can I help you today?";
       }

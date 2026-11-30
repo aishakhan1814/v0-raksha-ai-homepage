@@ -356,10 +356,10 @@ export async function POST(req: Request) {
         activity_label: activityLabel,
         alloimmunization_risk: risk,
         breakdown: {
-          "XGBoost activity": {
+          "Activity status": {
             score: sActivity,
             weight: "30%",
-            detail: `Model prediction: ${activityLabel}`,
+            detail: `Activity recency: ${activityLabel}`,
           },
           "Antigen compatibility": {
             score: sAntigen,

@@ -343,7 +343,7 @@ function PanelDonors({ patient, donors, onEmergency, onOpenChat }: { patient: ty
       <div>
         <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#C0152A", letterSpacing: "1.8px", textTransform: "uppercase", marginBottom: 8 }}>Your Network</div>
         <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 32, fontWeight: 700, color: "#FAF9F7" }}>Eligible Donors</div>
-        <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#6B7280", marginTop: 4 }}>AI-matched compatible blood donors in your city.</div>
+        <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#6B7280", marginTop: 4 }}>Compatibility-matched blood donors in your city.</div>
       </div>
 
       {donors.map(d => (

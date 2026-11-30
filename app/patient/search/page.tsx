@@ -199,7 +199,7 @@ export default function PatientSearchPage() {
             Find a Compatible Donor
           </h1>
           <p style={{ color: "#9CA3AF", fontSize: "0.9rem", lineHeight: 1.6, maxWidth: "600px" }}>
-            Query the active donor registry using extended phenotypical profiles and geographic location. The XGBoost model calculates live donation likelihood based on historical activity.
+            Query the active donor registry using extended phenotypical profiles and geographic location. Screening is performed using deterministic clinical compatibility rules, with optional administrative engagement metrics.
           </p>
         </div>
 
@@ -505,7 +505,7 @@ export default function PatientSearchPage() {
                           </span>
                         </div>
                         <div style={{ fontSize: "0.78rem", color: "#9CA3AF" }}>
-                          {m.city} · {m.distance_km} km away · Model Status:{" "}
+                          {m.city} · {m.distance_km} km away · Activity Status:{" "}
                           <span style={{ color: m.activity_label === "Active" ? "#2CA8A0" : "#C0152A", fontWeight: 600 }}>
                             {m.activity_label}
                           </span>
@@ -568,7 +568,7 @@ export default function PatientSearchPage() {
                         return (
                           <div key={key} style={{ background: "#0A1628", border: "1px solid #1e293b", borderRadius: "2px", padding: "12px 14px" }}>
                             <div style={{ fontSize: "0.65rem", color: "#9CA3AF", marginBottom: "4px", textTransform: "capitalize" }}>
-                              {key.replace("XGBoost", "XGBoost").replace("Antigen", "Antigen").replace("Donation", "Donation")}
+                              {key.replace("XGBoost activity", "Activity status").replace("XGBoost", "Activity").replace("Antigen", "Antigen").replace("Donation", "Donation")}
                               <span style={{ color: "#6B7280", marginLeft: "4px" }}>({val.weight})</span>
                             </div>
                             <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "1.15rem", fontWeight: 700, color: valColor, marginBottom: "6px" }}>

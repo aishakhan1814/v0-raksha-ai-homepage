@@ -61,7 +61,7 @@ export function ChatWidget() {
       setMessages([
         {
           role: 'assistant',
-          content: "Hello! I'm your RakshaAI Assistant. Please note: I provide general medical guidance and am not a substitute for professional medical advice. I can help you with donation scheduling, blood compatibility questions, and understanding your AI match score. How can I help?"
+          content: "Hello! I'm your RakshaAI Assistant. Please note: I provide general guidance and am not a substitute for professional medical advice. I can help you with donation scheduling, blood compatibility questions, and understanding your donor engagement assessment. How can I help?"
         }
       ])
     }

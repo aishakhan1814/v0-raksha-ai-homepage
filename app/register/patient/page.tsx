@@ -464,7 +464,7 @@ function Sidebar() {
 function WhatNext() {
   const steps = [
     { n: "01", time: "Within 1 hour", title: "Profile verified", desc: "Our team reviews medical details and confirms the patient profile is complete and accurate." },
-    { n: "02", time: "Within 24 hours", title: "Donor matching begins", desc: "AI matches compatible donors by blood group, location, and availability. Your circle grows automatically." },
+    { n: "02", time: "Within 24 hours", title: "Donor matching begins", desc: "Compatibility matching identifies compatible donors by blood group, location, and availability. Your circle grows automatically." },
     { n: "03", time: "Week 1", title: "Schedule synced", desc: "Transfusion dates loaded into the system. Donors receive automated reminders 7, 3, and 1 day before." },
     { n: "04", time: "Ongoing", title: "Coordinated care", desc: "Real-time Hb tracking, hospital liaison, emergency backup activation — all managed by Raksha AI." },
   ];

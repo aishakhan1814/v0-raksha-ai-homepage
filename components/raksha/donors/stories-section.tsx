@@ -19,7 +19,7 @@ const donorStories = [
     statLabel: "confirmed"
   },
   {
-    quote: "The AI matched me with a patient 200km away. The coordination was seamless — transport, timing, everything. I've never felt more useful in my life.",
+    quote: "The platform matched me with a patient 200km away. The coordination was seamless — transport, timing, everything. I've never felt more useful in my life.",
     name: "Vikram Singh",
     location: "Jaipur",
     stat: "3 hours",

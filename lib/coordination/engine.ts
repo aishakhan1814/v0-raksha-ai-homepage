@@ -27,7 +27,6 @@ import { CoordinationStore, getCoordinationStore } from "./store.ts";
 import { NotificationDispatcher } from "./notifications/dispatcher.ts";
 import { MockNotificationProvider } from "./notifications/mock-provider.ts";
 import { maskPhoneNumber } from "./notifications/interface.ts";
-import { buildDonorStatusFeatures, predictDonorStatus } from "../ml/donor-status.ts";
 
 export interface ActorContext {
   userId: string;
@@ -67,20 +66,6 @@ function haversineDistance(lat1: number, lon1: number, lat2: number, lon2: numbe
       Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return parseFloat((R * c).toFixed(1));
-}
-
-async function mapWithConcurrency<T, R>(items: T[], concurrency: number, mapper: (item: T) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (true) {
-      const index = nextIndex++;
-      if (index >= items.length) return;
-      results[index] = await mapper(items[index]);
-    }
-  });
-  await Promise.all(workers);
-  return results;
 }
 
 export class CoordinationEngine {
@@ -352,49 +337,19 @@ export class CoordinationEngine {
       });
     }
 
-    // Deterministic compatibility/clinical rules choose the candidate set first.
-    // ML can only reorder this already-filtered shortlist; it cannot add or remove donors.
-    candidates.sort((a, b) => b.compositeScore - a.compositeScore);
+    // Purely deterministic compatibility & clinical matching:
+    // Ranked strictly by compositeScore (ABO & antigen compatibility, activity recency),
+    // distanceKm ascending, and donorId ascending.
+    // ML donor-status predictions remain strictly administrative and NEVER re-rank candidates.
+    candidates.sort((a, b) =>
+      (b.compositeScore - a.compositeScore) ||
+      (a.distanceKm - b.distanceKm) ||
+      a.donorId.localeCompare(b.donorId)
+    );
     request.candidates = candidates.slice(0, maxCandidates);
     request.clinicalMatchingStatus = request.input.antibodyHistoryStatus === "not_recorded"
       ? { status: "BLOCKED", reason: "antibody_history_not_recorded" }
       : { status: "READY" };
-    if (request.candidates.length === 0) {
-      request.mlPrioritization = { status: "UNAVAILABLE", reason: "no_candidates" };
-    } else {
-      const donorById = new Map(donors.map((donor) => [donor.donorId || donor.donor_id, donor]));
-      const shortlistFeatures = request.candidates.map((candidate) => {
-        const donor = donorById.get(candidate.donorId);
-        return donor ? buildDonorStatusFeatures(donor) : null;
-      });
-
-      if (shortlistFeatures.some((features) => features === null)) {
-        request.mlPrioritization = { status: "UNAVAILABLE", reason: "features_missing" };
-      } else {
-        const outcomes = await mapWithConcurrency(shortlistFeatures as NonNullable<typeof shortlistFeatures[number]>[], 4, (features) =>
-          predictDonorStatus(features)
-        );
-        if (outcomes.every((outcome) => outcome.ok)) {
-          const predictions = outcomes.map((outcome) => outcome.ok ? outcome.prediction : null);
-          const activeProbabilityByDonor = new Map(request.candidates.map((candidate, index) => [
-            candidate.donorId,
-            predictions[index]!.probabilities.active,
-          ]));
-          request.candidates.sort((a, b) =>
-            (activeProbabilityByDonor.get(b.donorId)! - activeProbabilityByDonor.get(a.donorId)!) ||
-            (b.compositeScore - a.compositeScore) ||
-            a.donorId.localeCompare(b.donorId)
-          );
-          request.mlPrioritization = { status: "APPLIED", modelVersion: predictions[0]!.model_version };
-        } else {
-          const unavailable = outcomes.find((outcome) => !outcome.ok);
-          request.mlPrioritization = {
-            status: "UNAVAILABLE",
-            reason: unavailable && !unavailable.ok ? unavailable.reason : "upstream_error",
-          };
-        }
-      }
-    }
 
     this.validateTransition(request.status, "PENDING_COORDINATOR_REVIEW");
     await this.recordAuditEvent(
@@ -403,7 +358,7 @@ export class CoordinationEngine {
       "MATCHES_GENERATED",
       actor,
       `Generated ${request.candidates.length} compatible candidates for coordinator review`,
-      { candidatesCount: request.candidates.length, mlPrioritization: request.mlPrioritization }
+      { candidatesCount: request.candidates.length }
     );
 
     return request;

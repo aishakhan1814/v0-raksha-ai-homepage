@@ -105,7 +105,7 @@ test("API 3. Coordinator matches and reviews request; non-coordinator rejected w
   assert.equal(matchRes.status, 200);
   const matchData = await matchRes.json();
   assert.equal(matchData.request.status, "PENDING_COORDINATOR_REVIEW");
-  assert.deepEqual(matchData.request.mlPrioritization, { status: "UNAVAILABLE", reason: "features_missing" });
+  assert.equal(matchData.request.mlPrioritization, undefined);
   assert.match(matchData.message, /deterministic order was retained/i);
 
   // Non-coordinator (donor role) attempts review -> 403 Forbidden

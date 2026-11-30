@@ -8,7 +8,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "Raksha AI — Blood Intelligence & Care Coordination for Thalassemia Patients",
   description:
-    "Raksha AI connects voluntary blood donors with Thalassemia patients across India through intelligent matching, automated scheduling, and care that never stops.",
+    "Raksha AI connects voluntary blood donors with Thalassemia patients across India through compatibility matching, automated scheduling, and care that never stops.",
   icons: {
     icon: [
       { url: "/icon-light-32x32.png", media: "(prefers-color-scheme: light)" },

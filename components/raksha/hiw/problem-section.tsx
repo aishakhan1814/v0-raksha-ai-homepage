@@ -11,7 +11,7 @@ const beforeItems = [
 ]
 
 const afterItems = [
-  'AI matches verified, eligible donors instantly',
+  'Verified, compatible donors matched through clinical protocols',
   'Real-time availability and location tracking',
   'Smart scheduling prevents donor fatigue',
   'Complete digital records and reminders',

@@ -268,7 +268,7 @@ export async function GET(
         donations_till_date: donor.donations_till_date,
         days_since_last: daysSinceLast,
         breakdown: {
-          "XGBoost activity": { score: sActivity, weight: "30%", detail: `Model prediction: ${activityLabel}` },
+          "Activity status": { score: sActivity, weight: "30%", detail: `Activity recency: ${activityLabel}` },
           "Antigen compatibility": { score: sAntigen, weight: "25%", detail: antigenDetail },
           "Donation recency": { score: sRecency, weight: "20%", detail: recencyDetail },
           Proximity: { score: sDistance, weight: "15%", detail: distanceDetail },

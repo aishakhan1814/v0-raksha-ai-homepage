@@ -89,8 +89,8 @@ const INTEGRATION_STEPS = [
   },
   {
     num: "02",
-    title: "AI Matches Donors",
-    body: "Raksha AI matches and confirms compatible donors from our verified network, factoring in Rh phenotype and Kell antigen.",
+    title: "Compatibility Screening",
+    body: "Raksha AI screens and confirms compatible donors from our verified network using clinical protocols, factoring in Rh phenotype and Kell antigen.",
     icon: "🧠",
   },
   {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildDonorStatusFeatures } from "../lib/ml/donor-status.ts";
+import { buildDonorStatusFeatures, predictDonorStatus } from "../lib/ml/donor-status.ts";
 import { CoordinationEngine } from "../lib/coordination/engine.ts";
 import { CoordinationStore } from "../lib/coordination/store.ts";
 
@@ -121,29 +121,13 @@ test("feature mapping uses all eight persisted fields and refuses missing or inv
   }, now), null);
 });
 
-test("coordinator matching applies valid ML order only after deterministic filters", async () => {
+test("coordinator matching is 100% deterministic and never invokes ML prediction to re-rank donors", async () => {
   process.env.FASTAPI_BACKEND_URL = "https://synthetic-ml.example.test";
   process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_KEY;
-  let current = 0;
-  let maximum = 0;
-  const observedBodies = [];
-  const observedHeaders = [];
-  capturedLogs = [];
-  for (const method of Object.keys(originalConsole)) {
-    console[method] = (...args) => capturedLogs.push(args.map(String).join(" "));
-  }
-  globalThis.fetch = async (_url, init) => {
-    current += 1;
-    maximum = Math.max(maximum, current);
-    try {
-      const body = JSON.parse(init.body);
-      observedBodies.push(body);
-      observedHeaders.push(new Headers(init.headers).get("X-API-Key"));
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      return prediction(({ 1: 0.2, 2: 0.8, 3: 0.9, 4: 0.7, 5: 0.1 })[body.cycle_of_donations]);
-    } finally {
-      current -= 1;
-    }
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return prediction(0.99);
   };
 
   const donors = [1, 2, 3, 4, 5].map((cycle) => completeDonor(`SYNTH-ELIGIBLE-${cycle}`, cycle));
@@ -152,56 +136,36 @@ test("coordinator matching applies valid ML order only after deterministic filte
   donors.push(completeDonor("SYNTH-CLINICAL-DEFERRED", 8, { eligibilityStatus: "not eligible" }));
   const matched = await generateFor(createEngine(donors), 5);
 
-  assert.deepEqual(matched.mlPrioritization, { status: "APPLIED", modelVersion: "1.0.0" });
+  assert.equal(matched.mlPrioritization, undefined, "ML prioritization is not attached to clinical matching");
   assert.deepEqual(matched.candidates.map((candidate) => candidate.donorId), [
-    "SYNTH-ELIGIBLE-3", "SYNTH-ELIGIBLE-2", "SYNTH-ELIGIBLE-4", "SYNTH-ELIGIBLE-1", "SYNTH-ELIGIBLE-5",
+    "SYNTH-ELIGIBLE-1", "SYNTH-ELIGIBLE-2", "SYNTH-ELIGIBLE-3", "SYNTH-ELIGIBLE-4", "SYNTH-ELIGIBLE-5",
   ]);
+  assert.equal(calls, 0, "Core matching engine never invokes external ML inference");
   assert.equal(new Set(matched.candidates.map((candidate) => candidate.donorId)).size, 5);
   assert.ok(matched.candidates.every((candidate) => candidate.isAboCompatible && candidate.isAntigenCompatible));
-  assert.equal(observedBodies.length, 5, "Only the already-selected compatible shortlist is sent for engagement ranking");
-  assert.ok(maximum <= 4, "Remote requests are concurrency bounded");
-  assert.ok(observedHeaders.every((header) => header === SYNTHETIC_KEY));
-  assert.equal(capturedLogs.some((line) => line.includes(SYNTHETIC_KEY)), false, "The API key is never logged");
-  assert.deepEqual(Object.keys(observedBodies[0]).sort(), [
-    "blood_group", "cycle_of_donations", "donor_type", "eligibility_status", "frequency_in_days", "gender", "registration_days", "role",
-  ].sort());
-  assert.equal(JSON.stringify(matched).includes(SYNTHETIC_KEY), false);
-  assert.equal(JSON.stringify(matched).includes("activeProbability"), false, "Per-donor scores are not exposed in the request payload");
-  assert.equal(JSON.stringify(observedBodies).includes("SYNTH-ELIGIBLE"), false, "Donor identity is not sent to the model");
-  assert.ok(matched.candidates.every((candidate) => candidate.isAboCompatible));
 });
 
-test("missing model features skip remote calls and preserve deterministic shortlist", async () => {
-  process.env.FASTAPI_BACKEND_URL = "https://synthetic-ml.example.test";
-  process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_KEY;
-  let calls = 0;
-  globalThis.fetch = async () => { calls += 1; return prediction(0.99); };
-  const matched = await generateFor(createEngine([
-    completeDonor("SYNTH-Z-FIRST", 2),
-    completeDonor("SYNTH-A-SECOND", 1, { role: null }),
-  ]), 2);
-
-  assert.deepEqual(matched.mlPrioritization, { status: "UNAVAILABLE", reason: "features_missing" });
-  assert.deepEqual(matched.candidates.map((candidate) => candidate.donorId), ["SYNTH-Z-FIRST", "SYNTH-A-SECOND"]);
-  assert.equal(calls, 0);
-});
-
-test("missing server key keeps deterministic ordering without exposing or attempting a prediction", async () => {
+test("administrative ML predictor validates missing server key without exposing or attempting a prediction", async () => {
   process.env.FASTAPI_BACKEND_URL = "https://synthetic-ml.example.test";
   delete process.env.RAKSHAI_ML_API_KEY;
   let calls = 0;
   globalThis.fetch = async () => { calls += 1; return prediction(0.99); };
-  const matched = await generateFor(createEngine([completeDonor("SYNTH-KEY-MISSING", 1)]));
-  assert.deepEqual(matched.mlPrioritization, { status: "UNAVAILABLE", reason: "key_unconfigured" });
+  const features = buildDonorStatusFeatures(completeDonor("SYNTH-KEY-MISSING", 1));
+  assert.ok(features);
+  const result = await predictDonorStatus(features);
+  assert.deepEqual(result, { ok: false, reason: "key_unconfigured" });
   assert.equal(calls, 0);
 });
 
-test("authentication rejection and malformed predictions retain deterministic results", async () => {
+test("administrative ML predictor handles authentication rejection and malformed predictions safely", async () => {
   process.env.FASTAPI_BACKEND_URL = "https://synthetic-ml.example.test";
   process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_KEY;
+  const features = buildDonorStatusFeatures(completeDonor("SYNTH-ADMIN-TEST", 1));
+  assert.ok(features);
+
   globalThis.fetch = async () => new Response("{}", { status: 401 });
-  const unauthorized = await generateFor(createEngine([completeDonor("SYNTH-AUTH-FAIL", 1)]));
-  assert.deepEqual(unauthorized.mlPrioritization, { status: "UNAVAILABLE", reason: "authentication_rejected" });
+  const unauthorized = await predictDonorStatus(features);
+  assert.deepEqual(unauthorized, { ok: false, reason: "authentication_rejected" });
 
   globalThis.fetch = async () => Response.json({
     is_inactive: 0,
@@ -209,8 +173,8 @@ test("authentication rejection and malformed predictions retain deterministic re
     probabilities: { active: 0.9, inactive: 0.4 },
     model_version: "1.0.0",
   });
-  const malformed = await generateFor(createEngine([completeDonor("SYNTH-INVALID-RESPONSE", 1)]));
-  assert.deepEqual(malformed.mlPrioritization, { status: "UNAVAILABLE", reason: "invalid_response" });
+  const malformed = await predictDonorStatus(features);
+  assert.deepEqual(malformed, { ok: false, reason: "invalid_response" });
 
   globalThis.fetch = async () => Response.json({
     is_inactive: 0,
@@ -218,20 +182,23 @@ test("authentication rejection and malformed predictions retain deterministic re
     probabilities: { active: 0.2, inactive: 0.8 },
     model_version: "1.0.0",
   });
-  const inconsistent = await generateFor(createEngine([completeDonor("SYNTH-INCONSISTENT-RESPONSE", 1)]));
-  assert.deepEqual(inconsistent.mlPrioritization, { status: "UNAVAILABLE", reason: "invalid_response" });
+  const inconsistent = await predictDonorStatus(features);
+  assert.deepEqual(inconsistent, { ok: false, reason: "invalid_response" });
 });
 
-test("timeout and network errors are unavailable, never false predictions", async () => {
+test("administrative ML predictor maps timeout and network errors to unavailable reasons", async () => {
   process.env.FASTAPI_BACKEND_URL = "https://synthetic-ml.example.test";
   process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_KEY;
+  const features = buildDonorStatusFeatures(completeDonor("SYNTH-ADMIN-TEST", 1));
+  assert.ok(features);
+
   const timeoutError = new Error("aborted");
   timeoutError.name = "AbortError";
   globalThis.fetch = async () => { throw timeoutError; };
-  const timedOut = await generateFor(createEngine([completeDonor("SYNTH-TIMEOUT", 1)]));
-  assert.deepEqual(timedOut.mlPrioritization, { status: "UNAVAILABLE", reason: "timeout" });
+  const timedOut = await predictDonorStatus(features);
+  assert.deepEqual(timedOut, { ok: false, reason: "timeout" });
 
   globalThis.fetch = async () => { throw new Error("synthetic network failure"); };
-  const networkFailure = await generateFor(createEngine([completeDonor("SYNTH-NETWORK", 1)]));
-  assert.deepEqual(networkFailure.mlPrioritization, { status: "UNAVAILABLE", reason: "upstream_error" });
+  const networkFailure = await predictDonorStatus(features);
+  assert.deepEqual(networkFailure, { ok: false, reason: "upstream_error" });
 });

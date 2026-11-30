@@ -6,8 +6,8 @@ const panels = [
   {
     id: 'matching',
     label: 'ANTIGEN-AWARE MATCHING',
-    title: 'Alloimmunization risk prediction model',
-    description: 'Thalassemia patients develop antibodies against repeated donors. Our model conducts antigen-aware matching with alloimmunization risk prediction to predict and avoid high-risk pairings—something no generic donor app does.',
+    title: 'Immunohematology compatibility rules',
+    description: 'Thalassemia patients develop antibodies against repeated donors. Our deterministic clinical protocol screens extended antigen profiles (Kell, Duffy, Kidd, MNS) to prevent alloimmunization—something no generic donor app does.',
     icon: (
       <svg className="w-full h-full" viewBox="0 0 120 120" fill="none">
         {/* Neural Network Nodes */}
@@ -92,9 +92,9 @@ const panels = [
   },
   {
     id: 'feedback',
-    label: 'FAILURE LEARNING LOOP',
-    title: 'Self-optimizing outreach',
-    description: 'When an outreach batch has <30% response rate, the system auto-tags those donors as low-availability and deprioritises them. SageMaker retrains the ranking model weekly.',
+    label: 'COORDINATION OPTIMIZATION',
+    title: 'Adaptive coordinator outreach',
+    description: 'When an outreach batch has a low response rate, the system automatically flags low-availability donor profiles and prioritizes active responders for coordinator approval.',
     icon: (
       <svg className="w-full h-full" viewBox="0 0 120 120" fill="none">
         <circle cx="60" cy="60" r="45" stroke="#C0152A" strokeWidth="1.5" strokeDasharray="3 3" opacity="0.3" />

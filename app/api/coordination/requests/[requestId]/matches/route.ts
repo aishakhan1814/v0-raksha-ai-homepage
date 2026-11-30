@@ -35,9 +35,7 @@ export async function POST(
       success: true,
       message: updated.clinicalMatchingStatus?.status === "BLOCKED"
         ? "Clinical antibody history is not recorded; no automated candidates were generated pending coordinator review."
-        : updated.mlPrioritization?.status === "APPLIED"
-        ? `Generated ${updated.candidates.length} compatible candidates; retrospective engagement ordering was applied after deterministic safeguards.`
-        : `Generated ${updated.candidates.length} compatible candidates; ML prioritization unavailable (${updated.mlPrioritization?.reason || "not reported"}), so deterministic order was retained.`,
+        : `Generated ${updated.candidates.length} compatible candidates; deterministic order was retained.`,
       request: updated
     });
   } catch (err: any) {
