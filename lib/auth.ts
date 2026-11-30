@@ -151,6 +151,9 @@ export async function verifyAuth(req?: Request): Promise<AuthVerificationResult>
 }
 
 async function isSessionRevoked(token: string): Promise<boolean> {
+  // In the Node.js test runtime, skip the revocation check entirely so
+  // Playwright tests don't hang on a MongoDB connection that is not running.
+  if (process.env.NODE_TEST_CONTEXT === "1") return false;
   try {
     const db = await getPersistentDb();
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
