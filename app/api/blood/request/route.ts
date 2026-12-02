@@ -4,6 +4,7 @@ import { getCoordinationEngine, type ActorContext } from "../../../../lib/coordi
 import { ABO_COMPATIBILITY_TABLE } from "../../../../lib/coordination/types.ts";
 import type { BloodRequestInput } from "../../../../lib/coordination/types.ts";
 import { authorizeRequest, verifyAuth, hashPassword, verifyPassword, signJWT, JWT_SECRET } from "../../../../lib/auth.ts";
+import { createAndSendVerification } from "../../../../lib/email/verification.ts";
 
 const CITY_COORDS: Record<string, { lat: number; lon: number }> = {
   hyderabad: { lat: 17.385, lon: 78.4867 },
@@ -221,6 +222,8 @@ export async function POST(request: Request) {
       patientRecord = {
         ...patientDoc,
         _id: `patient-signup-${signupKey}`,
+        emailVerified: false,
+        emailVerifiedAt: null,
         signupStatus: "request_pending",
         initialRequestId: stableRequestId,
         createdAt: new Date().toISOString()
@@ -310,6 +313,7 @@ export async function POST(request: Request) {
 
     const record = recoveredInitialRequest || await engine.createRequest(requestInput, actor, initialRequestId);
 
+    let emailVerification: { required: boolean; verified: boolean; expiresAt: string; devCode?: string } | undefined;
     if (isNewSignup) {
       const completion = await db.collection("patients").updateOne(
         { patientId, signupStatus: "request_pending", initialRequestId },
@@ -318,6 +322,18 @@ export async function POST(request: Request) {
       if (completion?.acknowledged === false || completion?.matchedCount === 0) {
         throw new Error("Patient signup completion was not acknowledged");
       }
+      const verification = await createAndSendVerification(db, {
+        email: cleanEmail,
+        userId: patientId,
+        role: "patient",
+        name: `${firstName} ${lastName}`.trim(),
+      });
+      emailVerification = {
+        required: true,
+        verified: false,
+        expiresAt: verification.expiresAt,
+        ...(verification.devCode ? { devCode: verification.devCode } : {}),
+      };
     }
 
     const response = Response.json({
@@ -331,14 +347,17 @@ export async function POST(request: Request) {
         email: cleanEmail,
         phone: cleanPhone,
         role: "patient",
-        name: `${firstName} ${lastName}`.trim()
+        name: `${firstName} ${lastName}`.trim(),
+        emailVerified: false,
       } : {
         userId: authenticatedUser?.userId ?? patientId,
         email: authenticatedUser?.email ?? cleanEmail,
         phone: authenticatedUser?.phone ?? cleanPhone,
         role: "patient",
-        name: authenticatedUser?.name ?? `${firstName} ${lastName}`.trim()
+        name: authenticatedUser?.name ?? `${firstName} ${lastName}`.trim(),
+        emailVerified: Boolean(patientRecord?.emailVerified),
       },
+      ...(emailVerification ? { emailVerification } : {}),
       message: isNewSignup
         ? "Patient account registered and coordination blood request created successfully"
         : "Coordination blood request created successfully"

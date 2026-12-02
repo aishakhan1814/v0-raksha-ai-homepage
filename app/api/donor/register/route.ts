@@ -1,5 +1,6 @@
 import { getPersistentDb } from "../../../../lib/mongodb.ts";
 import { hashPassword } from "../../../../lib/auth.ts";
+import { createAndSendVerification } from "../../../../lib/email/verification.ts";
 
 const CITY_COORDS: Record<string, { lat: number; lon: number }> = {
   hyderabad: { lat: 17.385, lon: 78.4867 },
@@ -84,12 +85,16 @@ export async function POST(request: Request) {
     // SEC-05: Strictly NO plaintext password stored in database!
     const passwordHash = await hashPassword(password.trim());
 
+    const cleanEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+
     const newDonor = {
       donorId,
       firstName,
       lastName,
       phone: phone.trim(),
-      email: email ? email.trim() : "",
+      email: cleanEmail,
+      emailVerified: false,
+      emailVerifiedAt: null,
       bloodType,
       bloodGroup: bloodType,
       blood_group: bloodType.includes("+") ? `${bloodType[0]} Positive` : `${bloodType[0]} Negative`,
@@ -130,16 +135,34 @@ export async function POST(request: Request) {
 
     await db.collection("donors").insertOne(newDonor);
 
+    let emailVerification: { required: boolean; verified: boolean; expiresAt: string; devCode?: string } | undefined;
+    if (cleanEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      const verification = await createAndSendVerification(db, {
+        email: cleanEmail,
+        userId: donorId,
+        role: "donor",
+        name: `${firstName} ${lastName}`.trim(),
+      });
+      emailVerification = {
+        required: true,
+        verified: false,
+        expiresAt: verification.expiresAt,
+        ...(verification.devCode ? { devCode: verification.devCode } : {}),
+      };
+    }
+
     // Return the response format expected by register/donor page
     return Response.json({
       success: true,
       donorId,
+      ...(emailVerification ? { emailVerification } : {}),
       donor: {
         donorId,
         firstName,
         lastName,
         phone,
-        email,
+        email: cleanEmail,
+        emailVerified: false,
         bloodType,
         city,
       }

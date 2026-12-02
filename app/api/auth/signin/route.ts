@@ -154,13 +154,16 @@ export async function POST(request: Request) {
       7 * 24 * 3600 // 7 days
     );
 
+    const emailVerified = role === "coordinator" ? true : Boolean(userRecord?.emailVerified);
+
     const response = Response.json({
       success: true,
       email: emailTrim,
       role: role,
       name: userName || emailTrim.split("@")[0].toUpperCase(),
       userId: userId,
-      user: { id: userId, userId, email: emailTrim, role, name: userName || emailTrim.split("@")[0].toUpperCase() }
+      emailVerified,
+      user: { id: userId, userId, email: emailTrim, role, name: userName || emailTrim.split("@")[0].toUpperCase(), emailVerified }
     });
 
     return setAuthCookie(response, token);
