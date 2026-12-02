@@ -234,6 +234,9 @@ export async function POST(request: Request) {
         { upsert: true }
       );
       if (reservation?.acknowledged === false) throw new Error("Patient signup reservation was not acknowledged");
+      if (!reservation?.upsertedCount) {
+        return Response.json({ success: false, error: "An account already exists for this email or phone. Sign in to continue." }, { status: 409 });
+      }
       patientRecord = await db.collection("patients").findOne({ _id: patientRecord._id });
       if (!patientRecord) throw new Error("Patient signup reservation could not be read back");
       if (patientRecord.email !== cleanEmail || patientRecord.phone !== cleanPhone) {
@@ -249,9 +252,13 @@ export async function POST(request: Request) {
       }
     }
 
-    // 4. Duplicate Request Protection via Coordination Engine Store
+    // 4. Duplicate Request Protection & Initial Request Recovery via Coordination Engine Store
     const engine = getCoordinationEngine();
-    const initialRequestId = isNewSignup ? patientRecord.initialRequestId : undefined;
+    const hasPendingInitialSignup =
+      patientRecord?.signupStatus === "request_pending" &&
+      typeof patientRecord?.initialRequestId === "string" &&
+      patientRecord.initialRequestId.length > 0;
+    const initialRequestId = (isNewSignup || hasPendingInitialSignup) ? patientRecord.initialRequestId : undefined;
     const recoveredInitialRequest = initialRequestId
       ? await engine.getStore().getRequest(initialRequestId)
       : null;
@@ -314,7 +321,7 @@ export async function POST(request: Request) {
     const record = recoveredInitialRequest || await engine.createRequest(requestInput, actor, initialRequestId);
 
     let emailVerification: { required: boolean; verified: boolean; expiresAt: string; devCode?: string } | undefined;
-    if (isNewSignup) {
+    if (isNewSignup || hasPendingInitialSignup) {
       const completion = await db.collection("patients").updateOne(
         { patientId, signupStatus: "request_pending", initialRequestId },
         { $set: { signupStatus: "complete", initialRequestCompletedAt: new Date().toISOString() } }
@@ -322,6 +329,8 @@ export async function POST(request: Request) {
       if (completion?.acknowledged === false || completion?.matchedCount === 0) {
         throw new Error("Patient signup completion was not acknowledged");
       }
+    }
+    if (isNewSignup) {
       const verification = await createAndSendVerification(db, {
         email: cleanEmail,
         userId: patientId,

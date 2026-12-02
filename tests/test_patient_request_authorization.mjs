@@ -209,3 +209,108 @@ test("SOS requires a patient or coordinator session and uses the stored patient 
   assert.equal(data.request.input.bloodGroup, "A+");
   assert.deepEqual(data.request.input.antibodyHistory, ["Kell"]);
 });
+
+test("recovery repairs pending signup when initial request already persisted before completion update", async () => {
+  const payload = patientPayload({
+    phone: `+91903${Date.now().toString().slice(-7)}`,
+    email: `orphan-repair-${Date.now()}@example.test`,
+  });
+  const db = await getDb();
+  const patientsCol = db.collection("patients");
+  const origUpdateOne = patientsCol.updateOne.bind(patientsCol);
+  let failCompletionUpdate = true;
+
+  patientsCol.updateOne = async (filter, update, options) => {
+    if (failCompletionUpdate && update?.$set?.signupStatus === "complete") {
+      failCompletionUpdate = false;
+      throw new Error("synthetic completion update failure");
+    }
+    return origUpdateOne(filter, update, options);
+  };
+
+  try {
+    const failed = await bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload));
+    assert.equal(failed.status, 503);
+  } finally {
+    patientsCol.updateOne = origUpdateOne;
+  }
+
+  const pending = await patientsCol.findOne({ email: payload.email });
+  assert.equal(pending.signupStatus, "request_pending");
+  const existingReq = await getCoordinationEngine().getStore().getRequest(pending.initialRequestId);
+  assert.ok(existingReq, "Initial request should already be persisted");
+
+  // Retry must recover the existing request and complete signup without duplicates
+  const retried = await bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload));
+  assert.equal(retried.status, 201);
+  const data = await retried.json();
+  assert.equal(data.patientId, pending.patientId);
+  assert.equal(data.requestId, pending.initialRequestId);
+  assert.equal((await patientsCol.find({ email: payload.email }).toArray()).length, 1);
+  assert.equal((await getCoordinationEngine().getStore().listRequests()).filter((r) => r.requestId === pending.initialRequestId).length, 1);
+  const completed = await patientsCol.findOne({ email: payload.email });
+  assert.equal(completed.signupStatus, "complete");
+});
+
+test("authenticated patient with request_pending status recovers deterministic initialRequestId", async () => {
+  const payload = patientPayload({
+    phone: `+91904${Date.now().toString().slice(-7)}`,
+    email: `auth-recover-${Date.now()}@example.test`,
+  });
+  const store = getCoordinationEngine().getStore();
+  const origSaveRequest = store.saveRequest.bind(store);
+  let failOnce = true;
+  store.saveRequest = async (record) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("synthetic initial request failure");
+    }
+    return origSaveRequest(record);
+  };
+
+  const failed = await bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload));
+  assert.equal(failed.status, 503);
+
+  const db = await getDb();
+  const pending = await db.collection("patients").findOne({ email: payload.email });
+  assert.equal(pending.signupStatus, "request_pending");
+
+  // Patient signs in despite partial failure, then submits request authenticated
+  const loginRes = await signinPost(await request("http://localhost/api/auth/signin", "POST", {
+    email: payload.email,
+    password: payload.password,
+    accountType: "patient",
+  }));
+  assert.equal(loginRes.status, 200);
+  const loginCookie = loginRes.headers.get("set-cookie")?.match(/raksha_token=([^;]+)/)?.[1];
+  assert.ok(loginCookie);
+
+  const recovered = await bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload, loginCookie));
+  assert.equal(recovered.status, 201);
+  const recData = await recovered.json();
+  assert.equal(recData.requestId, pending.initialRequestId);
+
+  const completed = await db.collection("patients").findOne({ patientId: pending.patientId });
+  assert.equal(completed.signupStatus, "complete");
+});
+
+test("concurrent identical signup requests allow only one reservation and return 409 for the race loser", async () => {
+  const payload = patientPayload({
+    phone: `+91905${Date.now().toString().slice(-7)}`,
+    email: `race-${Date.now()}@example.test`,
+  });
+
+  const [r1, r2] = await Promise.all([
+    bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload)),
+    bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload)),
+  ]);
+
+  const statuses = [r1.status, r2.status].sort();
+  assert.deepEqual(statuses, [201, 409]);
+
+  const db = await getDb();
+  const patients = await db.collection("patients").find({ email: payload.email }).toArray();
+  assert.equal(patients.length, 1);
+  const requests = (await getCoordinationEngine().getStore().listRequests()).filter((r) => r.input.patientId === patients[0].patientId);
+  assert.equal(requests.length, 1);
+});
