@@ -34,9 +34,9 @@ The platform bridges real-time clinical matching, predictive machine learning fo
                                                               ▼                                                            ▼
                                                  ┌─────────────────────────┐                                  ┌─────────────────────────┐
                                                  │   Coordination Store    │                                  │ Notification Dispatcher │
-                                                 │   • MongoDB Primary     │                                  │ • AWS SNS / Mock Adapter│
-                                                 │   • Zero-Dep In-Memory  │                                  │ • Idempotency Engine    │
-                                                 │   • File JSON Fallback  │                                  │ • Exponential Backoff   │
+                                                 │   • MongoDB (Fail-Closed│                                  │ • Feature-Flagged SNS / │
+                                                 │     in Production)      │                                  │   Mock Adapter (Default)│
+                                                 │   • Test-Only In-Memory │                                  │ • Mongo Idempotency Key │
                                                  └─────────────────────────┘                                  └─────────────────────────┘
 ```
 
@@ -49,10 +49,10 @@ The platform bridges real-time clinical matching, predictive machine learning fo
    - Minor antigen conflict detection (Kell, Rh phenotyping: C, c, E, e) to prevent alloimmunization in transfusion-dependent patients.
    - Proximity-based haversine distance filtering and 90-day minimum donation recency intervals.
 
-2. **Donor Response Classification (Machine Learning)**:
+2. **Donor Response Classification & Assistive Ranking (Machine Learning)**:
    - Tuned XGBoost classifier evaluated via 5-Fold Nested GroupKFold cross-validation on 7,033 real donor records.
    - Prevents data leakage through donor ID grouping and pre-split feature engineering.
-   - Fast sub-10ms inference deployed via FastAPI with dedicated API-key authentication.
+   - **ML Ranking Policy:** Clinical filters (ABO, minor antigens, eligibility, 90-day interval, opt-out, distance) are hard constraints enforced *before* ML is invoked. Among compatible candidates, ML provides a small assistive weight (`finalScore = round(clinicalScore + mlDonorStatusScore * 0.15)`), and match requests gracefully fall back to deterministic `clinicalScore` if the ML service is unavailable.
 
 3. **Clinical Guidelines RAG Engine**:
    - Ingests authoritative clinical corpora (e.g., Thalassemia International Federation Guidelines, DGHS/MoHFW India Standards).
@@ -73,6 +73,19 @@ The platform bridges real-time clinical matching, predictive machine learning fo
 6. **Auditing & Privacy Protection**:
    - Cryptographically linked audit trail recording every state transition, actor ID, and clinical decision.
    - Strict zero-PII policy: all telephone numbers, names, and contact details are masked across logs, webhooks, and UI views.
+
+---
+
+## ✅ Current Status / Verified Capabilities
+
+See [`CURRENT_STATE.md`](./CURRENT_STATE.md) for the live deployment URLs, resolved gap register, and full test commands.
+
+- **Unified Authentication (`/signin` & `/login`):** `POST /api/auth/signin` accepts either **email or phone number** for donors and patients (coordinators require email), with fail-closed session revocation in MongoDB (`revoked_sessions`).
+- **Email Ownership Verification (Mocked Delivery):** New accounts start unverified (`emailVerified: false`), store 15-minute HMAC-hashed codes in `email_verifications` (5-attempt limit), and verify via `POST /api/auth/verify-email` (`MockEmailProvider` by default; `ENABLE_LIVE_EMAIL=true` reserved for future live transport).
+- **Durable Coordination State in MongoDB:** Donor opt-outs (`donor_opt_outs`), webhook deduplication (`webhook_dedup`), and dispatch idempotency (`coordination_idempotency`) are persisted in MongoDB with TTL/unique indexes and fail-closed `503` behaviour.
+- **Controlled Assistive ML Ranking:** XGBoost `/predict/donor-status` is wired post-filter into `CoordinationEngine.generateMatches()` with weight `0.15` and automatic fallback to deterministic clinical ranking.
+- **Truthful UI States:** Decorative fake scanning counters (`UI-01`) have been removed from patient search, and empty clinical histories render explicit unrecorded/empty notices.
+- **Outbound SMS/WhatsApp Gated Off:** `ENABLE_LIVE_NOTIFICATIONS` defaults to `false` (`MockNotificationProvider` active).
 
 ---
 

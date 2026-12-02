@@ -121,28 +121,99 @@ test("feature mapping uses all eight persisted fields and refuses missing or inv
   }, now), null);
 });
 
-test("coordinator matching is 100% deterministic and never invokes ML prediction to re-rank donors", async () => {
+test("clinically incompatible donors are hard-filtered and never scored or promoted by ML", async () => {
   process.env.FASTAPI_BACKEND_URL = "https://synthetic-ml.example.test";
   process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_KEY;
-  let calls = 0;
-  globalThis.fetch = async () => {
-    calls += 1;
+  const scoredPayloads = [];
+  globalThis.fetch = async (_url, init) => {
+    scoredPayloads.push(JSON.parse(String(init?.body || "{}")));
     return prediction(0.99);
   };
 
-  const donors = [1, 2, 3, 4, 5].map((cycle) => completeDonor(`SYNTH-ELIGIBLE-${cycle}`, cycle));
-  donors.push(completeDonor("SYNTH-INCOMPATIBLE", 6, { bloodType: "A+" }));
-  donors.push(completeDonor("SYNTH-INELIGIBLE", 7, { hasConditions: "yes" }));
-  donors.push(completeDonor("SYNTH-CLINICAL-DEFERRED", 8, { eligibilityStatus: "not eligible" }));
+  const donors = [
+    completeDonor("SYNTH-ELIGIBLE-1", 1),
+    completeDonor("SYNTH-ELIGIBLE-2", 2),
+    completeDonor("SYNTH-INCOMPATIBLE-ABO", 6, { bloodType: "A+" }),
+    completeDonor("SYNTH-INELIGIBLE-COND", 7, { hasConditions: "yes" }),
+    completeDonor("SYNTH-CLINICAL-DEFERRED", 8, { eligibilityStatus: "not eligible" }),
+    completeDonor("SYNTH-ANTIGEN-CONFLICT", 9, { extendedAntigens: ["Kell"] }),
+  ];
+
+  const store = new CoordinationStore({ dataDir, useMongo: false });
+  store.setDonors(donors);
+  const engine = new CoordinationEngine(store);
+  const created = await engine.createRequest({
+    patientId: "SYNTH-PATIENT-ML",
+    patientName: "Synthetic Patient",
+    bloodGroup: "B+",
+    city: "Hyderabad",
+    hospital: "Synthetic Test Hospital",
+    antibodyHistory: ["Kell"],
+    antibodyHistoryStatus: "recorded",
+  }, PATIENT);
+
+  // Give eligible donors K- so only SYNTH-ANTIGEN-CONFLICT fails antigen match
+  donors[0].extendedAntigens = ["K-"];
+  donors[1].extendedAntigens = ["K-"];
+  store.setDonors(donors);
+
+  const matched = await engine.generateMatches(created.requestId, COORDINATOR, { maxCandidates: 5 });
+
+  assert.deepEqual(
+    matched.candidates.map((c) => c.donorId),
+    ["SYNTH-ELIGIBLE-1", "SYNTH-ELIGIBLE-2"]
+  );
+  assert.equal(scoredPayloads.length, 2, "Only clinically compatible candidates should be sent to ML");
+  assert.ok(matched.candidates.every((c) => c.isAboCompatible && c.isAntigenCompatible));
+  assert.ok(matched.candidates.every((c) => c.mlAssistiveApplied === true));
+});
+
+test("ML unavailability degrades gracefully to pure deterministic clinical ranking", async () => {
+  process.env.FASTAPI_BACKEND_URL = "https://synthetic-ml.example.test";
+  process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_KEY;
+  globalThis.fetch = async () => new Response("Service Unavailable", { status: 503 });
+
+  const donors = [
+    completeDonor("SYNTH-CLOSER", 1, { lastDonated: "2024-01-01T00:00:00.000Z" }),
+    completeDonor("SYNTH-FURTHER", 2, { city: "Secunderabad", lastDonated: "2025-06-01T00:00:00.000Z" }),
+  ];
   const matched = await generateFor(createEngine(donors), 5);
 
-  assert.equal(matched.mlPrioritization, undefined, "ML prioritization is not attached to clinical matching");
-  assert.deepEqual(matched.candidates.map((candidate) => candidate.donorId), [
-    "SYNTH-ELIGIBLE-1", "SYNTH-ELIGIBLE-2", "SYNTH-ELIGIBLE-3", "SYNTH-ELIGIBLE-4", "SYNTH-ELIGIBLE-5",
-  ]);
-  assert.equal(calls, 0, "Core matching engine never invokes external ML inference");
-  assert.equal(new Set(matched.candidates.map((candidate) => candidate.donorId)).size, 5);
-  assert.ok(matched.candidates.every((candidate) => candidate.isAboCompatible && candidate.isAntigenCompatible));
+  assert.equal(matched.candidates.length, 2);
+  assert.equal(matched.candidates[0].donorId, "SYNTH-CLOSER");
+  assert.equal(matched.candidates[0].mlAssistiveApplied, false);
+  assert.equal(matched.candidates[0].compositeScore, matched.candidates[0].clinicalScore);
+});
+
+test("when ML is available, assistive score re-ranks compatible candidates using documented 0.15 weight", async () => {
+  process.env.FASTAPI_BACKEND_URL = "https://synthetic-ml.example.test";
+  process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_KEY;
+
+  // Cycle 1 donor has slightly higher clinicalScore (older lastDonated -> higher activityScore),
+  // but Cycle 2 donor has much higher ML active probability (0.95 vs 0.10).
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}"));
+    if (body.cycle_of_donations === 1) return prediction(0.10); // +1.5 pts
+    return prediction(0.95); // +14.25 pts
+  };
+
+  const donors = [
+    completeDonor("SYNTH-LOW-ML", 1, { lastDonated: "2025-06-01T00:00:00.000Z" }),
+    completeDonor("SYNTH-HIGH-ML", 2, { lastDonated: "2025-08-01T00:00:00.000Z" }),
+  ];
+  const matched = await generateFor(createEngine(donors), 5);
+
+  assert.equal(matched.candidates.length, 2);
+  assert.equal(matched.candidates[0].donorId, "SYNTH-HIGH-ML");
+  assert.equal(matched.candidates[1].donorId, "SYNTH-LOW-ML");
+  assert.equal(
+    matched.candidates[0].compositeScore,
+    Math.round(matched.candidates[0].clinicalScore + matched.candidates[0].mlDonorStatusScore * 0.15)
+  );
+  assert.equal(
+    matched.candidates[1].compositeScore,
+    Math.round(matched.candidates[1].clinicalScore + matched.candidates[1].mlDonorStatusScore * 0.15)
+  );
 });
 
 test("administrative ML predictor validates missing server key without exposing or attempting a prediction", async () => {

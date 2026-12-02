@@ -170,9 +170,17 @@ export async function POST(request: Request) {
 
   } catch (err: any) {
     console.error("Donor registration failed; persistent storage was not confirmed.");
+    const isDbError = err?.name === "DatabasePersistenceUnavailableError" || err?.name === "DatabaseConfigurationError";
+    const devDbMessage =
+      err?.name === "DatabaseConfigurationError"
+        ? err.message
+        : "Database unavailable: could not connect to MongoDB. Ensure MongoDB is running on 127.0.0.1:27017 or check MONGODB_URI in .env.local.";
+    const errorMessage = isDbError
+      ? (process.env.NODE_ENV === "production" ? err.message : devDbMessage)
+      : "Registration could not be completed";
     return Response.json(
-      { success: false, error: err?.name === "DatabasePersistenceUnavailableError" ? err.message : "Registration could not be completed" },
-      { status: err?.name === "DatabasePersistenceUnavailableError" ? 503 : 500 }
+      { success: false, error: errorMessage },
+      { status: isDbError ? 503 : 500 }
     );
   }
 }

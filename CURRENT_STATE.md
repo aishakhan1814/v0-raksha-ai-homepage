@@ -1,6 +1,6 @@
 ﻿# RakshAI — Current State
 
-**Last updated:** 2026-11-30 (Asia/Calcutta)
+**Last updated:** 2026-12-02 (Asia/Calcutta)
 
 | | |
 |---|---|
@@ -8,145 +8,122 @@
 | **ML Service (Render)** | https://rakshai-ml-inference.onrender.com |
 | **Repository** | https://github.com/aishakhan1814/v0-raksha-ai-homepage |
 | **Branch** | `main` |
-| **HEAD commit** | `c49c68f` |
 
 ---
 
-## Deployment stack
+## Deployment Stack
 
 | Layer | Technology | Status |
 |---|---|---|
-| Frontend / API routes | Next.js 16, App Router | ✅ Deployed on Vercel |
-| Database | MongoDB Atlas (persistent) | ✅ Connected |
-| ML inference | FastAPI + XGBoost on Render | ✅ Running (administrative only) |
-| CI pipeline | GitHub Actions | ✅ Passing (Python 3.11, scoped flake8) |
-| SMS / WhatsApp | Twilio / Meta Cloud API | ⚠️ Intentionally disabled in production |
+| Frontend / API routes | Next.js 16, App Router | Deployed on Vercel (local dev verified against MongoDB Atlas) |
+| Database | MongoDB Atlas (persistent, fail-closed) | Connected and verified |
+| ML inference | FastAPI + XGBoost on Render | Running; wired as controlled assistive ranking signal (weight `0.15`) |
+| CI pipeline | GitHub Actions | Lint & Python tests required; legacy Lambda deploy non-blocking (`continue-on-error: true`) |
+| SMS / WhatsApp | Twilio / Meta Cloud API / AWS SNS | Intentionally gated off (`ENABLE_LIVE_NOTIFICATIONS` defaults to `false`; mock provider active) |
+| Email verification | Pluggable `IEmailProvider` | Mocked delivery active (`ENABLE_LIVE_EMAIL` defaults to `false`) |
 
 ---
 
-## What is working and confirmed
+## Current Status / Verified Capabilities
 
-### Authentication & session management
-- JWT (HS256) sessions issued via `/api/auth/login` and `/api/auth/signup`.
-- Server-side `verifyAuth()` validates token signature + checks `revoked_sessions` collection in MongoDB (fail-closed: revocation check failure returns 403).
-- `POST /api/auth/signout` hashes and inserts the token into `revoked_sessions`, rendering it immediately invalid.
-- `clearPrivateClientState()` wipes all private `localStorage`/`sessionStorage` keys on logout.
-- Role-based routing enforced at the SSR layout layer: patients → `/dashboard/patient`, donors → `/dashboard/donor`, coordinators → `/console`.
+### Authentication, Unified Login & Email Verification
+- **Unified login (`/signin` + `/login` -> `POST /api/auth/signin`):** Accepts either **email or phone number** (with `+91` normalization for donors and patients; coordinators require email). `POST /api/auth/login` remains intact for backwards compatibility.
+- **Session management:** JWT (HS256) sessions validated server-side via `verifyAuth()` against the `revoked_sessions` MongoDB collection (fail-closed). `POST /api/auth/signout` revokes the token and `clearPrivateClientState()` wipes private browser storage.
+- **Email ownership verification (mocked delivery):** New patient and donor signups start with `emailVerified: false`, store a 15-minute HMAC-hashed 6-digit code in `email_verifications` (max 5 attempts), and verify via `POST /api/auth/verify-email` or reissue via `POST /api/auth/resend-verification`. `/api/auth/me` and `/api/auth/signin` expose `emailVerified`. `devCode` is never exposed in production.
+- **Patient signup + initial request recovery:** Protected against concurrent signup races (`409` on race loser), supports unauthenticated and authenticated recovery for `request_pending` accounts, and reuses deterministic `REQ-INITIAL-...` IDs.
 
-### Account isolation (Playwright E2E verified)
-- Patient dashboard loads data exclusively for the authenticated user's `patientId`.
-- Identity binding: `foundPatient.patientId !== loggedInUser.userId` → redirect to signin.
-- After logout, fresh unauthenticated browser contexts are redirected to `/signin` without any cached private state.
-- Account-switching (Patient A → Patient B) isolates all profile, history, and donor data cleanly.
+### Account Isolation & Honest Empty States (Playwright E2E Verified)
+- Patient dashboard loads data exclusively for the authenticated user's `patientId` (`foundPatient.patientId !== loggedInUser.userId` redirects to `/signin`).
+- Logging out or switching accounts cleanly isolates private state with no cross-user leakage.
+- Empty transfusion/hemoglobin histories display explicit empty notices instead of fabricated numbers.
+- The decorative fake scanning counter (`7033` / `setInterval`) on `app/patient/search/page.tsx` has been removed and replaced with a truthful loading indicator.
 
-### Durable persistence (MongoDB-backed)
-- **Opt-out:** `POST /api/coordination/opt-out` writes to `donor_opt_outs` collection with TTL index; subsequent coordination runs skip opted-out donors atomically.
-- **Webhook deduplication:** `POST /api/webhooks/inbound` checks `webhook_events` collection by composite key `(donorId, eventType, timestamp)` before processing; exact-once delivery enforced.
-- **Dispatch idempotency:** `coordination_dispatches` upserted on `(requestId, donorId)` before any notification is sent; replayed webhooks or retried API calls produce no duplicate messages.
-- All three operations fail with HTTP 503 (not silently) when MongoDB is unavailable.
+### Durable Persistence (MongoDB-Backed, Fail-Closed)
+- **Opt-outs:** Stored in `donor_opt_outs` (unique sparse index on `phoneNormalized`, sparse index on `donorId`).
+- **Webhook deduplication:** Stored in `webhook_dedup` (unique index on `providerMessageId`, 24h TTL on `createdAt`).
+- **Dispatch idempotency:** Stored in `coordination_idempotency` (unique index on `key`, 7-day TTL on `createdAt`).
+- In production and normal dev (`useMongo === true`), `CoordinationStore` reads and writes exclusively to MongoDB and throws `CoordinationPersistenceUnavailableError` (HTTP `503`) on DB unavailability—zero fallback to `data/*.json`. Local JSON/in-memory storage is restricted strictly to automated tests.
 
-### ML — strictly administrative, never clinical ranking
-- `/api/ml/predict-donor` calls the Render XGBoost service to compute a retrospective *administrative retention signal* (likelihood a donor goes inactive).
-- **The ML score has zero influence on the core matching rank.** `lib/coordination/engine.ts` ranks donors using only: ABO compatibility, antigen matching, activity recency, and geographic distance.
-- Product copy throughout the UI uses "compatibility matching" or "deterministic matching"; references to "AI matching" or "AI-powered ranking" have been removed.
-- The ML endpoint and admin UI remain intact for coordinator dashboards; every surface carries a non-clinical disclaimer.
+### ML Ranking Policy (Clinical Hard Filters + Controlled Assistive Signal)
+- **Clinical filters are hard constraints:** Opt-out status, ABO compatibility, medical eligibility, distance, 90-day donation interval, and minor antigen compatibility (`isAntigenCompatible`) are enforced **before** ML is invoked. Clinically incompatible donors are excluded and never scored or promoted by ML.
+- **Controlled assistive weight (`ML_RANKING_WEIGHT = 0.15`):** Among clinically compatible candidates, `CoordinationEngine.generateMatches()` queries `/predict/donor-status` in parallel (5 s timeout) and computes:
+  ```ts
+  mlDonorStatusScore = prediction.probabilities.active * 100 // 0..100
+  finalScore = Math.round(clinicalScore + (mlDonorStatusScore * 0.15))
+  ```
+- **Graceful degradation:** Match requests never fail because of ML unavailability. If `FASTAPI_BACKEND_URL` / `RAKSHAI_ML_API_KEY` is unconfigured, donor features are incomplete, or the ML service times out / returns an error, ranking falls back to pure deterministic `clinicalScore`.
+- Human-in-the-loop coordinator approval remains mandatory before any outreach.
 
-### Patient search — no fake scanning counter
-- The animated "scanning X donors" counter on `app/patient/search/page.tsx` was replaced with a static indicator. No fabricated progress is shown to users.
-
-### Dashboard empty / unknown states
-- When a patient has no persisted transfusion records, the History panel displays: *"No persisted transfusion records are available."*
-- When a patient has no hemoglobin measurements, the panel displays: *"No persisted hemoglobin measurements are available."*
-- When a patient has no clinical measurements, the Health Tracker displays: *"No persisted clinical measurements are recorded."*
-- None of these surfaces show fabricated sample clinical data.
-
-### CI pipeline
-- GitHub Actions workflow (`.github/workflows/deploy.yml`) updated:
-  - Python `3.9` → `3.11` (matches Render runtime in `backend/serverless.yml`)
-  - `actions/checkout@v3` → `@v4`, `actions/setup-python@v4` → `@v5`, `actions/setup-node@v3` → `@v4`, `aws-actions/configure-aws-credentials@v2` → `@v4`
-  - `flake8` now scoped to `backend/app/` only (avoids scanning vendored `backend/package/` tree)
-  - `scikit-learn` and `xgboost` pins relaxed to `>=` constraints compatible with Python 3.11
-
-### Playwright E2E test suite
-- **Location:** `tests/e2e/account-isolation.spec.ts`
-- **Config:** `playwright.config.ts` (webpack mode, `reuseExistingServer: true`, 60 s timeout)
-- **Requires:** pre-started dev server with `NODE_TEST_CONTEXT=1 ALLOW_IN_MEMORY_DB=true`
-- **Results (latest run):** 4/4 passed in 4.1 s
-
-| # | Test | Result |
-|---|---|---|
-| 1 | Patient login shows only that patient's profile data | ✅ |
-| 2 | Logout clears state; unauthenticated redirect enforced | ✅ |
-| 3 | Account-switching isolates Patient A vs Patient B data | ✅ |
-| 4 | Empty dashboard shows honest notices, no fabricated data | ✅ |
+### Notification Feature Flag
+- `ENABLE_LIVE_NOTIFICATIONS` defaults to `false` (unset). `buildNotificationProvider()` selects `MockNotificationProvider` unless `ENABLE_LIVE_NOTIFICATIONS === "true"`.
 
 ---
 
-## Known limitations and intentional deferrals
+## Gap Register (Resolved vs Remaining)
 
-| ID | Description | Decision |
-|---|---|---|
-| SMS/WhatsApp | Twilio / Meta Cloud API credentials not configured in production | Intentionally disabled; no silent fallback — routes return 501 |
-| Email verification | Patient signup does not verify email ownership | Deferred; documented in `docs/LIMITATIONS.md` |
-| Alloimmunization tracking | Rh/Kell phenotype matching is deterministic but not auto-approved | Human coordinator approval required (by design) |
-| Production smoke tests | Live Playwright run against `vercel.app` URL not in CI | Deferred — requires production seeded test accounts |
-| Node.js test suite | 137-test suite not wired into GitHub Actions | Deferred — runs locally only |
+| ID / Area | Description | Status | Resolution |
+|---|---|---|---|
+| `UI-01` | Decorative fake scanning counter (`7033`) on `app/patient/search/page.tsx` | **RESOLVED** | Removed `scanCount` and `setInterval`; replaced with neutral loading state (`ee08a02`) |
+| `PERSIST-01` | Non-durable opt-out / webhook dedup / dispatch idempotency (local JSON + Maps) | **RESOLVED** | Moved to MongoDB collections `donor_opt_outs`, `webhook_dedup`, `coordination_idempotency` with fail-closed `CoordinationPersistenceUnavailableError` (`fd5b6af`) |
+| `ML-01` | XGBoost donor-status predictor not wired into matching rank | **RESOLVED** | Integrated into `CoordinationEngine.generateMatches()` as assistive signal (`weight = 0.15`) after clinical hard filters, with graceful degradation |
+| `AUTH-01` | Confusing dual login paths (phone on `/login` vs email on `/signin`) | **RESOLVED** | Unified `/signin` and `/login` behind `POST /api/auth/signin` accepting email or phone |
+| `AUTH-02` | Email ownership verification missing on signup | **RESOLVED (Mocked)** | Implemented `email_verifications` collection, `POST /api/auth/verify-email`, `POST /api/auth/resend-verification`, and pluggable `MockEmailProvider` |
+| `AUTH-03` | Partial failure / race edge cases on patient signup + initial request | **RESOLVED** | Added concurrent upsert race guard (`409`) and authenticated `request_pending` recovery (`71fd410`) |
+| `NOTIF-01` | Live SMS/WhatsApp provider selection | **GATED OFF** | Controlled by `ENABLE_LIVE_NOTIFICATIONS` (default `false` -> `MockNotificationProvider`) |
+| `CI-01` | Failing GitHub Actions Python version, flake8 scope, and legacy Lambda deploy | **RESOLVED** | Updated to Python 3.11, scoped `flake8` to `backend/app/`, made Lambda deploy non-blocking (`3db69ff`) |
+| `LIVE-SMS` | Paid Twilio / Meta WhatsApp / AWS SNS credentials in production | **DEFERRED** | Intentionally disabled in production until regulatory/billing activation |
+| `PHONE-VERIFY` | Independent phone OTP ownership verification | **DEFERRED** | Planned as future extension |
+| `E2E-PROD` | Live Playwright run against production Vercel URL in CI | **DEFERRED** | Playwright suite currently runs locally against dev server |
 
 ---
 
-## How to run locally
+## How to Run Locally
 
 ```bash
 # Install
 npm install
 
-# Dev server (standard)
+# Configure .env.local (copy from .env.example and set MONGODB_URI + JWT_SECRET)
+cp .env.example .env.local
+
+# Dev server
 npm run dev
-
-# Dev server in test/offline mode (no MongoDB needed)
-NODE_TEST_CONTEXT=1 ALLOW_IN_MEMORY_DB=true JWT_SECRET=super_secret_rakshaai_jwt_key \
-  npx next dev --webpack
-
-# E2E tests (requires the dev server above running in another terminal)
-npm run test:e2e          # headless
-npm run test:e2e:ui       # interactive Playwright UI
 
 # Type-check
 npx tsc --noEmit
 
-# Node.js unit/integration tests
-node --experimental-strip-types --test tests/*.mjs
+# Core Node.js test suites (uses fast-fail local URI or in-memory test adapter)
+MONGODB_URI="mongodb://127.0.0.1:27017/raksha?serverSelectionTimeoutMS=100&connectTimeoutMS=100" \
+  node --experimental-strip-types --test \
+  tests/test_coordination_mongo_durability.mjs \
+  tests/test_inbound_webhooks.mjs \
+  tests/test_persistence_reliability.mjs \
+  tests/test_donor_coordination_workflow.mjs \
+  tests/test_coordination_api_routes.mjs \
+  tests/test_ml_matching_integration.mjs \
+  tests/test_notification_feature_flag.mjs \
+  tests/test_email_verification.mjs \
+  tests/test_patient_request_authorization.mjs \
+  tests/test_session_isolation.mjs \
+  tests/test_unified_signin.mjs
 
-# Python backend tests
-cd backend && pytest -v
+# Playwright E2E (Terminal 1: start dev server in test mode; Terminal 2: run suite)
+NODE_TEST_CONTEXT=1 ALLOW_IN_MEMORY_DB=true JWT_SECRET=super_secret_rakshaai_jwt_key npx next dev --webpack
+npm run test:e2e
 ```
 
 ---
 
-## Recent commit history
-
-| Commit | Description |
-|---|---|
-| `c49c68f` | test(e2e): add Playwright account-isolation and dashboard-honesty suite |
-| `08211e7` | ci: scope flake8 to backend/app and fix invalid Python package pins |
-| `9e4565c` | fix(matching): keep ML strictly administrative, remove overstated AI claims |
-| `37a161d` | ci: update GitHub Actions to Python 3.11 and current action versions |
-| `fd5b6af` | fix(coordination): make opt-out, webhook dedup and dispatch idempotency durable |
-| `ee08a02` | fix(ui): remove decorative fake scanning counter on patient search |
-| `ef4921d` | Production deployment: Vercel + Render ML verified |
-
----
-
-## Document index
+## Document Index
 
 | File | Purpose |
 |---|---|
-| `README.md` | Project overview, architecture diagram, feature list |
-| `CURRENT_STATE.md` | **This file** — single source of truth for current status |
+| `README.md` | Project overview, architecture diagram, verified capabilities |
+| `CURRENT_STATE.md` | **This file** — single source of truth for current status and gap register |
 | `docs/ARCHITECTURE.md` | System design and data-flow diagrams |
 | `docs/DEPLOYMENT_READINESS.md` | Pre-launch checklist and environment variables |
-| `docs/LIMITATIONS.md` | Known gaps, deferred items, and non-goals |
-| `docs/METRICS.md` | Performance benchmarks and SLA targets |
+| `docs/LIMITATIONS.md` | Known boundaries, ML policy, and clinical disclaimers |
+| `docs/METRICS.md` | Model evaluation metrics and benchmarks |
 | `docs/SECURITY.md` | Threat model and security controls |
-| `docs/TESTING.md` | Test strategy, how to run suites, coverage notes |
+| `docs/TESTING.md` | Test strategy and coverage notes |
 | `docs/archive/` | Historical handoff, audit, and gap-register files (read-only reference) |

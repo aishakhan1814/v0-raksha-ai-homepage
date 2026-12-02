@@ -20,7 +20,7 @@ try {
   console.warn("Failed to parse .env.local", e);
 }
 
-const MONGODB_URI = process.env.MONGODB_URI || "mongodb://localhost:27017/raksha";
+const MONGODB_URI = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/raksha";
 
 async function main() {
   console.log("Connecting to configured MongoDB endpoint.");

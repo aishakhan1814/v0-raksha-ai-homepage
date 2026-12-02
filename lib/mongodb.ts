@@ -218,7 +218,7 @@ function getMemoryDb() {
 }
 
 const configuredUri = process.env.MONGODB_URI?.trim();
-const uri = configuredUri || "mongodb://localhost:27017/raksha";
+const uri = configuredUri || "mongodb://127.0.0.1:27017/raksha";
 let clientPromise: Promise<any>;
 
 async function initClient() {
@@ -242,6 +242,10 @@ async function initClient() {
       process.env.ALLOW_IN_MEMORY_DB === "true";
     if (!IS_NODE_TEST_RUNTIME && !explicitlyEnabledDevelopmentFallback) {
       databasePersistenceMode = "unavailable";
+      console.error(
+        `[Database] Unable to connect to MongoDB (${configuredUri ? "configured MONGODB_URI" : uri}). ` +
+        "Start local MongoDB on 127.0.0.1:27017 or set MONGODB_URI in .env.local."
+      );
       throw new DatabasePersistenceUnavailableError();
     }
 

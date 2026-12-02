@@ -64,7 +64,12 @@ export interface DonorCandidate {
   isAboCompatible: boolean;
   isAntigenCompatible: boolean;
   alloimmunizationRisk: "LOW" | "MODERATE" | "HIGH";
-  compositeScore: number; // 0 - 100
+  compositeScore: number; // Final ranking score (clinicalScore + controlled ML assistive contribution)
+  clinicalScore?: number; // Pure deterministic clinical + SLA score (0 - 100)
+  mlDonorStatusScore?: number; // Assistive ML active-retention score (0 - 100)
+  mlActiveProbability?: number; // Raw probabilities.active (0 - 1)
+  mlModelVersion?: string;
+  mlAssistiveApplied?: boolean;
   daysSinceLastDonation: number;
   activityStatus: "ACTIVE" | "INACTIVE";
   selectedForOutreach: boolean;

@@ -86,10 +86,20 @@ export async function POST(request: Request) {
     return setAuthCookie(response, token);
 
   } catch (err: any) {
-    const isPersistenceError = err?.name === "DatabasePersistenceUnavailableError" || err instanceof Error && err.name === "DatabasePersistenceUnavailableError";
+    const isDbError =
+      err?.name === "DatabasePersistenceUnavailableError" ||
+      err?.name === "DatabaseConfigurationError" ||
+      (err instanceof Error && err.name === "DatabasePersistenceUnavailableError");
+    const devDbMessage =
+      err?.name === "DatabaseConfigurationError"
+        ? err.message
+        : "Database unavailable: could not connect to MongoDB. Ensure MongoDB is running on 127.0.0.1:27017 or check MONGODB_URI in .env.local.";
+    const errorMessage = isDbError
+      ? (process.env.NODE_ENV === "production" ? err.message : devDbMessage)
+      : "Login failed";
     return clearAuthCookie(Response.json(
-      { success: false, error: isPersistenceError ? err.message : "Login failed" },
-      { status: isPersistenceError ? 503 : 500 }
+      { success: false, error: errorMessage },
+      { status: isDbError ? 503 : 500 }
     ));
   }
 }

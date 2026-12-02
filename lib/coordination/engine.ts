@@ -27,6 +27,22 @@ import { CoordinationStore, getCoordinationStore } from "./store.ts";
 import { NotificationDispatcher } from "./notifications/dispatcher.ts";
 import { buildNotificationProvider } from "./notifications/provider-factory.ts";
 import { maskPhoneNumber } from "./notifications/interface.ts";
+import { buildDonorStatusFeatures, predictDonorStatus } from "../ml/donor-status.ts";
+
+/**
+ * Controlled weight for the assistive ML donor-status signal in ranking.
+ * Clinical compatibility (ABO, minor antigens, eligibility, opt-out, 90-day
+ * interval, and proximity) is enforced as a hard filter BEFORE ML is invoked.
+ *
+ * Ranking formula:
+ *   mlDonorStatusScore = prediction.probabilities.active * 100  (0..100)
+ *   finalScore = Math.round(clinicalScore + (mlDonorStatusScore * ML_RANKING_WEIGHT))
+ *
+ * When ML is unavailable, times out, or donor features are incomplete,
+ * finalScore falls back to clinicalScore with zero impact on match availability.
+ */
+export const ML_RANKING_WEIGHT = 0.15;
+const ML_MATCH_TIMEOUT_MS = 5000;
 
 export interface ActorContext {
   userId: string;
@@ -249,7 +265,7 @@ export class CoordinationEngine {
     const maxDistanceKm = options.maxDistanceKm || 100;
     const refDate = new Date();
 
-    const candidates: DonorCandidate[] = [];
+    const eligibleEntries: Array<{ candidate: DonorCandidate; donor: any }> = [];
 
     for (const d of donors) {
       if (request.input.antibodyHistoryStatus === "not_recorded") break;
@@ -293,7 +309,7 @@ export class CoordinationEngine {
       const activityStatus = daysSinceLast >= 90 ? "ACTIVE" : "INACTIVE";
       if (activityStatus === "INACTIVE") continue;
 
-      // 5. Minor Antigen Matching (Alloimmunization Risk)
+      // 5. Hard Filter: Minor Antigen Matching (Alloimmunization Risk)
       let isAntigenCompatible = true;
       let alloimmunizationRisk: "LOW" | "MODERATE" | "HIGH" = "LOW";
       const extendedAntigens = d.extendedAntigens ?? d.extended_antigens;
@@ -304,44 +320,53 @@ export class CoordinationEngine {
         if (conflicts.length > 0) {
           isAntigenCompatible = false;
           alloimmunizationRisk = "HIGH";
+          continue; // Hard clinical filter: never pass incompatible donors to ML or candidate list
         } else if (antibodyHistory.includes("Kell") && !extendedAntigens.includes("K-")) {
           alloimmunizationRisk = "MODERATE";
         }
       }
 
-      // 6. Deterministic Composite Score (0 - 100)
+      // 6. Deterministic Clinical Composite Score (0 - 100)
       // 40% ABO match, 30% Distance, 20% Activity Recency, 10% Antigen Safety
-      let distanceScore = Math.max(0, 100 - dist);
-      let antigenScore = alloimmunizationRisk === "LOW" ? 100 : alloimmunizationRisk === "MODERATE" ? 60 : 20;
-      let activityScore = Math.min(100, Math.floor(daysSinceLast / 3));
-      let compositeScore = Math.round(0.4 * 100 + 0.3 * distanceScore + 0.2 * activityScore + 0.1 * antigenScore);
+      const distanceScore = Math.max(0, 100 - dist);
+      const antigenScore = alloimmunizationRisk === "LOW" ? 100 : alloimmunizationRisk === "MODERATE" ? 60 : 20;
+      const activityScore = Math.min(100, Math.floor(daysSinceLast / 3));
+      const clinicalScore = Math.round(0.4 * 100 + 0.3 * distanceScore + 0.2 * activityScore + 0.1 * antigenScore);
 
       const donorName = `${d.firstName || ""} ${d.lastName || ""}`.trim() || d.donor_name || "Anonymous Donor";
       const rawPhone = d.phone || d.mobile || "";
 
-      candidates.push({
-        donorId,
-        donorName,
-        bloodGroup: donorBlood,
-        city: d.city || "Location unavailable",
-        distanceKm: dist,
-        isAboCompatible,
-        isAntigenCompatible,
-        alloimmunizationRisk,
-        compositeScore,
-        daysSinceLastDonation: daysSinceLast,
-        activityStatus,
-        selectedForOutreach: false,
-        responseStatus: "PENDING",
-        rawPhone
+      eligibleEntries.push({
+        donor: d,
+        candidate: {
+          donorId,
+          donorName,
+          bloodGroup: donorBlood,
+          city: d.city || "Location unavailable",
+          distanceKm: dist,
+          isAboCompatible,
+          isAntigenCompatible,
+          alloimmunizationRisk,
+          compositeScore: clinicalScore,
+          clinicalScore,
+          mlAssistiveApplied: false,
+          daysSinceLastDonation: daysSinceLast,
+          activityStatus,
+          selectedForOutreach: false,
+          responseStatus: "PENDING",
+          rawPhone
+        }
       });
     }
 
-    // Purely deterministic compatibility & clinical matching:
-    // Ranked strictly by compositeScore (ABO & antigen compatibility, activity recency),
-    // distanceKm ascending, and donorId ascending.
-    // ML donor-status predictions remain strictly administrative and NEVER re-rank candidates.
+    // 7. Assistive ML Ranking (invoked ONLY after all clinical hard filters pass).
+    // Formula: finalScore = Math.round(clinicalScore + (mlDonorStatusScore * ML_RANKING_WEIGHT))
+    // where mlDonorStatusScore = probabilities.active * 100 (0..100) and ML_RANKING_WEIGHT = 0.15.
+    // Gracefully degrades to pure clinicalScore if ML is unconfigured, times out, or errors.
+    const candidates = await this.applyAssistiveMlRanking(eligibleEntries);
+
     candidates.sort((a, b) =>
+      ((b.isAboCompatible && b.isAntigenCompatible ? 1 : 0) - (a.isAboCompatible && a.isAntigenCompatible ? 1 : 0)) ||
       (b.compositeScore - a.compositeScore) ||
       (a.distanceKm - b.distanceKm) ||
       a.donorId.localeCompare(b.donorId)
@@ -362,6 +387,76 @@ export class CoordinationEngine {
     );
 
     return request;
+  }
+
+  /**
+   * Assistive ML Ranking Helper (Non-Clinical Soft Signal)
+   *
+   * IMPORTANT: ML is an assistive retention/responsiveness signal ONLY.
+   * Clinical compatibility (ABO, minor antigens, eligibility, 90-day interval,
+   * opt-out, and distance) is enforced as a hard filter BEFORE this method runs.
+   * Clinically incompatible donors are never scored or promoted.
+   *
+   * Formula:
+   *   mlDonorStatusScore = prediction.probabilities.active * 100  (0..100)
+   *   finalScore = Math.round(clinicalScore + (mlDonorStatusScore * ML_RANKING_WEIGHT))
+   *   (with ML_RANKING_WEIGHT = 0.15)
+   *
+   * Graceful degradation: if ML is unconfigured, times out, or errors,
+   * logs a warning and falls back to deterministic clinicalScore.
+   */
+  private async applyAssistiveMlRanking(
+    entries: Array<{ candidate: DonorCandidate; donor: any }>
+  ): Promise<DonorCandidate[]> {
+    if (entries.length === 0) return [];
+
+    const serviceUrl = process.env.FASTAPI_BACKEND_URL?.trim();
+    const apiKey = process.env.RAKSHAI_ML_API_KEY;
+    if (!serviceUrl || !apiKey) {
+      return entries.map((e) => e.candidate);
+    }
+
+    return Promise.all(
+      entries.map(async ({ candidate, donor }) => {
+        if (!candidate.isAboCompatible || !candidate.isAntigenCompatible) {
+          return candidate;
+        }
+        const features = buildDonorStatusFeatures(donor);
+        if (!features) {
+          return candidate;
+        }
+
+        try {
+          const result = await predictDonorStatus(features, ML_MATCH_TIMEOUT_MS);
+          if (!result.ok) {
+            console.warn(
+              `[CoordinationEngine] Assistive ML prediction unavailable for donor ${candidate.donorId} (${result.reason}); falling back to deterministic clinical ranking.`
+            );
+            return candidate;
+          }
+
+          const clinicalScore = candidate.clinicalScore ?? candidate.compositeScore;
+          const mlDonorStatusScore = Number((result.prediction.probabilities.active * 100).toFixed(2));
+          const finalScore = Math.round(clinicalScore + mlDonorStatusScore * ML_RANKING_WEIGHT);
+
+          return {
+            ...candidate,
+            clinicalScore,
+            mlDonorStatusScore,
+            mlActiveProbability: result.prediction.probabilities.active,
+            mlModelVersion: result.prediction.model_version,
+            mlAssistiveApplied: true,
+            compositeScore: finalScore,
+          };
+        } catch (err) {
+          console.warn(
+            `[CoordinationEngine] Assistive ML prediction threw for donor ${candidate.donorId}; falling back to deterministic clinical ranking.`,
+            err instanceof Error ? err.message : String(err)
+          );
+          return candidate;
+        }
+      })
+    );
   }
 
   /**

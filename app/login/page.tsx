@@ -4,15 +4,16 @@ import { useState } from "react";
 import { announceAccountChange, clearPrivateClientState, endCurrentSession } from "../../lib/client-session";
 
 export default function LoginPage() {
-  const [phone, setPhone] = useState("");
+  const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!phone || !password) {
-      setError("Phone number and password are required");
+    const raw = identifier.trim();
+    if (!raw || !password) {
+      setError("Email or phone number and password are required");
       return;
     }
 
@@ -22,10 +23,15 @@ export default function LoginPage() {
     try {
       const ended = await endCurrentSession();
       if (!ended) throw new Error("The previous session could not be invalidated. Please retry.");
-      const res = await fetch("/api/auth/login", {
+      const res = await fetch("/api/auth/signin", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone, password })
+        body: JSON.stringify({
+          identifier: raw,
+          ...(raw.includes("@") ? { email: raw } : { phone: raw }),
+          password,
+          accountType: "donor",
+        })
       });
 
       const data = await res.json();
@@ -33,7 +39,8 @@ export default function LoginPage() {
       if (res.ok && data.success) {
         clearPrivateClientState();
         announceAccountChange();
-        window.location.replace("/dashboard/donor");
+        const role = data.role;
+        window.location.replace(role === "patient" ? "/dashboard/patient" : role === "coordinator" ? "/console" : "/dashboard/donor");
       } else {
         setError(data.error || "Authentication failed");
         clearPrivateClientState();
@@ -113,21 +120,21 @@ export default function LoginPage() {
             Donor Login
           </h2>
           <p style={{ fontSize: "0.85rem", color: "#9CA3AF", textAlign: "center", marginBottom: "32px", fontWeight: 300 }}>
-            Enter your phone number to access your donor dashboard.
+            Enter your registered email or phone number to access your donor dashboard.
           </p>
 
           <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
             <div>
               <label style={{ fontSize: "0.7rem", textTransform: "uppercase", letterSpacing: "0.14em", fontWeight: 600, color: "#9CA3AF", display: "block", marginBottom: "6px" }}>
-                Phone Number
+                Email or Phone Number
               </label>
               <input
-                type="tel"
+                type="text"
                 className="inp-login"
-                placeholder="e.g. +919999999999"
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                autoComplete="tel"
+                placeholder="e.g. you@example.com or +919999999999"
+                value={identifier}
+                onChange={(e) => setIdentifier(e.target.value)}
+                autoComplete="username"
               />
             </div>
 
@@ -157,11 +164,19 @@ export default function LoginPage() {
             </button>
           </form>
 
-          <div style={{ marginTop: "24px", textAlign: "center", fontSize: "0.8rem" }}>
-            <span style={{ color: "#9CA3AF" }}>Don't have an account? </span>
-            <a href="/register/donor" style={{ color: "#2CA8A0", textDecoration: "none", fontWeight: 600 }}>
-              Register Here
-            </a>
+          <div style={{ marginTop: "24px", textAlign: "center", fontSize: "0.8rem", display: "flex", flexDirection: "column", gap: "8px" }}>
+            <div>
+              <span style={{ color: "#9CA3AF" }}>Patient or Coordinator? </span>
+              <a href="/signin" style={{ color: "#FAF9F7", textDecoration: "underline", fontWeight: 600 }}>
+                Use Full Sign In
+              </a>
+            </div>
+            <div>
+              <span style={{ color: "#9CA3AF" }}>Don't have an account? </span>
+              <a href="/register/donor" style={{ color: "#2CA8A0", textDecoration: "none", fontWeight: 600 }}>
+                Register Here
+              </a>
+            </div>
           </div>
         </div>
       </div>

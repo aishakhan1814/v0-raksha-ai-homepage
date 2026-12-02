@@ -8,11 +8,20 @@ export async function POST(request: Request) {
   }
   try {
     const body = await request.json();
-    const { email, password, accountType } = body || {};
+    const { identifier, email, phone, password, accountType } = body || {};
 
-    if (!email || typeof email !== "string" || !password || typeof password !== "string") {
+    const rawIdentifier =
+      typeof identifier === "string" && identifier.trim()
+        ? identifier.trim()
+        : typeof email === "string" && email.trim()
+        ? email.trim()
+        : typeof phone === "string" && phone.trim()
+        ? phone.trim()
+        : "";
+
+    if (!rawIdentifier || !password || typeof password !== "string") {
       return clearAuthCookie(Response.json(
-        { success: false, error: "Email and password are required" },
+        { success: false, error: "Email or phone number and password are required" },
         { status: 400 }
       ));
     }
@@ -24,8 +33,20 @@ export async function POST(request: Request) {
       ));
     }
 
+    const isEmail = rawIdentifier.includes("@");
+    const emailTrim = isEmail ? rawIdentifier.toLowerCase() : "";
+    const cleanedPhone = rawIdentifier.replace(/\s+/g, "");
+    const phoneVariants = isEmail
+      ? []
+      : Array.from(
+          new Set([
+            rawIdentifier,
+            cleanedPhone,
+            cleanedPhone.startsWith("+91") ? cleanedPhone.slice(3) : `+91${cleanedPhone}`,
+          ])
+        );
+
     // Determine role: emails ending in @raksha.ai or accountType coordinator
-    const emailTrim = email.trim().toLowerCase();
     let role = accountType || "donor";
     if (emailTrim === "admin@raksha.ai" || accountType === "coordinator") {
       role = "coordinator";
@@ -36,6 +57,12 @@ export async function POST(request: Request) {
     }
     if (!(["patient", "donor", "coordinator"].includes(role))) {
       return clearAuthCookie(Response.json({ success: false, error: "Unsupported account role" }, { status: 400 }));
+    }
+    if (role === "coordinator" && !isEmail) {
+      return clearAuthCookie(Response.json(
+        { success: false, error: "Coordinator login requires an email address" },
+        { status: 400 }
+      ));
     }
 
     const db = await getPersistentDb();
@@ -104,15 +131,17 @@ export async function POST(request: Request) {
       userId = userRecord.coordinatorId || "COORD-" + userName;
 
     } else if (role === "patient") {
-      // Search in patients
-      userRecord = await db.collection("patients").findOne({ email: emailTrim });
+      // Search in patients by email or phone
+      const lookupQuery = isEmail ? { email: emailTrim } : { $or: phoneVariants.map((p) => ({ phone: p })) };
+      userRecord = await db.collection("patients").findOne(lookupQuery);
       if (userRecord) {
         userId = userRecord.patientId || userRecord._id.toString();
         userName = `${userRecord.firstName || ""} ${userRecord.lastName || ""}`.trim() || "Patient";
       }
     } else {
-      // Search in donors
-      userRecord = await db.collection("donors").findOne({ email: emailTrim });
+      // Search in donors by email or phone
+      const lookupQuery = isEmail ? { email: emailTrim } : { $or: phoneVariants.map((p) => ({ phone: p })) };
+      userRecord = await db.collection("donors").findOne(lookupQuery);
       if (userRecord) {
         userId = userRecord.donorId || userRecord._id.toString();
         userName = `${userRecord.firstName || ""} ${userRecord.lastName || ""}`.trim() || "Donor";
@@ -123,7 +152,7 @@ export async function POST(request: Request) {
     if (role !== "coordinator") {
       if (!userRecord) {
         return clearAuthCookie(Response.json(
-          { success: false, error: "Account not found" },
+          { success: false, error: "No account found for that email or phone number" },
           { status: 401 }
         ));
       }
@@ -141,14 +170,18 @@ export async function POST(request: Request) {
       }
     }
 
+    const resolvedEmail = (userRecord?.email || emailTrim || "").toLowerCase();
+    const resolvedPhone = userRecord?.phone || (!isEmail ? rawIdentifier : "");
+    const resolvedName = userName || (resolvedEmail ? resolvedEmail.split("@")[0].toUpperCase() : "USER");
+
     // Generate JWT token with verified role and identity claims
     const token = signJWT(
       {
-        userId: userId || emailTrim,
-        email: emailTrim,
-        phone: userRecord?.phone || "",
+        userId: userId || resolvedEmail || resolvedPhone,
+        email: resolvedEmail,
+        phone: resolvedPhone,
         role: role,
-        name: userName || emailTrim.split("@")[0].toUpperCase()
+        name: resolvedName
       },
       JWT_SECRET,
       7 * 24 * 3600 // 7 days
@@ -158,21 +191,30 @@ export async function POST(request: Request) {
 
     const response = Response.json({
       success: true,
-      email: emailTrim,
+      email: resolvedEmail,
+      phone: resolvedPhone,
       role: role,
-      name: userName || emailTrim.split("@")[0].toUpperCase(),
+      name: resolvedName,
       userId: userId,
       emailVerified,
-      user: { id: userId, userId, email: emailTrim, role, name: userName || emailTrim.split("@")[0].toUpperCase(), emailVerified }
+      user: { id: userId, userId, email: resolvedEmail, phone: resolvedPhone, role, name: resolvedName, emailVerified }
     });
 
     return setAuthCookie(response, token);
 
   } catch (error: any) {
     console.error("Signin failed because account storage was unavailable or the request could not be completed.");
+    const isDbError = error?.name === "DatabasePersistenceUnavailableError" || error?.name === "DatabaseConfigurationError";
+    const devDbMessage =
+      error?.name === "DatabaseConfigurationError"
+        ? error.message
+        : "Database unavailable: could not connect to MongoDB. Ensure MongoDB is running on 127.0.0.1:27017 or check MONGODB_URI in .env.local.";
+    const errorMessage = isDbError
+      ? (process.env.NODE_ENV === "production" ? error.message : devDbMessage)
+      : "Internal Server Error";
     return clearAuthCookie(Response.json(
-      { success: false, error: error.name === "DatabasePersistenceUnavailableError" ? error.message : "Internal Server Error" },
-      { status: error.name === "DatabasePersistenceUnavailableError" ? 503 : 500 }
+      { success: false, error: errorMessage },
+      { status: isDbError ? 503 : 500 }
     ));
   }
 }

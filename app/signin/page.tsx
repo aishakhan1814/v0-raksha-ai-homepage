@@ -7,13 +7,13 @@ import { announceAccountChange, clearPrivateClientState, endCurrentSession } fro
 type AccountType = "patient" | "donor" | "";
 
 interface SignInForm {
-  email: string;
+  identifier: string;
   password: string;
   accountType: AccountType;
 }
 
 interface FormErrors {
-  email?: string;
+  identifier?: string;
   password?: string;
   accountType?: string;
 }
@@ -57,7 +57,7 @@ function Spinner() {
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
 export default function SignInPage() {
-  const [form, setForm] = useState<SignInForm>({ email: "", password: "", accountType: "" });
+  const [form, setForm] = useState<SignInForm>({ identifier: "", password: "", accountType: "" });
   const [errors, setErrors] = useState<FormErrors>({});
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -120,9 +120,16 @@ export default function SignInPage() {
 
   function validate(): boolean {
     const e: FormErrors = {};
+    const raw = form.identifier.trim();
     if (!form.accountType) e.accountType = "Select account type";
-    if (!form.email.trim()) e.email = "Email is required";
-    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) e.email = "Enter a valid email";
+    if (!raw) {
+      e.identifier = "Email or phone number is required";
+    } else if (raw.includes("@")) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) e.identifier = "Enter a valid email address";
+    } else {
+      const digits = raw.replace(/\D/g, "");
+      if (digits.length < 7) e.identifier = "Enter a valid email or phone number";
+    }
     if (!form.password) e.password = "Password is required";
     else if (form.password.length < 6) e.password = "Minimum 6 characters";
     setErrors(e);
@@ -139,11 +146,13 @@ export default function SignInPage() {
     try {
       const ended = await endCurrentSession();
       if (!ended) throw new Error("The previous session could not be invalidated. Please retry.");
+      const raw = form.identifier.trim();
       const res = await fetch("/api/auth/signin", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          email: form.email,
+          identifier: raw,
+          ...(raw.includes("@") ? { email: raw } : { phone: raw }),
           password: form.password,
           accountType: form.accountType,
         }),
@@ -366,22 +375,28 @@ export default function SignInPage() {
               )}
             </div>
 
-            {/* Email */}
+            {/* Email or Phone */}
             <div style={{ marginBottom: "1.2rem" }}>
-              <label className="lbl" style={{ color: errors.email ? "#C0152A" : focusedField === "email" ? "#FAF9F7" : "#6B7280" }}>
-                Email Address *
+              <label className="lbl" style={{ color: errors.identifier ? "#C0152A" : focusedField === "identifier" ? "#FAF9F7" : "#6B7280" }}>
+                Email or Phone Number *
               </label>
               <input
-                type="email"
-                className={`inp${errors.email ? " err" : ""}`}
-                value={form.email}
-                onChange={e => setField("email", e.target.value)}
-                onFocus={() => setFocusedField("email")}
+                type="text"
+                className={`inp${errors.identifier ? " err" : ""}`}
+                value={form.identifier}
+                onChange={e => setField("identifier", e.target.value)}
+                onFocus={() => setFocusedField("identifier")}
                 onBlur={() => setFocusedField(null)}
-                placeholder="you@example.com"
-                autoComplete="email"
+                placeholder="you@example.com or +91 98765 43210"
+                autoComplete="username"
               />
-              {errors.email && <p style={{ color: "#C0152A", fontSize: ".73rem", marginTop: 5 }}>{errors.email}</p>}
+              {errors.identifier ? (
+                <p style={{ color: "#C0152A", fontSize: ".73rem", marginTop: 5 }}>{errors.identifier}</p>
+              ) : (
+                <p style={{ color: "#6B7280", fontSize: ".72rem", marginTop: 5 }}>
+                  Use the email or phone number you registered with (coordinators use email).
+                </p>
+              )}
             </div>
 
             {/* Password */}
