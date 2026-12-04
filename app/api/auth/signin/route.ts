@@ -174,6 +174,17 @@ export async function POST(request: Request) {
     const resolvedPhone = userRecord?.phone || (!isEmail ? rawIdentifier : "");
     const resolvedName = userName || (resolvedEmail ? resolvedEmail.split("@")[0].toUpperCase() : "USER");
 
+    const resolvedOrganizationId =
+      typeof userRecord?.organizationId === "string" && userRecord.organizationId.trim()
+        ? userRecord.organizationId.trim()
+        : typeof userRecord?.orgId === "string" && userRecord.orgId.trim()
+          ? userRecord.orgId.trim()
+          : undefined;
+    const resolvedSiteId =
+      typeof userRecord?.siteId === "string" && userRecord.siteId.trim()
+        ? userRecord.siteId.trim()
+        : undefined;
+
     // Generate JWT token with verified role and identity claims
     const token = signJWT(
       {
@@ -181,7 +192,9 @@ export async function POST(request: Request) {
         email: resolvedEmail,
         phone: resolvedPhone,
         role: role,
-        name: resolvedName
+        name: resolvedName,
+        ...(resolvedOrganizationId ? { organizationId: resolvedOrganizationId, orgId: resolvedOrganizationId } : {}),
+        ...(resolvedSiteId ? { siteId: resolvedSiteId } : {})
       },
       JWT_SECRET,
       7 * 24 * 3600 // 7 days

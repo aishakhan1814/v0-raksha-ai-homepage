@@ -100,16 +100,16 @@ async function setupActiveOutreachRequest(engine, patientBlood = "B+") {
     unitsRequired: 1,
     urgency: "URGENT",
     diagnosis: "Thalassemia Major"
-  }, { userId: "COORD-ADM", role: "coordinator" });
+  }, { userId: "COORD-ADM", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   // 2. Generate Candidate Matches
-  await engine.generateMatches(req.requestId, { userId: "COORD-ADM", role: "coordinator" });
+  await engine.generateMatches(req.requestId, { userId: "COORD-ADM", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   // 3. Coordinator Approval
   await engine.coordinatorReview(
     req.requestId,
     "APPROVE",
-    { userId: "COORD-ADM", role: "coordinator" },
+    { userId: "COORD-ADM", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" },
     { selectedDonorIds: ["DNR-HYD-001", "DNR-HYD-002"], coordinatorNotes: "Approved verified match" }
   );
 
@@ -477,12 +477,12 @@ test("11. Strict Outreach Verification: Rejects response if sender has no outrea
     city: "Hyderabad",
     hospital: "Care Hospital",
     unitsRequired: 1
-  }, { userId: "COORD-ADM", role: "coordinator" });
+  }, { userId: "COORD-ADM", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
-  await engine.generateMatches(req.requestId, { userId: "COORD-ADM", role: "coordinator" });
-  await engine.coordinatorReview(req.requestId, "APPROVE", { userId: "COORD-ADM", role: "coordinator" }, { selectedDonorIds: ["DNR-HYD-001"] });
+  await engine.generateMatches(req.requestId, { userId: "COORD-ADM", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
+  await engine.coordinatorReview(req.requestId, "APPROVE", { userId: "COORD-ADM", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" }, { selectedDonorIds: ["DNR-HYD-001"] });
   // Dispatch outreach ONLY to DNR-HYD-001, omitting DNR-HYD-002!
-  await engine.dispatchOutreach(req.requestId, { userId: "COORD-ADM", role: "coordinator" }, "key-single-donor");
+  await engine.dispatchOutreach(req.requestId, { userId: "COORD-ADM", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" }, "key-single-donor");
 
   // Now, DNR-HYD-002 sends an unprompted "YES REQ-..." referencing this request
   const payload = JSON.stringify({

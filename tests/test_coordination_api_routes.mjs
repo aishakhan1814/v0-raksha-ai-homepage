@@ -35,7 +35,7 @@ afterEach(() => {
 });
 
 async function createCookie(role = "coordinator", userId = "coord-01", email = "coord@raksha.ai") {
-  const token = await signJWT({ userId, role, email }, JWT_SECRET, 3600);
+  const token = await signJWT({ userId, role, email, organizationId: "ORG-TEST", siteId: "SITE-TEST" }, JWT_SECRET, 3600);
   return `raksha_token=${token}`;
 }
 

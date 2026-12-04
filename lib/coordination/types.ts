@@ -27,6 +27,14 @@ export type DonorResponseStatus =
   | "TIMED_OUT"
   | "OPTED_OUT";
 
+export type CandidateTier = "PRIMARY" | "BACKUP";
+
+export type CandidateTerminalReason =
+  | "DECLINED"
+  | "DEFERRED"
+  | "TIMED_OUT"
+  | "SCREENING_FAILED";
+
 export type NotificationChannel = "SMS" | "WHATSAPP" | "EMAIL";
 
 export type NotificationDeliveryStatus =
@@ -55,6 +63,9 @@ export interface BloodRequestInput {
   antibodyHistory?: string[];
   antibodyHistoryStatus?: "recorded" | "not_recorded";
   targetTransfusionDate?: string;
+  organizationId?: string;
+  orgId?: string;
+  siteId?: string;
 }
 
 export interface DonorCandidate {
@@ -76,6 +87,8 @@ export interface DonorCandidate {
   activityStatus: "ACTIVE" | "INACTIVE";
   selectedForOutreach: boolean;
   responseStatus: DonorResponseStatus;
+  tier?: CandidateTier;
+  terminalReason?: CandidateTerminalReason;
   respondedAt?: string;
   rawPhone?: string; // Stored securely server-side only
   responseChannel?: "SMS" | "WHATSAPP" | "SIMULATED" | "PORTAL";
@@ -153,8 +166,12 @@ export interface IdempotencyRecord {
 export interface BloodRequestRecord {
   requestId: string;
   status: RequestStatus;
+  organizationId?: string;
+  orgId?: string;
+  siteId?: string;
   input: BloodRequestInput;
   candidates: DonorCandidate[];
+  backupCandidates?: DonorCandidate[];
   clinicalMatchingStatus?: { status: "READY" } | { status: "BLOCKED"; reason: "antibody_history_not_recorded" };
   mlPrioritization?:
     | { status: "APPLIED"; modelVersion: string }

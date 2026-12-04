@@ -42,7 +42,10 @@ export async function POST(
       {
         userId: auth.user.userId,
         role: "coordinator",
-        email: auth.user.email
+        email: auth.user.email,
+        organizationId: auth.user.organizationId,
+        orgId: auth.user.orgId,
+        siteId: auth.user.siteId
       },
       {
         selectedDonorIds,
@@ -59,9 +62,11 @@ export async function POST(
       request: updated
     });
   } catch (err: any) {
+    const message = err?.message || "Failed to process coordinator review";
+    const status = message.includes("not found") ? 404 : message.startsWith("Unauthorized") ? 403 : 400;
     return Response.json(
-      { success: false, error: err.message || "Failed to process coordinator review" },
-      { status: 400 }
+      { success: false, error: message },
+      { status }
     );
   }
 }

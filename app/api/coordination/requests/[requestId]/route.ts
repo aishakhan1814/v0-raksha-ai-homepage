@@ -30,19 +30,36 @@ export async function GET(
   }
 
   // Sanitize candidates: mask phone numbers unless coordinator
-  const sanitizedCandidates = request.candidates.map((c) => {
+  const sanitizeCandidate = (c: any) => {
     const { rawPhone, ...rest } = c;
     return {
       ...rest,
       phoneMasked: c.rawPhone ? (auth.user.role === "coordinator" ? c.rawPhone : "***") : undefined
     };
-  });
+  };
+
+  const sanitizedCandidates = (request.candidates || []).map(sanitizeCandidate);
+
+  if (auth.user.role !== "coordinator") {
+    const { backupCandidates: _omittedBackups, ...patientSafeRequest } = request;
+    return Response.json({
+      success: true,
+      request: {
+        ...patientSafeRequest,
+        candidates: sanitizedCandidates
+      }
+    });
+  }
+
+  const sanitizedBackupCandidates = (request.backupCandidates || []).map(sanitizeCandidate);
 
   return Response.json({
     success: true,
     request: {
       ...request,
-      candidates: sanitizedCandidates
+      candidates: sanitizedCandidates,
+      backupCandidates: sanitizedBackupCandidates,
+      backupCandidatesCount: sanitizedBackupCandidates.length
     }
   });
 }

@@ -210,6 +210,52 @@ export class CoordinationStore {
   }
 
   /**
+   * Atomically updates a blood request only if `updatedAt` matches `expectedUpdatedAt`.
+   * Returns true if the update succeeded, or false if a concurrent modification occurred.
+   */
+  async compareAndSwapRequest(
+    requestId: string,
+    expectedUpdatedAt: string,
+    nextRecord: BloodRequestRecord
+  ): Promise<boolean> {
+    const cloned = JSON.parse(JSON.stringify(nextRecord));
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
+        const col = db.collection("blood_requests");
+        if (typeof col.findOneAndUpdate === "function") {
+          const res = await col.findOneAndUpdate(
+            { requestId, updatedAt: expectedUpdatedAt },
+            { $set: cloned },
+            { returnDocument: "after" }
+          );
+          const updatedDoc = res?.value !== undefined ? res.value : res;
+          if (!updatedDoc) return false;
+          this.memoryRequests.set(requestId, cloned);
+          return true;
+        }
+        const result = await col.updateOne(
+          { requestId, updatedAt: expectedUpdatedAt },
+          { $set: cloned }
+        );
+        this.assertAcknowledged(result);
+        if ((result?.matchedCount ?? 0) !== 1) return false;
+        this.memoryRequests.set(requestId, cloned);
+        return true;
+      } catch {
+        throw new CoordinationPersistenceUnavailableError("Unable to atomically update blood request.");
+      }
+    }
+
+    const current = this.memoryRequests.get(requestId);
+    if (!current || current.updatedAt !== expectedUpdatedAt) {
+      return false;
+    }
+    this.memoryRequests.set(requestId, cloned);
+    return true;
+  }
+
+  /**
    * Retrieves a blood request record by ID.
    */
   async getRequest(requestId: string): Promise<BloodRequestRecord | null> {

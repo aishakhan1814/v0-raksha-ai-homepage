@@ -211,7 +211,8 @@ function createHarness() {
       city: "Bengaluru",
       phone: "+919811122233",
       hasConditions: "no",
-      lastDonated: "2024-01-01"
+      lastDonated: "2024-01-01",
+      consentNotify: true
     },
     {
       donorId: "D-2",
@@ -221,7 +222,8 @@ function createHarness() {
       city: "Bengaluru",
       phone: "+919844455566",
       hasConditions: "no",
-      lastDonated: "2023-11-15"
+      lastDonated: "2023-11-15",
+      consentNotify: true
     },
     {
       donorId: "D-3",
@@ -231,7 +233,8 @@ function createHarness() {
       city: "Bengaluru",
       phone: "+919877788899",
       hasConditions: "no",
-      lastDonated: "2024-01-01"
+      lastDonated: "2024-01-01",
+      consentNotify: true
     }
   ]);
   const mockProvider = new MockNotificationProvider();
@@ -253,14 +256,14 @@ test("5. End-to-End Coordination Flow via CoordinationEngine: from creation to f
     unitsRequired: 1,
     urgency: "URGENT",
     diagnosis: "Thalassemia Major"
-  }, { userId: "COORD-1", role: "coordinator" });
+  }, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   assert.equal(request.status, "CREATED");
   assert.equal(request.input.bloodGroup, "B+");
   assert.ok(request.requestId.startsWith("REQ-"));
 
   // 2. Candidate Matching
-  const matches = await engine.generateMatches(request.requestId, { userId: "COORD-1", role: "coordinator" });
+  const matches = await engine.generateMatches(request.requestId, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
   assert.equal(matches.status, "PENDING_COORDINATOR_REVIEW");
   assert.equal(matches.candidates.length, 2, "Only compatible donors B+ and O+ included");
   assert.ok(matches.candidates.every(c => c.isAboCompatible));
@@ -269,7 +272,7 @@ test("5. End-to-End Coordination Flow via CoordinationEngine: from creation to f
   const approved = await engine.coordinatorReview(
     request.requestId,
     "APPROVE",
-    { userId: "COORD-1", role: "coordinator" },
+    { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" },
     {
       selectedDonorIds: ["D-1", "D-2"],
       coordinatorNotes: "Approved top 2 compatible donors with >90d recency"
@@ -282,7 +285,7 @@ test("5. End-to-End Coordination Flow via CoordinationEngine: from creation to f
   const dispatchKey = `dispatch-${request.requestId}-test`;
   const outreach = await engine.dispatchOutreach(
     request.requestId,
-    { userId: "COORD-1", role: "coordinator" },
+    { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" },
     dispatchKey
   );
   assert.equal(outreach.status, "AWAITING_RESPONSES");
@@ -303,7 +306,7 @@ test("5. End-to-End Coordination Flow via CoordinationEngine: from creation to f
   // 6. Complete Request
   const completed = await engine.completeRequest(
     request.requestId,
-    { userId: "COORD-1", role: "coordinator" },
+    { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" },
     "Transfusion successfully completed"
   );
   assert.equal(completed.status, "COMPLETED");
@@ -337,7 +340,7 @@ test("6. Human-in-the-Loop Safeguard: Automated outreach forbidden without expli
     async () => {
       await engine.dispatchOutreach(
         request.requestId,
-        { userId: "COORD-1", role: "coordinator" },
+        { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" },
         "premature-key"
       );
     },
@@ -356,15 +359,15 @@ test("7. SLA Escalation: accurately triggers when response deadline is exceeded"
     city: "Delhi",
     unitsRequired: 1,
     urgency: "CRITICAL"
-  }, { userId: "COORD-1", role: "coordinator" });
+  }, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   store.setDonors([
-    { donorId: "D-9", firstName: "Rakesh", lastName: "S", bloodType: "A+", city: "Delhi", daysSinceLastDonation: 100, lastDonated: "2024-01-01", hasConditions: "no", phone: "+919999988888" }
+    { donorId: "D-9", firstName: "Rakesh", lastName: "S", bloodType: "A+", city: "Delhi", daysSinceLastDonation: 100, lastDonated: "2024-01-01", hasConditions: "no", phone: "+919999988888", consentNotify: true }
   ]);
 
-  await engine.generateMatches(request.requestId, { userId: "COORD-1", role: "coordinator" });
-  await engine.coordinatorReview(request.requestId, "APPROVE", { userId: "COORD-1", role: "coordinator" }, { selectedDonorIds: ["D-9"] });
-  await engine.dispatchOutreach(request.requestId, { userId: "COORD-1", role: "coordinator" }, "key-sla-test");
+  await engine.generateMatches(request.requestId, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
+  await engine.coordinatorReview(request.requestId, "APPROVE", { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" }, { selectedDonorIds: ["D-9"] });
+  await engine.dispatchOutreach(request.requestId, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" }, "key-sla-test");
 
   // Manually backdate responseDeadline to simulate timeout
   const updatedReq = await store.getRequest(request.requestId);
@@ -372,7 +375,7 @@ test("7. SLA Escalation: accurately triggers when response deadline is exceeded"
   await store.saveRequest(updatedReq);
 
   // Run escalation check
-  const escalated = await engine.checkTimeoutAndEscalate(request.requestId, { userId: "COORD-1", role: "coordinator" });
+  const escalated = await engine.checkTimeoutAndEscalate(request.requestId, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
   assert.ok(escalated.isEscalated, "Request must be flagged as escalated");
   assert.equal(escalated.status, "ESCALATED");
   assert.ok(escalated.escalationReason.includes("Response deadline expired"));
@@ -405,14 +408,14 @@ test("9. Coordinator Rejection Workflow: transitions to COORDINATOR_REJECTED wit
     city: "Bengaluru",
     unitsRequired: 1,
     urgency: "URGENT"
-  }, { userId: "COORD-1", role: "coordinator" });
+  }, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
-  await engine.generateMatches(request.requestId, { userId: "COORD-1", role: "coordinator" });
+  await engine.generateMatches(request.requestId, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   const rejected = await engine.coordinatorReview(
     request.requestId,
     "REJECT",
-    { userId: "COORD-1", role: "coordinator" },
+    { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" },
     { rejectionReason: "Matched donors are located outside optimal 10km transit radius" }
   );
 
@@ -434,16 +437,16 @@ test("10. Multi-candidate selection filtering: approves only checked donor candi
     city: "Bengaluru",
     unitsRequired: 1,
     urgency: "URGENT"
-  }, { userId: "COORD-1", role: "coordinator" });
+  }, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
-  const matched = await engine.generateMatches(request.requestId, { userId: "COORD-1", role: "coordinator" });
+  const matched = await engine.generateMatches(request.requestId, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
   assert.equal(matched.candidates.length, 2);
 
   // Approve only D-1, omitting D-2
   const approved = await engine.coordinatorReview(
     request.requestId,
     "APPROVE",
-    { userId: "COORD-1", role: "coordinator" },
+    { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" },
     { selectedDonorIds: ["D-1"], coordinatorNotes: "Targeted single nearest donor" }
   );
 
@@ -462,11 +465,11 @@ test("11. Request cancellation workflow: transitions to CANCELLED with audit rea
     city: "Bengaluru",
     unitsRequired: 1,
     urgency: "ROUTINE"
-  }, { userId: "COORD-1", role: "coordinator" });
+  }, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   const cancelled = await engine.cancelRequest(
     request.requestId,
-    { userId: "COORD-1", role: "coordinator" },
+    { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" },
     "Patient transferred to another clinical center"
   );
 

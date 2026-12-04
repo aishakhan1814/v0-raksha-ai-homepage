@@ -19,6 +19,9 @@ export interface AuthSession {
   phone?: string;
   role: "coordinator" | "donor" | "patient" | string;
   name?: string;
+  organizationId?: string;
+  orgId?: string;
+  siteId?: string;
   exp?: number;
   jti?: string;
 }
@@ -75,6 +78,15 @@ export function verifyJWT(token: string, secret: string = JWT_SECRET): AuthSessi
     phone: payload.phone || "",
     role: payload.role,
     name: payload.name || "",
+    ...(typeof payload.organizationId === "string" && payload.organizationId.trim()
+      ? { organizationId: payload.organizationId.trim() }
+      : {}),
+    ...(typeof payload.orgId === "string" && payload.orgId.trim()
+      ? { orgId: payload.orgId.trim() }
+      : {}),
+    ...(typeof payload.siteId === "string" && payload.siteId.trim()
+      ? { siteId: payload.siteId.trim() }
+      : {}),
     exp: payload.exp,
     jti: payload.jti,
   };

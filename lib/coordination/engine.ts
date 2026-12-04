@@ -15,6 +15,7 @@ import type {
   RequestStatus,
   BloodRequestInput,
   DonorCandidate,
+  CandidateTerminalReason,
   BloodRequestRecord,
   AuditEvent,
   UrgencyLevel
@@ -48,6 +49,46 @@ export interface ActorContext {
   userId: string;
   role: "coordinator" | "patient" | "system" | "donor";
   email?: string;
+  organizationId?: string;
+  orgId?: string;
+  siteId?: string;
+}
+
+function extractNonEmptyScopeString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function resolveScope(record: any): { orgId: string | null; siteId: string | null } {
+  return {
+    orgId:
+      extractNonEmptyScopeString(record?.organizationId) ||
+      extractNonEmptyScopeString(record?.orgId) ||
+      extractNonEmptyScopeString(record?.input?.organizationId) ||
+      extractNonEmptyScopeString(record?.input?.orgId),
+    siteId:
+      extractNonEmptyScopeString(record?.siteId) ||
+      extractNonEmptyScopeString(record?.input?.siteId),
+  };
+}
+
+function isScopeAuthorized(
+  caller: { orgId: string | null; siteId: string | null },
+  record: { orgId: string | null; siteId: string | null }
+): boolean {
+  if (!caller.orgId && !caller.siteId) return false;
+  if (!record.orgId && !record.siteId) return false;
+
+  if (caller.siteId) {
+    if (!record.siteId || caller.siteId !== record.siteId) return false;
+    if (caller.orgId && record.orgId && caller.orgId !== record.orgId) return false;
+    return true;
+  }
+
+  if (caller.orgId) {
+    return !!record.orgId && caller.orgId === record.orgId;
+  }
+
+  return false;
 }
 
 // City coordinate map for distance calculation
@@ -175,6 +216,7 @@ export function resolveMatchCoordinates(
 export class CoordinationEngine {
   private store: CoordinationStore;
   private dispatcher: NotificationDispatcher;
+  private promotionLocks: Map<string, Promise<void>> = new Map();
 
   constructor(store?: CoordinationStore, dispatcher?: NotificationDispatcher) {
     this.store = store || getCoordinationStore();
@@ -205,6 +247,21 @@ export class CoordinationEngine {
     const allowed = VALID_TRANSITIONS[from] || [];
     if (!allowed.includes(to)) {
       throw new Error(`Invalid lifecycle state transition from '${from}' to '${to}'. Allowed: [${allowed.join(", ")}]`);
+    }
+  }
+
+  /**
+   * Enforces organization/site scope fail-closed: both coordinator and request
+   * must carry matching organization/site scope.
+   */
+  private assertCoordinatorRequestScope(request: BloodRequestRecord, actor: ActorContext): void {
+    if (actor.role !== "coordinator") return;
+    const requestScope = resolveScope(request);
+    const actorScope = resolveScope(actor);
+    if (!isScopeAuthorized(actorScope, requestScope)) {
+      throw new Error(
+        `Unauthorized: Coordinator '${actor.userId}' is not authorized for request '${request.requestId}' organization/site scope`
+      );
     }
   }
 
@@ -275,16 +332,27 @@ export class CoordinationEngine {
     const now = new Date().toISOString();
     const requestId = stableRequestId || `REQ-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
 
+    const actorScope = resolveScope(actor);
+    const {
+      organizationId: _ignoredInputOrgId,
+      orgId: _ignoredInputShortOrgId,
+      siteId: _ignoredInputSiteId,
+      ...safeInput
+    } = input;
+
     const record: BloodRequestRecord = {
       requestId,
       status: "CREATED",
+      ...(actorScope.orgId ? { organizationId: actorScope.orgId, orgId: actorScope.orgId } : {}),
+      ...(actorScope.siteId ? { siteId: actorScope.siteId } : {}),
       input: {
-        ...input,
+        ...safeInput,
         bloodGroup: standardBg,
         unitsRequired: units,
         urgency
       },
       candidates: [],
+      backupCandidates: [],
       approvedCandidateIds: [],
       requiredDonors: units,
       acceptedDonorsCount: 0,
@@ -535,7 +603,7 @@ export class CoordinationEngine {
   async generateMatches(
     requestId: string,
     actor: ActorContext,
-    options: { maxCandidates?: number; maxDistanceKm?: number } = {}
+    options: { maxPrimary?: number; maxBackup?: number; maxCandidates?: number; maxDistanceKm?: number } = {}
   ): Promise<BloodRequestRecord> {
     const request = await this.store.getRequest(requestId);
     if (!request) {
@@ -546,7 +614,11 @@ export class CoordinationEngine {
     await this.recordAuditEvent(request, "MATCHING", "MATCHING_STARTED", actor);
 
     const donors = await this.store.getDonors();
-    const maxCandidates = options.maxCandidates || 5;
+    const rawPrimary = options.maxPrimary ?? options.maxCandidates ?? 5;
+    const maxPrimary = Number.isFinite(rawPrimary) && rawPrimary >= 0 ? Math.floor(rawPrimary) : 5;
+    const rawBackup = options.maxBackup ?? 10;
+    const maxBackup = Number.isFinite(rawBackup) && rawBackup >= 0 ? Math.floor(rawBackup) : 10;
+
     const { eligibleEntries } = await this.evaluateClinicalCandidates(donors, {
       patientBlood: request.input.bloodGroup,
       patientCity: request.input.city,
@@ -569,7 +641,22 @@ export class CoordinationEngine {
       (a.distanceKm - b.distanceKm) ||
       a.donorId.localeCompare(b.donorId)
     );
-    request.candidates = candidates.slice(0, maxCandidates);
+
+    const seenDonorIds = new Set<string>();
+    const uniqueEligible = candidates.filter((c) => {
+      if (seenDonorIds.has(c.donorId)) return false;
+      seenDonorIds.add(c.donorId);
+      return true;
+    });
+
+    request.candidates = uniqueEligible.slice(0, maxPrimary).map((c) => ({
+      ...c,
+      tier: "PRIMARY" as const,
+    }));
+    request.backupCandidates = uniqueEligible.slice(maxPrimary, maxPrimary + maxBackup).map((c) => ({
+      ...c,
+      tier: "BACKUP" as const,
+    }));
     request.clinicalMatchingStatus = request.input.antibodyHistoryStatus === "not_recorded"
       ? { status: "BLOCKED", reason: "antibody_history_not_recorded" }
       : { status: "READY" };
@@ -580,11 +667,233 @@ export class CoordinationEngine {
       "PENDING_COORDINATOR_REVIEW",
       "MATCHES_GENERATED",
       actor,
-      `Generated ${request.candidates.length} compatible candidates for coordinator review`,
-      { candidatesCount: request.candidates.length }
+      `Generated ${request.candidates.length} primary and ${request.backupCandidates.length} backup compatible candidates for coordinator review`,
+      {
+        candidatesCount: request.candidates.length,
+        backupCandidatesCount: request.backupCandidates.length,
+      }
     );
 
     return request;
+  }
+
+  private async withRequestLock<T>(requestId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.promotionLocks.get(requestId) || Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const nextChain = prev.then(() => gate, () => gate);
+    this.promotionLocks.set(requestId, nextChain);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.promotionLocks.get(requestId) === nextChain) {
+        this.promotionLocks.delete(requestId);
+      }
+    }
+  }
+
+  /**
+   * Promotes the highest-ranked eligible backup donor when a primary donor becomes unavailable.
+   * Uses optimistic CAS + per-request serialization to guarantee atomicity and prevent duplicate promotion.
+   */
+  async promoteBackupDonor(
+    requestId: string,
+    failedDonorId: string,
+    actor: ActorContext,
+    reason: CandidateTerminalReason
+  ): Promise<BloodRequestRecord> {
+    if (actor.role !== "coordinator" && actor.role !== "system") {
+      throw new Error(
+        `Unauthorized: Coordinator or system authorization is required to promote backup donors (role: ${actor.role})`
+      );
+    }
+
+    const validReasons: CandidateTerminalReason[] = [
+      "DECLINED",
+      "DEFERRED",
+      "TIMED_OUT",
+      "SCREENING_FAILED",
+    ];
+    if (!validReasons.includes(reason)) {
+      throw new Error(
+        `Invalid terminal reason '${reason}'. Must be one of: ${validReasons.join(", ")}`
+      );
+    }
+
+    if (!failedDonorId || !failedDonorId.trim()) {
+      throw new Error("Missing required failedDonorId");
+    }
+
+    return this.withRequestLock(requestId, async () => {
+      const maxAttempts = 5;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const request = await this.store.getRequest(requestId);
+        if (!request) {
+          throw new Error(`Blood request '${requestId}' not found`);
+        }
+        this.assertCoordinatorRequestScope(request, actor);
+
+        const expectedUpdatedAt = request.updatedAt;
+        const primaryCandidates = Array.isArray(request.candidates) ? [...request.candidates] : [];
+        const backupPool = Array.isArray(request.backupCandidates) ? [...request.backupCandidates] : [];
+
+        const failedIndex = primaryCandidates.findIndex((c) => c.donorId === failedDonorId);
+        if (failedIndex < 0) {
+          throw new Error(`Donor '${failedDonorId}' is not in primary candidates for request '${requestId}'`);
+        }
+
+        const existingFailed = primaryCandidates[failedIndex];
+        if (existingFailed.terminalReason) {
+          // Idempotent return on duplicate or retried promotion for an already-terminated donor
+          return request;
+        }
+
+        const updatedFailed: DonorCandidate = {
+          ...existingFailed,
+          terminalReason: reason,
+          selectedForOutreach: false,
+          ...(reason === "DECLINED" ? { responseStatus: "DECLINED" as const } : {}),
+          ...(reason === "TIMED_OUT" ? { responseStatus: "TIMED_OUT" as const } : {}),
+        };
+        primaryCandidates[failedIndex] = updatedFailed;
+
+        const nextApprovedIds = (request.approvedCandidateIds || []).filter((id) => id !== failedDonorId);
+        const primaryIdSet = new Set(primaryCandidates.map((c) => c.donorId));
+
+        const donors = await this.store.getDonors();
+        const donorById = new Map<string, any>();
+        for (const d of donors) {
+          const dId = d.donorId || d.donor_id;
+          if (dId) donorById.set(dId, d);
+        }
+
+        let promotedCandidate: DonorCandidate | null = null;
+        for (const backup of backupPool) {
+          if (primaryIdSet.has(backup.donorId)) {
+            continue;
+          }
+
+          const donorRecord = donorById.get(backup.donorId);
+          if (!donorRecord || donorRecord.consentNotify !== true) {
+            continue;
+          }
+
+          const phoneToCheck =
+            backup.rawPhone || donorRecord.phone || donorRecord.mobile || donorRecord.phoneNumber || "";
+          const optedOut = await this.store.isDonorOptedOut(backup.donorId, phoneToCheck);
+          if (optedOut) {
+            continue;
+          }
+
+          const { eligibleEntries } = await this.evaluateClinicalCandidates([donorRecord], {
+            patientBlood: request.input.bloodGroup,
+            patientCity: request.input.city,
+            patientLatitude: request.input.latitude,
+            patientLongitude: request.input.longitude,
+            antibodyHistory: request.input.antibodyHistory || [],
+            antibodyHistoryStatus: request.input.antibodyHistoryStatus,
+            maxDistanceKm: Number.MAX_SAFE_INTEGER,
+          });
+          if (eligibleEntries.length === 0) {
+            continue;
+          }
+
+          const cleanBackup: DonorCandidate = {
+            ...backup,
+            tier: "PRIMARY",
+            selectedForOutreach: false,
+            responseStatus: "PENDING",
+          };
+          delete cleanBackup.terminalReason;
+          promotedCandidate = cleanBackup;
+          break;
+        }
+
+        const prevMs = Date.parse(expectedUpdatedAt) || 0;
+        const nextTimestamp = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+
+        let event: AuditEvent;
+        let nextRecord: BloodRequestRecord;
+
+        if (promotedCandidate) {
+          const remainingBackups = backupPool.filter((b) => b.donorId !== promotedCandidate!.donorId);
+          primaryCandidates.push(promotedCandidate);
+
+          event = {
+            eventId: `EVT-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+            timestamp: nextTimestamp,
+            fromStatus: request.status,
+            toStatus: request.status,
+            action: "BACKUP_PROMOTED",
+            actorRole: actor.role,
+            actorId: actor.userId,
+            reason: `Promoted backup donor '${promotedCandidate.donorId}' after '${failedDonorId}' (${reason})`,
+            metadata: {
+              requestId: request.requestId,
+              failedDonorId,
+              terminalReason: reason,
+              promotedDonorId: promotedCandidate.donorId,
+              remainingBackupCount: remainingBackups.length,
+            },
+          };
+
+          nextRecord = {
+            ...request,
+            candidates: primaryCandidates,
+            backupCandidates: remainingBackups,
+            approvedCandidateIds: nextApprovedIds,
+            auditTrail: [...(request.auditTrail || []), event],
+            updatedAt: nextTimestamp,
+          };
+        } else {
+          const exhaustionReason = `Backup donor pool exhausted after '${failedDonorId}' (${reason}); coordinator escalation required`;
+          event = {
+            eventId: `EVT-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+            timestamp: nextTimestamp,
+            fromStatus: request.status,
+            toStatus: request.status,
+            action: "BACKUP_EXHAUSTED",
+            actorRole: actor.role,
+            actorId: actor.userId,
+            reason: exhaustionReason,
+            metadata: {
+              requestId: request.requestId,
+              failedDonorId,
+              terminalReason: reason,
+              remainingBackupCount: 0,
+            },
+          };
+
+          nextRecord = {
+            ...request,
+            candidates: primaryCandidates,
+            backupCandidates: backupPool,
+            approvedCandidateIds: nextApprovedIds,
+            isEscalated: true,
+            escalationReason: exhaustionReason,
+            escalatedAt: request.escalatedAt || nextTimestamp,
+            auditTrail: [...(request.auditTrail || []), event],
+            updatedAt: nextTimestamp,
+          };
+        }
+
+        const swapped = await this.store.compareAndSwapRequest(
+          requestId,
+          expectedUpdatedAt,
+          nextRecord
+        );
+        if (swapped) {
+          await this.store.saveAuditEvent(event);
+          return nextRecord;
+        }
+      }
+
+      throw new Error(`Concurrent modification conflict while promoting backup donor for request '${requestId}'`);
+    });
   }
 
   /**
@@ -676,9 +985,73 @@ export class CoordinationEngine {
     if (actor.role !== "coordinator") {
       throw new Error(`Unauthorized: Human coordinator authorization is strictly required for candidate review (role: ${actor.role})`);
     }
+    this.assertCoordinatorRequestScope(request, actor);
+
+    const postReviewPromotionStates: RequestStatus[] = [
+      "COORDINATOR_APPROVED",
+      "OUTREACH_PENDING",
+      "OUTREACH_IN_PROGRESS",
+      "AWAITING_RESPONSES",
+      "PARTIALLY_ACCEPTED",
+    ];
 
     if (request.status !== "PENDING_COORDINATOR_REVIEW") {
-      throw new Error(`Cannot review request in state '${request.status}'. Expected 'PENDING_COORDINATOR_REVIEW'`);
+      if (!postReviewPromotionStates.includes(request.status)) {
+        throw new Error(`Cannot review request in state '${request.status}'. Expected 'PENDING_COORDINATOR_REVIEW'`);
+      }
+
+      if (action !== "APPROVE") {
+        throw new Error(`Cannot reject request in state '${request.status}'. Only 'APPROVE' for promoted backup candidates is permitted after initial review`);
+      }
+
+      const selectedIds = options.selectedDonorIds;
+      if (!Array.isArray(selectedIds) || selectedIds.length === 0) {
+        throw new Error("Explicit selectedDonorIds are required when approving promoted backup candidates after initial review");
+      }
+
+      const promotedDonorIds = new Set(
+        (request.auditTrail || [])
+          .filter((e) => e.action === "BACKUP_PROMOTED" && typeof e.metadata?.promotedDonorId === "string")
+          .map((e) => e.metadata!.promotedDonorId as string)
+      );
+
+      const newlyApproved: string[] = [];
+      for (const dId of selectedIds) {
+        const candidate = request.candidates.find((c) => c.donorId === dId);
+        if (!candidate) {
+          throw new Error(`Selected donor ID '${dId}' is not among the evaluated candidates for this request`);
+        }
+        if (!promotedDonorIds.has(dId)) {
+          throw new Error(`Donor '${dId}' is not a promoted backup candidate; post-review approval only applies to promoted backups`);
+        }
+        if (candidate.terminalReason) {
+          throw new Error(`Cannot approve donor '${dId}' with terminal reason '${candidate.terminalReason}'`);
+        }
+        if (!candidate.isAboCompatible || !candidate.isAntigenCompatible) {
+          throw new Error(`Clinical Safety Violation: Donor '${dId}' is clinically incompatible with patient '${request.input.bloodGroup}'`);
+        }
+        if (!newlyApproved.includes(dId)) {
+          candidate.selectedForOutreach = true;
+          newlyApproved.push(dId);
+        }
+      }
+
+      const mergedApproved = Array.from(new Set([...(request.approvedCandidateIds || []), ...newlyApproved]));
+      request.approvedCandidateIds = mergedApproved;
+
+      await this.recordAuditEvent(
+        request,
+        request.status,
+        "PROMOTED_BACKUP_APPROVED",
+        actor,
+        options.coordinatorNotes || `Coordinator approved ${newlyApproved.length} promoted backup donor(s) for outreach`,
+        {
+          approvedCount: newlyApproved.length,
+          approvedDonorIds: newlyApproved,
+        }
+      );
+
+      return request;
     }
 
     if (action === "REJECT") {
@@ -759,27 +1132,57 @@ export class CoordinationEngine {
       return request; // Idempotent return without duplicate notifications
     }
 
+    const isPostOutreachFollowup =
+      request.status === "AWAITING_RESPONSES" || request.status === "PARTIALLY_ACCEPTED";
+
     // 2. Safety Gate: Initial outreach requires explicit coordinator approval!
-    if (request.status !== "COORDINATOR_APPROVED") {
+    if (request.status !== "COORDINATOR_APPROVED" && !isPostOutreachFollowup) {
       throw new Error(
         `Safety Violation: Automated outreach is forbidden without explicit coordinator approval (current status: '${request.status}')`
       );
     }
 
-    this.validateTransition(request.status, "OUTREACH_IN_PROGRESS");
-    await this.recordAuditEvent(request, "OUTREACH_IN_PROGRESS", "OUTREACH_STARTED", actor, undefined, {
-      idempotencyKey: dispatchKey
-    });
-
-    const approvedCandidates = request.candidates.filter((c) =>
-      request.approvedCandidateIds.includes(c.donorId)
+    const notifiedDonorIds = new Set((request.notifications || []).map((n) => n.donorId));
+    const approvedCandidates = request.candidates.filter(
+      (c) =>
+        request.approvedCandidateIds.includes(c.donorId) &&
+        c.selectedForOutreach === true &&
+        !c.terminalReason &&
+        (!isPostOutreachFollowup || !notifiedDonorIds.has(c.donorId))
     );
 
-    // Verify no approved donor has opted out
+    if (isPostOutreachFollowup && approvedCandidates.length === 0) {
+      throw new Error(
+        `Safety Violation: Automated outreach is forbidden without explicit coordinator approval for unnotified candidates (current status: '${request.status}')`
+      );
+    }
+
+    if (!isPostOutreachFollowup) {
+      this.validateTransition(request.status, "OUTREACH_IN_PROGRESS");
+      await this.recordAuditEvent(request, "OUTREACH_IN_PROGRESS", "OUTREACH_STARTED", actor, undefined, {
+        idempotencyKey: dispatchKey
+      });
+    }
+
+    // Verify no approved donor has opted out or lacks consent
+    const donors = await this.store.getDonors();
+    const donorById = new Map<string, any>();
+    for (const d of donors) {
+      const dId = d.donorId || d.donor_id;
+      if (dId) donorById.set(dId, d);
+    }
+
     for (const candidate of approvedCandidates) {
       const isOptedOut = await this.store.isDonorOptedOut(candidate.donorId, candidate.rawPhone);
       if (isOptedOut) {
         throw new Error(`Safety Violation: Cannot dispatch outreach to opted-out donor '${candidate.donorId}'`);
+      }
+      const donorRecord = donorById.get(candidate.donorId);
+      if (!donorRecord) {
+        throw new Error(`Safety Violation: Cannot dispatch outreach without verified donor record for '${candidate.donorId}'`);
+      }
+      if (donorRecord.consentNotify !== true) {
+        throw new Error(`Safety Violation: Cannot dispatch outreach to non-consenting donor '${candidate.donorId}'`);
       }
     }
 
@@ -789,6 +1192,32 @@ export class CoordinationEngine {
     for (const candidate of approvedCandidates) {
       const notifId = `NOTIF-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
       const candidateIdempKey = `${dispatchKey}-${candidate.donorId}`;
+      const donorRecord = donorById.get(candidate.donorId);
+      const resolvedPhone = (
+        candidate.rawPhone ||
+        donorRecord?.phone ||
+        donorRecord?.mobile ||
+        donorRecord?.phoneNumber ||
+        ""
+      ).trim();
+
+      if (!resolvedPhone || resolvedPhone.replace(/\D/g, "").length < 10) {
+        request.notifications.push({
+          notificationId: notifId,
+          idempotencyKey: candidateIdempKey,
+          requestId: request.requestId,
+          donorId: candidate.donorId,
+          channel: "SMS",
+          destinationMasked: "UNAVAILABLE",
+          deliveryStatus: "FAILED",
+          sentAt: now.toISOString(),
+          retryCount: 0,
+          maxRetries: 0,
+          provider: "mock",
+          error: "Missing or invalid donor phone number",
+        });
+        continue;
+      }
 
       const messageBody = (
         `[Raksha AI Emergency Match] Urgent blood donation request. ` +
@@ -801,7 +1230,7 @@ export class CoordinationEngine {
         idempotencyKey: candidateIdempKey,
         requestId: request.requestId,
         donorId: candidate.donorId,
-        donorPhone: candidate.rawPhone || "+919876543210",
+        donorPhone: resolvedPhone,
         channel: "SMS",
         message: messageBody,
         metadata: {
@@ -818,15 +1247,17 @@ export class CoordinationEngine {
     // CRITICAL: 30 mins | URGENT: 2 hours | ROUTINE: 24 hours
     const urgency = request.input.urgency || "ROUTINE";
     const deadlineMinutes = urgency === "CRITICAL" ? 30 : urgency === "URGENT" ? 120 : 1440;
-    const deadline = new Date(now.getTime() + deadlineMinutes * 60 * 1000).toISOString();
+    const deadline = request.responseDeadline || new Date(now.getTime() + deadlineMinutes * 60 * 1000).toISOString();
 
-    request.outreachDispatchedAt = now.toISOString();
+    request.outreachDispatchedAt = request.outreachDispatchedAt || now.toISOString();
     request.responseDeadline = deadline;
 
-    this.validateTransition(request.status, "AWAITING_RESPONSES");
+    if (!isPostOutreachFollowup) {
+      this.validateTransition(request.status, "AWAITING_RESPONSES");
+    }
     await this.recordAuditEvent(
       request,
-      "AWAITING_RESPONSES",
+      isPostOutreachFollowup ? request.status : "AWAITING_RESPONSES",
       "OUTREACH_DISPATCHED",
       actor,
       `Dispatched notifications to ${approvedCandidates.length} approved donors`,
