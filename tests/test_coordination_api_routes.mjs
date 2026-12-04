@@ -24,6 +24,7 @@ beforeEach(() => {
   getCoordinationEngine().getStore().setDonors([{
     donorId: "SYNTH-DONOR-COORD-API", firstName: "Synthetic", lastName: "Donor", phone: "+919000000091",
     bloodType: "O+", city: "Hyderabad", hasConditions: "no", lastDonated: "2025-01-01",
+    consentNotify: true,
     extendedAntigens: [], donationCount: 1, availability: ["available"]
   }]);
 });

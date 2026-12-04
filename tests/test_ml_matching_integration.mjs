@@ -54,6 +54,7 @@ function completeDonor(donorId, cycle, options = {}) {
     gender: "Female",
     donorType: "regular",
     eligibilityStatus: "eligible",
+    consentNotify: true,
     ...options,
   };
 }

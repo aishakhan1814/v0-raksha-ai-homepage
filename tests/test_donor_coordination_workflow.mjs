@@ -23,6 +23,7 @@ const SYNTHETIC_DONORS = [
     phone: "+919876543215",
     hasConditions: "no",
     lastDonated: "2024-01-01", // > 90 days ago -> ACTIVE
+    consentNotify: true,
     extendedAntigens: ["K-", "C+", "c+", "E-", "e+"]
   },
   {
@@ -34,6 +35,7 @@ const SYNTHETIC_DONORS = [
     phone: "+919876543211",
     hasConditions: "no",
     lastDonated: "2023-11-15", // > 90 days ago -> ACTIVE
+    consentNotify: true,
     extendedAntigens: ["K-", "C-", "c+", "E-", "e+"]
   },
   {

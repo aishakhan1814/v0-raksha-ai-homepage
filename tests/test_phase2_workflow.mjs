@@ -192,6 +192,14 @@ test("Scenario 9: CLIN-01: High alloimmunization risk remains High without downg
   });
 
   const db = await getDb();
+  await db.collection("coordinators").deleteMany({ coordinatorId: "coord-test-clin" });
+  await db.collection("coordinators").insertOne({
+    coordinatorId: "coord-test-clin",
+    email: "clin-lead@raksha.ai",
+    role: "coordinator",
+    orgId: "APOLLO-HYD",
+  });
+
   const testDonorId = `DNR-KELL-RISK-${Date.now()}`;
   await db.collection("donors").insertOne({
     donorId: testDonorId,
@@ -209,7 +217,9 @@ test("Scenario 9: CLIN-01: High alloimmunization risk remains High without downg
     has_conditions: false,
     feedback_score: 5.0,
     donationCount: 1,
-    isActive: true
+    isActive: true,
+    consentNotify: true,
+    orgId: "APOLLO-HYD",
   });
 
   const matchPayload = {

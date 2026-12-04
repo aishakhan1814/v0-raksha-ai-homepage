@@ -84,6 +84,94 @@ function haversineDistance(lat1: number, lon1: number, lat2: number, lon2: numbe
   return parseFloat((R * c).toFixed(1));
 }
 
+export interface ClinicalMatchInput {
+  patientBlood: string;
+  patientCity: string;
+  patientLatitude?: number;
+  patientLongitude?: number;
+  antibodyHistory?: string[];
+  antibodyHistoryStatus?: "recorded" | "not_recorded";
+  maxDistanceKm?: number;
+}
+
+export interface ClinicalEvaluationResult {
+  patientCoords: { lat: number; lon: number };
+  eligibleEntries: Array<{ candidate: DonorCandidate; donor: any }>;
+  excluded: {
+    opted_out: number;
+    consent_blocked: number;
+    abo_fail: number;
+    conditions: number;
+    inactive: number;
+    distance: number;
+    antigen_fail: number;
+    incomplete: number;
+  };
+}
+
+export interface AntibodyPhenotypeRule {
+  canonicalName: string;
+  requiredNegative: string;
+  forbiddenExact: string[];
+  forbiddenLower: string[];
+}
+
+export const SUPPORTED_ANTIBODY_RULES: Record<string, AntibodyPhenotypeRule> = {
+  // Kell system (case-insensitive aliases normalized to K)
+  "kell": { canonicalName: "Anti-K", requiredNegative: "K-", forbiddenExact: ["K+", "K"], forbiddenLower: ["kell", "anti-k", "k+", "k"] },
+  "anti-k": { canonicalName: "Anti-K", requiredNegative: "K-", forbiddenExact: ["K+", "K"], forbiddenLower: ["kell", "anti-k", "k+", "k"] },
+  "K": { canonicalName: "Anti-K", requiredNegative: "K-", forbiddenExact: ["K+", "K"], forbiddenLower: ["kell", "anti-k", "k+", "k"] },
+  // RhD
+  "anti-d": { canonicalName: "Anti-D", requiredNegative: "D-", forbiddenExact: ["D+", "D"], forbiddenLower: ["anti-d", "d+", "d"] },
+  "D": { canonicalName: "Anti-D", requiredNegative: "D-", forbiddenExact: ["D+", "D"], forbiddenLower: ["anti-d", "d+", "d"] },
+  // Rh C/c/E/e (case-sensitive because C vs c and E vs e are distinct antigens)
+  "Anti-C": { canonicalName: "Anti-C", requiredNegative: "C-", forbiddenExact: ["C+", "C", "Anti-C"], forbiddenLower: [] },
+  "C": { canonicalName: "Anti-C", requiredNegative: "C-", forbiddenExact: ["C+", "C", "Anti-C"], forbiddenLower: [] },
+  "Anti-c": { canonicalName: "Anti-c", requiredNegative: "c-", forbiddenExact: ["c+", "c", "Anti-c"], forbiddenLower: [] },
+  "c": { canonicalName: "Anti-c", requiredNegative: "c-", forbiddenExact: ["c+", "c", "Anti-c"], forbiddenLower: [] },
+  "Anti-E": { canonicalName: "Anti-E", requiredNegative: "E-", forbiddenExact: ["E+", "E", "Anti-E"], forbiddenLower: [] },
+  "E": { canonicalName: "Anti-E", requiredNegative: "E-", forbiddenExact: ["E+", "E", "Anti-E"], forbiddenLower: [] },
+  "Anti-e": { canonicalName: "Anti-e", requiredNegative: "e-", forbiddenExact: ["e+", "e", "Anti-e"], forbiddenLower: [] },
+  "e": { canonicalName: "Anti-e", requiredNegative: "e-", forbiddenExact: ["e+", "e", "Anti-e"], forbiddenLower: [] },
+};
+
+export function resolveAntibodyPhenotypeRule(rawAb: unknown): AntibodyPhenotypeRule | null {
+  if (typeof rawAb !== "string") return null;
+  const trimmed = rawAb.trim();
+  if (!trimmed) return null;
+  // Exact-case lookup first (preserves C vs c and E vs e distinction)
+  if (SUPPORTED_ANTIBODY_RULES[trimmed]) {
+    return SUPPORTED_ANTIBODY_RULES[trimmed];
+  }
+  // Case-insensitive lookup for non-case-sensitive systems (Kell/Anti-K/D)
+  const lower = trimmed.toLowerCase();
+  if (lower !== "c" && lower !== "anti-c" && lower !== "e" && lower !== "anti-e") {
+    return SUPPORTED_ANTIBODY_RULES[lower] || null;
+  }
+  return null;
+}
+
+export function resolveMatchCoordinates(
+  city?: string,
+  latitude?: number,
+  longitude?: number
+): { lat: number; lon: number } | null {
+  const normalizedCity = typeof city === "string" ? city.toLowerCase().trim() : "";
+  if (CITY_COORDS[normalizedCity]) {
+    return CITY_COORDS[normalizedCity];
+  }
+  if (
+    typeof latitude === "number" &&
+    typeof longitude === "number" &&
+    Number.isFinite(latitude) &&
+    Number.isFinite(longitude) &&
+    (latitude !== 0 || longitude !== 0)
+  ) {
+    return { lat: latitude, lon: longitude };
+  }
+  return null;
+}
+
 export class CoordinationEngine {
   private store: CoordinationStore;
   private dispatcher: NotificationDispatcher;
@@ -233,96 +321,174 @@ export class CoordinationEngine {
   }
 
   /**
-   * STAGE 3 & 4: Matching Engine Invocation & Candidate Generation
-   * Applies deterministic ABO compatibility, 90-day activity, antibody conflict detection, and proximity ranking.
+   * Canonical hard clinical eligibility and compatibility filter shared by
+   * CoordinationEngine.generateMatches() and POST /api/match.
    */
-  async generateMatches(
-    requestId: string,
-    actor: ActorContext,
-    options: { maxCandidates?: number; maxDistanceKm?: number } = {}
-  ): Promise<BloodRequestRecord> {
-    const request = await this.store.getRequest(requestId);
-    if (!request) {
-      throw new Error(`Blood request '${requestId}' not found`);
+  public async evaluateClinicalCandidates(
+    donors: any[],
+    input: ClinicalMatchInput
+  ): Promise<ClinicalEvaluationResult> {
+    const patientBlood = typeof input.patientBlood === "string" ? input.patientBlood.trim().toUpperCase() : "";
+    if (!patientBlood || !ABO_COMPATIBILITY_TABLE[patientBlood]) {
+      throw new Error("Invalid or unsupported patient blood group.");
     }
 
-    this.validateTransition(request.status, "MATCHING");
-    await this.recordAuditEvent(request, "MATCHING", "MATCHING_STARTED", actor);
-
-    const donors = await this.store.getDonors();
-    const patientBlood = request.input.bloodGroup;
-    const patientCity = request.input.city.toLowerCase().trim();
-    const pCoords = CITY_COORDS[patientCity] || (
-      Number.isFinite(request.input.latitude) && Number.isFinite(request.input.longitude)
-        ? { lat: request.input.latitude as number, lon: request.input.longitude as number }
-        : null
-    );
+    const pCoords = resolveMatchCoordinates(input.patientCity, input.patientLatitude, input.patientLongitude);
     if (!pCoords) {
       throw new Error("Patient location is unavailable; matching cannot estimate a distance.");
     }
-    const antibodyHistory = request.input.antibodyHistory || [];
-    const maxCandidates = options.maxCandidates || 5;
-    const maxDistanceKm = options.maxDistanceKm || 100;
+
+    const antibodyHistory = Array.isArray(input.antibodyHistory) ? input.antibodyHistory : [];
+    const resolvedAntibodyRules: AntibodyPhenotypeRule[] = [];
+    for (const rawAb of antibodyHistory) {
+      const rule = resolveAntibodyPhenotypeRule(rawAb);
+      if (!rule) {
+        throw new Error(`Unsupported, unknown, or malformed antibody in antibodyHistory: ${String(rawAb)}`);
+      }
+      resolvedAntibodyRules.push(rule);
+    }
+
+    const maxDistanceKm = input.maxDistanceKm || 100;
     const refDate = new Date();
+
+    const excluded = {
+      opted_out: 0,
+      consent_blocked: 0,
+      abo_fail: 0,
+      conditions: 0,
+      inactive: 0,
+      distance: 0,
+      antigen_fail: 0,
+      incomplete: 0,
+    };
 
     const eligibleEntries: Array<{ candidate: DonorCandidate; donor: any }> = [];
 
-    for (const d of donors) {
-      if (request.input.antibodyHistoryStatus === "not_recorded") break;
-      const donorId = d.donorId || d.donor_id;
-      if (!donorId) continue;
-      const donorBlood = (d.bloodType || d.bloodGroup || d.blood_group || "").trim().toUpperCase();
-      const donorCity = (d.city || "").toLowerCase().trim();
-      const donorCoords = CITY_COORDS[donorCity] || (
-        Number.isFinite(d.latitude ?? d.lat) && Number.isFinite(d.longitude ?? d.lon)
-          ? { lat: Number(d.latitude ?? d.lat), lon: Number(d.longitude ?? d.lon) }
-          : null
-      );
-      if (!donorCoords) continue;
+    if (input.antibodyHistoryStatus === "not_recorded") {
+      return { patientCoords: pCoords, eligibleEntries, excluded };
+    }
 
-      // 0. Hard Filter: Donor Opt-Out Status (Respect donor communication preferences)
+    for (const d of donors) {
+      const donorId = d.donorId || d.donor_id;
+      if (!donorId) {
+        excluded.incomplete += 1;
+        continue;
+      }
+      const donorBlood = (d.bloodType || d.bloodGroup || d.blood_group || "").trim().toUpperCase();
+      if (!donorBlood || !ABO_COMPATIBILITY_TABLE[donorBlood]) {
+        excluded.incomplete += 1;
+        continue;
+      }
+      const donorCoords = resolveMatchCoordinates(
+        d.city,
+        d.latitude !== undefined ? Number(d.latitude) : d.lat !== undefined ? Number(d.lat) : undefined,
+        d.longitude !== undefined ? Number(d.longitude) : d.lon !== undefined ? Number(d.lon) : undefined
+      );
+      if (!donorCoords) {
+        excluded.incomplete += 1;
+        continue;
+      }
+
+      // 0. Hard Filter: Donor Opt-Out & Explicit Consent Status
       const donorPhone = d.phone || d.mobile || d.phoneNumber || "";
       const isOptedOut = await this.store.isDonorOptedOut(donorId, donorPhone);
-      if (isOptedOut) continue;
+      if (isOptedOut) {
+        excluded.opted_out += 1;
+        continue;
+      }
+      if (d.consentNotify !== true) {
+        excluded.consent_blocked += 1;
+        continue;
+      }
 
-      // 1. Hard Filter: Major ABO Compatibility
+      // 1. Hard Filter: Major ABO & RhD Compatibility
       const compatibleBloods = ABO_COMPATIBILITY_TABLE[donorBlood] || [];
       const isAboCompatible = compatibleBloods.includes(patientBlood);
-      if (!isAboCompatible) continue;
+      if (!isAboCompatible) {
+        excluded.abo_fail += 1;
+        continue;
+      }
 
-      // 2. Hard Filter: Medical Eligibility (self-reported conditions)
+      // 2. Hard Filter: Medical Eligibility (self-reported conditions & persisted deferral)
       const conditionStatus = d.hasConditions ?? d.has_conditions;
-      if (!(conditionStatus === "no" || conditionStatus === false)) continue;
+      if (!(conditionStatus === "no" || conditionStatus === false)) {
+        excluded.conditions += 1;
+        continue;
+      }
       const persistedEligibility = d.eligibilityStatus ?? d.eligibility_status;
-      if (typeof persistedEligibility === "string" && persistedEligibility.trim().toLowerCase() === "not eligible") continue;
+      if (typeof persistedEligibility === "string" && persistedEligibility.trim().toLowerCase() === "not eligible") {
+        excluded.conditions += 1;
+        continue;
+      }
 
       // 3. Proximity Distance
       const dist = haversineDistance(pCoords.lat, pCoords.lon, donorCoords.lat, donorCoords.lon);
-      if (dist > maxDistanceKm) continue;
+      if (dist > maxDistanceKm) {
+        excluded.distance += 1;
+        continue;
+      }
 
       // 4. Activity Interval (90-day minimum for whole blood)
       const lastDonationValue = d.lastDonated || d.last_donation_date || d.last_donated;
-      if (!lastDonationValue) continue;
+      if (!lastDonationValue) {
+        excluded.inactive += 1;
+        continue;
+      }
       const lastDate = new Date(lastDonationValue);
-      if (!Number.isFinite(lastDate.getTime()) || lastDate.getTime() > refDate.getTime()) continue;
+      if (!Number.isFinite(lastDate.getTime()) || lastDate.getTime() > refDate.getTime()) {
+        excluded.inactive += 1;
+        continue;
+      }
       const daysSinceLast = Math.floor((refDate.getTime() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
       const activityStatus = daysSinceLast >= 90 ? "ACTIVE" : "INACTIVE";
-      if (activityStatus === "INACTIVE") continue;
+      if (activityStatus === "INACTIVE") {
+        excluded.inactive += 1;
+        continue;
+      }
 
       // 5. Hard Filter: Minor Antigen Matching (Alloimmunization Risk)
+      // Established schema stores negative/positive antigen markers in extendedAntigens (e.g. ["K-", "C+", "E-"]).
+      // Missing, null, empty, malformed, or ambiguous phenotype data fails closed when antibodies are recorded.
       let isAntigenCompatible = true;
       let alloimmunizationRisk: "LOW" | "MODERATE" | "HIGH" = "LOW";
       const extendedAntigens = d.extendedAntigens ?? d.extended_antigens;
 
-      if (antibodyHistory.length > 0) {
-        if (!Array.isArray(extendedAntigens)) continue;
-        const conflicts = antibodyHistory.filter((ab) => extendedAntigens.includes(ab));
-        if (conflicts.length > 0) {
+      if (resolvedAntibodyRules.length > 0) {
+        if (!Array.isArray(extendedAntigens) || extendedAntigens.length === 0) {
+          excluded.antigen_fail += 1;
+          continue;
+        }
+        const normalizedAntigens = extendedAntigens
+          .map((item: unknown) => (typeof item === "string" ? item.trim() : ""))
+          .filter(Boolean);
+        if (normalizedAntigens.length !== extendedAntigens.length) {
+          excluded.antigen_fail += 1;
+          continue;
+        }
+
+        const antigenSet = new Set(normalizedAntigens);
+        const antigenLowerSet = new Set(normalizedAntigens.map((a) => a.toLowerCase()));
+
+        let hasAntigenFailure = false;
+        for (const rule of resolvedAntibodyRules) {
+          const hasConflict =
+            rule.forbiddenExact.some((f) => antigenSet.has(f)) ||
+            rule.forbiddenLower.some((f) => antigenLowerSet.has(f));
+
+          const hasVerifiedNegative = antigenSet.has(rule.requiredNegative);
+
+          // Reject if positive/conflicting, missing verified negative, or ambiguous (both negative and positive)
+          if (hasConflict || !hasVerifiedNegative) {
+            hasAntigenFailure = true;
+            break;
+          }
+        }
+
+        if (hasAntigenFailure) {
           isAntigenCompatible = false;
           alloimmunizationRisk = "HIGH";
-          continue; // Hard clinical filter: never pass incompatible donors to ML or candidate list
-        } else if (antibodyHistory.includes("Kell") && !extendedAntigens.includes("K-")) {
-          alloimmunizationRisk = "MODERATE";
+          excluded.antigen_fail += 1;
+          continue; // Hard clinical filter: never pass incompatible or unverified donors
         }
       }
 
@@ -358,6 +524,38 @@ export class CoordinationEngine {
         }
       });
     }
+
+    return { patientCoords: pCoords, eligibleEntries, excluded };
+  }
+
+  /**
+   * STAGE 3 & 4: Matching Engine Invocation & Candidate Generation
+   * Applies deterministic ABO compatibility, 90-day activity, antibody conflict detection, and proximity ranking.
+   */
+  async generateMatches(
+    requestId: string,
+    actor: ActorContext,
+    options: { maxCandidates?: number; maxDistanceKm?: number } = {}
+  ): Promise<BloodRequestRecord> {
+    const request = await this.store.getRequest(requestId);
+    if (!request) {
+      throw new Error(`Blood request '${requestId}' not found`);
+    }
+
+    this.validateTransition(request.status, "MATCHING");
+    await this.recordAuditEvent(request, "MATCHING", "MATCHING_STARTED", actor);
+
+    const donors = await this.store.getDonors();
+    const maxCandidates = options.maxCandidates || 5;
+    const { eligibleEntries } = await this.evaluateClinicalCandidates(donors, {
+      patientBlood: request.input.bloodGroup,
+      patientCity: request.input.city,
+      patientLatitude: request.input.latitude,
+      patientLongitude: request.input.longitude,
+      antibodyHistory: request.input.antibodyHistory || [],
+      antibodyHistoryStatus: request.input.antibodyHistoryStatus,
+      maxDistanceKm: options.maxDistanceKm || 100,
+    });
 
     // 7. Assistive ML Ranking (invoked ONLY after all clinical hard filters pass).
     // Formula: finalScore = Math.round(clinicalScore + (mlDonorStatusScore * ML_RANKING_WEIGHT))
