@@ -21,6 +21,7 @@ export interface NotificationResult {
   error?: string;
   timestamp: string;
   retryable?: boolean;
+  ambiguous?: boolean;
 }
 
 export interface INotificationProvider {

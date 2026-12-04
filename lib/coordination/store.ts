@@ -10,6 +10,20 @@ import fs from "fs";
 import path from "path";
 import type { BloodRequestRecord, AuditEvent, RequestStatus, DonorOptOutRecord } from "./types.ts";
 
+export type IdempotencyClaimState =
+  | "IN_PROGRESS"
+  | "COMPLETED"
+  | "FAILED_RETRYABLE"
+  | "FAILED_FINAL"
+  | "AMBIGUOUS";
+
+export interface IdempotencyClaimResult {
+  status: "CLAIMED" | "ALREADY_COMPLETED" | "IN_PROGRESS" | "AMBIGUOUS" | "ALREADY_FAILED";
+  ownerId?: string;
+  leaseExpiresAt?: number;
+  record?: any;
+}
+
 export class CoordinationPersistenceUnavailableError extends Error {
   constructor(message = "Persistent coordination storage is unavailable.") {
     super(message);
@@ -30,6 +44,7 @@ export class CoordinationStore {
   private useMongo: boolean;
   private dbProvider?: () => Promise<any>;
   private indexPromise: Promise<void> | null = null;
+  private idempotencyIndexPromise: Promise<void> | null = null;
 
   constructor(options: { dataDir?: string; useMongo?: boolean; dbProvider?: () => Promise<any> } = {}) {
     if ((options.dataDir || options.useMongo === false || options.dbProvider) && !process.env.NODE_TEST_CONTEXT) {
@@ -108,6 +123,27 @@ export class CoordinationStore {
     return this.useMongo;
   }
 
+  private async ensureIdempotencyUniqueIndex(db: any): Promise<void> {
+    if (this.idempotencyIndexPromise) return this.idempotencyIndexPromise;
+    this.idempotencyIndexPromise = (async () => {
+      const idempCol = db.collection("coordination_idempotency");
+      if (typeof idempCol?.createIndex !== "function") {
+        throw new CoordinationPersistenceUnavailableError(
+          "Unique index on coordination_idempotency cannot be verified: createIndex is unavailable."
+        );
+      }
+      await idempCol.createIndex({ key: 1 }, { unique: true });
+      await idempCol.createIndex({ createdAt: 1 }, { expireAfterSeconds: 86400 * 7 }).catch(() => {});
+    })().catch((err) => {
+      this.idempotencyIndexPromise = null;
+      if (err instanceof CoordinationPersistenceUnavailableError) throw err;
+      throw new CoordinationPersistenceUnavailableError(
+        "Unable to establish required unique index on coordination_idempotency."
+      );
+    });
+    return this.idempotencyIndexPromise;
+  }
+
   private async ensureIndexes(db: any): Promise<void> {
     if (this.indexPromise) return this.indexPromise;
     this.indexPromise = (async () => {
@@ -121,11 +157,6 @@ export class CoordinationStore {
         if (typeof dedupCol.createIndex === "function") {
           await dedupCol.createIndex({ providerMessageId: 1 }, { unique: true }).catch(() => {});
           await dedupCol.createIndex({ createdAt: 1 }, { expireAfterSeconds: 86400 }).catch(() => {});
-        }
-        const idempCol = db.collection("coordination_idempotency");
-        if (typeof idempCol.createIndex === "function") {
-          await idempCol.createIndex({ key: 1 }, { unique: true }).catch(() => {});
-          await idempCol.createIndex({ createdAt: 1 }, { expireAfterSeconds: 86400 * 7 }).catch(() => {});
         }
       } catch {}
     })();
@@ -495,32 +526,385 @@ export class CoordinationStore {
     }
   }
 
+  private inferIdempotencyState(record: any): IdempotencyClaimState {
+    const status = record?.deliveryStatus;
+    if (status === "AMBIGUOUS") return "AMBIGUOUS";
+    if (status === "IN_PROGRESS") return "IN_PROGRESS";
+    if (status === "FAILED") return record?.retryable === true ? "FAILED_RETRYABLE" : "FAILED_FINAL";
+    return "COMPLETED";
+  }
+
+  private isDuplicateKeyError(err: any): boolean {
+    return err?.code === 11000 || /E11000|duplicate key/i.test(String(err?.message || ""));
+  }
+
+  private buildAmbiguousExpiredRecord(key: string, existing: any, now: number): any {
+    const base = existing?.data || existing?.metadata || {};
+    return {
+      ...base,
+      idempotencyKey: key,
+      deliveryStatus: "AMBIGUOUS",
+      expiredAt: new Date(now).toISOString(),
+      previousOwnerId: existing?.ownerId,
+      error:
+        base?.error ||
+        "Previous in-progress claim expired; external delivery outcome is ambiguous and requires manual reconciliation.",
+    };
+  }
+
   /**
-   * Saves an idempotency key and associated metadata or result persistently.
+   * Atomically claims an idempotency key in MongoDB (or in-memory test store) before provider submission.
+   * Requires unique index on { key: 1 } and atomic findOneAndUpdate in MongoDB mode.
+   * Expired IN_PROGRESS claims are never automatically reclaimed for re-send; they transition to AMBIGUOUS.
    */
-  async saveIdempotencyKey(key: string, record?: any): Promise<void> {
-    if (!key) return;
-    const data = record || { deliveryStatus: "DELIVERED" };
+  async claimIdempotencyKey(
+    key: string,
+    ownerId: string,
+    leaseMs: number = 30000,
+    metadata?: Record<string, any>
+  ): Promise<IdempotencyClaimResult> {
+    if (!key) {
+      throw new Error("Idempotency key is required.");
+    }
+    const now = Date.now();
+    const leaseExpiresAt = now + leaseMs;
+    const serializedMeta = metadata ? JSON.parse(JSON.stringify(metadata)) : undefined;
+
     if (!this.useMongo) {
-      this.memoryIdempotency.set(key, data);
+      const existing = this.memoryIdempotency.get(key);
+      if (existing) {
+        const state: IdempotencyClaimState = existing.state || this.inferIdempotencyState(existing.data || existing);
+        if (state === "COMPLETED") {
+          return { status: "ALREADY_COMPLETED", record: existing.data || existing };
+        }
+        if (state === "AMBIGUOUS") {
+          return { status: "AMBIGUOUS", record: existing.data || existing };
+        }
+        if (state === "FAILED_FINAL") {
+          return { status: "ALREADY_FAILED", record: existing.data || existing };
+        }
+        if (state === "IN_PROGRESS") {
+          if (typeof existing.leaseExpiresAt === "number" && existing.leaseExpiresAt > now) {
+            return {
+              status: "IN_PROGRESS",
+              ownerId: existing.ownerId,
+              leaseExpiresAt: existing.leaseExpiresAt,
+            };
+          }
+          // Expired IN_PROGRESS claim -> transition to AMBIGUOUS, never auto-resubmit
+          const ambiguousRecord = this.buildAmbiguousExpiredRecord(key, existing, now);
+          this.memoryIdempotency.set(key, {
+            key,
+            state: "AMBIGUOUS" as IdempotencyClaimState,
+            ownerId: existing.ownerId,
+            metadata: existing.metadata,
+            data: ambiguousRecord,
+            updatedAt: now,
+          });
+          return { status: "AMBIGUOUS", record: ambiguousRecord };
+        }
+      }
+
+      this.memoryIdempotency.set(key, {
+        key,
+        state: "IN_PROGRESS" as IdempotencyClaimState,
+        ownerId,
+        leaseExpiresAt,
+        metadata: serializedMeta,
+        updatedAt: now,
+      });
+      return { status: "CLAIMED", ownerId, leaseExpiresAt };
+    }
+
+    const db = await this.getMongoDb();
+    if (db?.isInMemory && process.env.NODE_TEST_CONTEXT) {
+      // Ephemeral test-only DB fallback (rejected outside NODE_TEST_CONTEXT)
+      const existing = this.memoryIdempotency.get(key);
+      if (existing) {
+        const state: IdempotencyClaimState = existing.state || this.inferIdempotencyState(existing.data || existing);
+        if (state === "COMPLETED") return { status: "ALREADY_COMPLETED", record: existing.data || existing };
+        if (state === "AMBIGUOUS") return { status: "AMBIGUOUS", record: existing.data || existing };
+        if (state === "FAILED_FINAL") return { status: "ALREADY_FAILED", record: existing.data || existing };
+        if (state === "IN_PROGRESS") {
+          if (typeof existing.leaseExpiresAt === "number" && existing.leaseExpiresAt > now) {
+            return { status: "IN_PROGRESS", ownerId: existing.ownerId, leaseExpiresAt: existing.leaseExpiresAt };
+          }
+          const ambiguousRecord = this.buildAmbiguousExpiredRecord(key, existing, now);
+          this.memoryIdempotency.set(key, {
+            key,
+            state: "AMBIGUOUS" as IdempotencyClaimState,
+            ownerId: existing.ownerId,
+            metadata: existing.metadata,
+            data: ambiguousRecord,
+            updatedAt: now,
+          });
+          return { status: "AMBIGUOUS", record: ambiguousRecord };
+        }
+      }
+      this.memoryIdempotency.set(key, {
+        key,
+        state: "IN_PROGRESS" as IdempotencyClaimState,
+        ownerId,
+        leaseExpiresAt,
+        metadata: serializedMeta,
+        updatedAt: now,
+      });
+      return { status: "CLAIMED", ownerId, leaseExpiresAt };
+    }
+
+    await this.ensureIdempotencyUniqueIndex(db);
+    const col = db.collection("coordination_idempotency");
+
+    if (typeof col.findOneAndUpdate !== "function") {
+      throw new CoordinationPersistenceUnavailableError(
+        "Atomic idempotency claim requires MongoDB findOneAndUpdate support."
+      );
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const claimed = await col.findOneAndUpdate(
+          {
+            key,
+            state: "FAILED_RETRYABLE",
+          },
+          {
+            $set: {
+              key,
+              ownerId,
+              state: "IN_PROGRESS",
+              leaseExpiresAt,
+              ...(serializedMeta ? { metadata: serializedMeta } : {}),
+              updatedAt: now,
+              timestamp: now,
+            },
+            $setOnInsert: {
+              createdAt: new Date(now),
+            },
+          },
+          { upsert: true, returnDocument: "after" }
+        );
+        const doc = claimed?.value !== undefined ? claimed.value : claimed;
+        if (doc && doc.ownerId === ownerId && doc.state === "IN_PROGRESS") {
+          return { status: "CLAIMED", ownerId, leaseExpiresAt };
+        }
+      } catch (err: any) {
+        if (!this.isDuplicateKeyError(err)) {
+          throw new CoordinationPersistenceUnavailableError("Unable to claim idempotency key.");
+        }
+      }
+
+      let existing: any;
+      try {
+        existing = await col.findOne({ key });
+      } catch {
+        throw new CoordinationPersistenceUnavailableError("Unable to read idempotency key during claim.");
+      }
+
+      if (!existing) {
+        continue;
+      }
+
+      const state: IdempotencyClaimState = existing.state || this.inferIdempotencyState(existing.data);
+      if (state === "COMPLETED") {
+        return { status: "ALREADY_COMPLETED", record: existing.data };
+      }
+      if (state === "AMBIGUOUS") {
+        return { status: "AMBIGUOUS", record: existing.data };
+      }
+      if (state === "FAILED_FINAL") {
+        return { status: "ALREADY_FAILED", record: existing.data };
+      }
+      if (state === "IN_PROGRESS") {
+        if (typeof existing.leaseExpiresAt === "number" && existing.leaseExpiresAt > now) {
+          return { status: "IN_PROGRESS", ownerId: existing.ownerId, leaseExpiresAt: existing.leaseExpiresAt };
+        }
+        // Expired IN_PROGRESS claim -> atomically transition to AMBIGUOUS; never auto-resubmit
+        const ambiguousRecord = this.buildAmbiguousExpiredRecord(key, existing, now);
+        try {
+          const updated = await col.findOneAndUpdate(
+            { key, state: "IN_PROGRESS", leaseExpiresAt: { $lte: now } },
+            {
+              $set: {
+                state: "AMBIGUOUS",
+                data: ambiguousRecord,
+                updatedAt: now,
+                timestamp: now,
+              },
+              $unset: { leaseExpiresAt: "" },
+            },
+            { returnDocument: "after" }
+          );
+          const updatedDoc = updated?.value !== undefined ? updated.value : updated;
+          if (updatedDoc?.data) {
+            return { status: "AMBIGUOUS", record: updatedDoc.data };
+          }
+          // If another worker finalized or transitioned it concurrently, re-read on next loop iteration
+        } catch {
+          throw new CoordinationPersistenceUnavailableError("Unable to transition expired idempotency claim.");
+        }
+      }
+    }
+
+    try {
+      const existing = await col.findOne({ key });
+      const state: IdempotencyClaimState = existing?.state || this.inferIdempotencyState(existing?.data);
+      if (state === "COMPLETED") return { status: "ALREADY_COMPLETED", record: existing.data };
+      if (state === "AMBIGUOUS") return { status: "AMBIGUOUS", record: existing.data };
+      if (state === "FAILED_FINAL") return { status: "ALREADY_FAILED", record: existing.data };
+      return { status: "IN_PROGRESS", ownerId: existing?.ownerId, leaseExpiresAt: existing?.leaseExpiresAt };
+    } catch {
+      throw new CoordinationPersistenceUnavailableError("Unable to verify idempotency key after contention.");
+    }
+  }
+
+  /**
+   * Finalizes an owned idempotency claim with its outcome state and serialized record.
+   * Throws CoordinationPersistenceUnavailableError if ownership was lost (matchedCount !== 1).
+   */
+  async completeIdempotencyClaim(
+    key: string,
+    ownerId: string,
+    state: IdempotencyClaimState,
+    record: any
+  ): Promise<void> {
+    if (!key) return;
+    const now = Date.now();
+    const serialized = JSON.parse(JSON.stringify(record));
+
+    if (!this.useMongo) {
+      const existing = this.memoryIdempotency.get(key);
+      if (!existing || existing.state !== "IN_PROGRESS" || existing.ownerId !== ownerId) {
+        throw new CoordinationPersistenceUnavailableError(
+          "Idempotency claim ownership lost; cannot finalize operation."
+        );
+      }
+      this.memoryIdempotency.set(key, {
+        key,
+        state,
+        ownerId,
+        metadata: existing.metadata,
+        data: serialized,
+        updatedAt: now,
+      });
       return;
     }
 
     try {
       const db = await this.getMongoDb();
+      if (db?.isInMemory && process.env.NODE_TEST_CONTEXT) {
+        const existing = this.memoryIdempotency.get(key);
+        if (!existing || existing.state !== "IN_PROGRESS" || existing.ownerId !== ownerId) {
+          throw new CoordinationPersistenceUnavailableError(
+            "Idempotency claim ownership lost; cannot finalize operation."
+          );
+        }
+        this.memoryIdempotency.set(key, {
+          key,
+          state,
+          ownerId,
+          metadata: existing.metadata,
+          data: serialized,
+          updatedAt: now,
+        });
+        return;
+      }
+      const result = await db.collection("coordination_idempotency").updateOne(
+        { key, ownerId, state: "IN_PROGRESS" },
+        {
+          $set: {
+            state,
+            data: serialized,
+            updatedAt: now,
+            timestamp: now,
+          },
+          $unset: { leaseExpiresAt: "" },
+        }
+      );
+      this.assertAcknowledged(result);
+      if (result?.matchedCount !== 1) {
+        throw new CoordinationPersistenceUnavailableError(
+          "Idempotency claim ownership lost; cannot finalize operation."
+        );
+      }
+    } catch (err) {
+      if (err instanceof CoordinationPersistenceUnavailableError) throw err;
+      throw new CoordinationPersistenceUnavailableError("Unable to finalize idempotency claim.");
+    }
+  }
+
+  /**
+   * Saves an idempotency key and associated metadata or result persistently.
+   * Protected against overwriting active (IN_PROGRESS) or terminal (COMPLETED, AMBIGUOUS, FAILED_FINAL) records.
+   */
+  async saveIdempotencyKey(key: string, record?: any): Promise<void> {
+    if (!key) return;
+    const data = record || { deliveryStatus: "DELIVERED" };
+    const state = this.inferIdempotencyState(data);
+    const isProtectedExisting = (existing: any): boolean => {
+      if (!existing) return false;
+      const existingState = existing.state || this.inferIdempotencyState(existing.data || existing);
+      return (
+        existingState === "IN_PROGRESS" ||
+        existingState === "COMPLETED" ||
+        existingState === "AMBIGUOUS" ||
+        existingState === "FAILED_FINAL"
+      );
+    };
+
+    if (!this.useMongo) {
+      const existing = this.memoryIdempotency.get(key);
+      if (isProtectedExisting(existing)) {
+        return;
+      }
+      this.memoryIdempotency.set(key, { key, state, data, updatedAt: Date.now() });
+      return;
+    }
+
+    try {
+      const db = await this.getMongoDb();
+      if (db?.isInMemory && process.env.NODE_TEST_CONTEXT) {
+        const existing = this.memoryIdempotency.get(key);
+        if (isProtectedExisting(existing)) {
+          return;
+        }
+        this.memoryIdempotency.set(key, { key, state, data, updatedAt: Date.now() });
+        return;
+      }
+
+      const col = db.collection("coordination_idempotency");
       const doc = {
         key,
+        state,
         data: JSON.parse(JSON.stringify(data)),
         createdAt: new Date(),
+        updatedAt: Date.now(),
         timestamp: Date.now()
       };
-      const result = await db.collection("coordination_idempotency").updateOne(
+
+      if (typeof col.findOneAndUpdate === "function") {
+        await this.ensureIdempotencyUniqueIndex(db);
+        const result = await col.updateOne(
+          { key },
+          { $setOnInsert: doc },
+          { upsert: true }
+        );
+        this.assertAcknowledged(result);
+        return;
+      }
+
+      const existing = await col.findOne({ key });
+      if (isProtectedExisting(existing)) {
+        return;
+      }
+      const result = await col.updateOne(
         { key },
         { $set: doc },
         { upsert: true }
       );
       this.assertAcknowledged(result);
-    } catch {
+    } catch (err) {
+      if (err instanceof CoordinationPersistenceUnavailableError) throw err;
       throw new CoordinationPersistenceUnavailableError("Unable to persist idempotency key.");
     }
   }
@@ -531,7 +915,9 @@ export class CoordinationStore {
   async getIdempotencyKey(key: string): Promise<any | null> {
     if (!key) return null;
     if (!this.useMongo) {
-      return this.memoryIdempotency.get(key) || null;
+      const entry = this.memoryIdempotency.get(key);
+      if (!entry) return null;
+      return entry.data !== undefined ? entry.data : entry;
     }
 
     try {

@@ -31,9 +31,11 @@ export type NotificationChannel = "SMS" | "WHATSAPP" | "EMAIL";
 
 export type NotificationDeliveryStatus =
   | "PENDING"
+  | "IN_PROGRESS"
   | "SENT"
   | "DELIVERED"
   | "FAILED"
+  | "AMBIGUOUS"
   | "RETRYING";
 
 export type UrgencyLevel = "ROUTINE" | "URGENT" | "CRITICAL";
@@ -99,7 +101,7 @@ export interface NotificationRecord {
   donorId: string;
   channel: NotificationChannel;
   destinationMasked: string; // e.g. "+91 98*** **321" (never raw PII)
-  messageBody: string;
+  messageBody?: string;
   deliveryStatus: NotificationDeliveryStatus;
   sentAt: string;
   deliveredAt?: string;
