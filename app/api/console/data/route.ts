@@ -1,6 +1,123 @@
-import { NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
-import { authorizeCoordinator } from "@/lib/auth";
+import { authorizeCoordinator } from "../../../../lib/auth.ts";
+import { getPersistentDb } from "../../../../lib/mongodb.ts";
+import { getCoordinationEngine } from "../../../../lib/coordination/engine.ts";
+
+function extractNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function resolveScope(record: any): { orgId: string | null; siteId: string | null } {
+  return {
+    orgId: extractNonEmptyString(record?.organizationId) || extractNonEmptyString(record?.orgId),
+    siteId: extractNonEmptyString(record?.siteId),
+  };
+}
+
+function isCoordinatorScopeAuthorized(
+  coordinator: { orgId: string | null; siteId: string | null },
+  record: { orgId: string | null; siteId: string | null }
+): boolean {
+  if (!coordinator.orgId && !coordinator.siteId) return false;
+  if (!record.orgId && !record.siteId) return false;
+
+  if (coordinator.orgId && coordinator.siteId) {
+    return record.orgId === coordinator.orgId && record.siteId === coordinator.siteId;
+  }
+
+  if (coordinator.siteId) {
+    return record.siteId === coordinator.siteId;
+  }
+
+  if (coordinator.orgId) {
+    return record.orgId === coordinator.orgId;
+  }
+
+  return false;
+}
+
+const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
+
+function isAbsentDonationDate(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return true;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed === "" || trimmed.toLowerCase() === "never";
+  }
+  return false;
+}
+
+function parseDonationTimestamp(raw: unknown): number | null {
+  if (raw instanceof Date) {
+    const ts = raw.getTime();
+    return Number.isFinite(ts) ? ts : null;
+  }
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // 1. Strict YYYY-MM-DD with calendar validation
+  const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (ymdMatch) {
+    const year = Number(ymdMatch[1]);
+    const month = Number(ymdMatch[2]);
+    const day = Number(ymdMatch[3]);
+    const parsed = new Date(Date.UTC(year, month - 1, day));
+    if (
+      parsed.getUTCFullYear() !== year ||
+      parsed.getUTCMonth() !== month - 1 ||
+      parsed.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return parsed.getTime();
+  }
+
+  // 2. Strict ISO 8601 timestamp (YYYY-MM-DDTHH:mm(:ss(.sss))?(Z|±HH:mm))
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/.exec(trimmed);
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    const hour = Number(isoMatch[4]);
+    const minute = Number(isoMatch[5]);
+    const second = isoMatch[6] !== undefined ? Number(isoMatch[6]) : 0;
+
+    const cal = new Date(Date.UTC(year, month - 1, day));
+    if (
+      cal.getUTCFullYear() !== year ||
+      cal.getUTCMonth() !== month - 1 ||
+      cal.getUTCDate() !== day ||
+      hour > 23 ||
+      minute > 59 ||
+      second > 59
+    ) {
+      return null;
+    }
+    const ts = Date.parse(trimmed);
+    return Number.isFinite(ts) ? ts : null;
+  }
+
+  return null;
+}
+
+function isDonorEligible(d: any, nowMs: number = Date.now()): boolean {
+  if (d?.hasConditions === "yes") return false;
+  if (d?.conditions !== undefined && d?.conditions !== null && d?.conditions !== "") return false;
+
+  const lastDonated = d?.lastDonated ?? d?.lastDonation;
+  if (isAbsentDonationDate(lastDonated)) {
+    return true;
+  }
+
+  const ts = parseDonationTimestamp(lastDonated);
+  if (ts === null || ts > nowMs) {
+    return false;
+  }
+
+  return nowMs - ts >= NINETY_DAYS_MS;
+}
 
 export async function GET(request: Request) {
   const auth = await authorizeCoordinator(request);
@@ -9,185 +126,196 @@ export async function GET(request: Request) {
   }
 
   try {
-    const { db } = await connectToDatabase();
+    const db = await getPersistentDb();
 
-    // 1. Get total donors count via fast count query instead of downloading all documents
-    const totalDonorsCount = await db.collection("donors").countDocuments({});
-
-    // 2. Fetch Patients
-    let patients = (await db.collection("patients").find({}).toArray()) as any[];
-
-    // 3. Fetch Blood Requests / SLA Requests
-    let bloodRequests = (await db.collection("blood_requests").find({}).toArray()) as any[];
-    if (bloodRequests.length === 0) {
-      // Seed default active requests matching SLA page
-      const defaultRequests = [
-        {
-          requestId: "REQ-9872",
-          patientName: "Ananya R.",
-          bloodType: "B+",
-          hospitalName: "KEM Hospital",
-          city: "Mumbai",
-          diagnosis: "Thalassemia Major",
-          urgency: "Critical",
-          status: "escalated",
-          slaBreach: true,
-          targetPhone: "+919999999999",
-          createdAt: new Date(Date.now() - 14 * 60 * 60 * 1000).toISOString(), // 14 hours ago
-          escalatedAt: new Date(Date.now() - 12 * 60 * 60 * 1000).toISOString(),
-          donorId: "donor-2",
-          donorName: "Suresh K."
-        },
-        {
-          requestId: "REQ-9871",
-          patientName: "Karan M.",
-          bloodType: "O-",
-          hospitalName: "AIIMS Delhi",
-          city: "Delhi",
-          diagnosis: "Sickle Cell Anemia",
-          urgency: "High",
-          status: "pending",
-          slaBreach: false,
-          targetPhone: "+915555555555",
-          createdAt: new Date(Date.now() - 12 * 60 * 1000).toISOString(), // 12 mins ago
-          donorId: "donor-5",
-          donorName: "Vikram Shah"
-        },
-        {
-          requestId: "REQ-9869",
-          patientName: "Priya S.",
-          bloodType: "A+",
-          hospitalName: "Manipal Hospital",
-          city: "Bengaluru",
-          diagnosis: "Thalassemia Major",
-          urgency: "Standard",
-          status: "completed",
-          slaBreach: false,
-          targetPhone: "+917777777777",
-          createdAt: new Date(Date.now() - 47 * 60 * 1000).toISOString(), // 47 mins ago
-          completedAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
-          donorId: "donor-3",
-          donorName: "Rahul V."
-        }
-      ];
-      await db.collection("blood_requests").insertMany(defaultRequests);
-      bloodRequests = (await db.collection("blood_requests").find({}).toArray()) as any[];
+    // 1. Fail-closed coordinator identity binding & organization/site scope verification
+    const authUserId = extractNonEmptyString(auth.user.userId);
+    if (!authUserId) {
+      return Response.json(
+        { success: false, error: "Forbidden: verifiable coordinator identity is required." },
+        { status: 403 }
+      );
     }
 
-    // Resilient mapping of blood requests names
-    const mappedRequests = bloodRequests.map((r: any) => {
-      let patientName = r.patientName || "";
+    const coordinatorMatches = await db
+      .collection("coordinators")
+      .find({ coordinatorId: authUserId })
+      .toArray();
+    const matchingCoordinators = coordinatorMatches.filter(
+      (doc: any) => doc?.coordinatorId === authUserId
+    );
+    if (matchingCoordinators.length !== 1) {
+      return Response.json(
+        { success: false, error: "Forbidden: unique verifiable coordinator record is required." },
+        { status: 403 }
+      );
+    }
+    const coordinatorDoc = matchingCoordinators[0];
+
+    if (coordinatorDoc?.role && coordinatorDoc.role !== "coordinator") {
+      return Response.json(
+        { success: false, error: "Forbidden: invalid coordinator role binding." },
+        { status: 403 }
+      );
+    }
+
+    const sessionEmail = extractNonEmptyString(auth.user.email)?.toLowerCase() || null;
+    const docEmail = extractNonEmptyString(coordinatorDoc?.email)?.toLowerCase() || null;
+    if ((sessionEmail || docEmail) && sessionEmail !== docEmail) {
+      return Response.json(
+        { success: false, error: "Forbidden: coordinator session email does not match coordinator record." },
+        { status: 403 }
+      );
+    }
+
+    const coordinatorScope = resolveScope(coordinatorDoc);
+    if (!coordinatorScope.orgId && !coordinatorScope.siteId) {
+      return Response.json(
+        {
+          success: false,
+          error: "Forbidden: verifiable organization/site scope is required for console access.",
+        },
+        { status: 403 }
+      );
+    }
+
+    // 2. Retrieve blood requests from canonical CoordinationStore (no hardcoded seeding)
+    const store = getCoordinationEngine().getStore();
+    const rawRequests = await store.listRequests();
+    const scopedRequests = rawRequests.filter((r: any) =>
+      isCoordinatorScopeAuthorized(coordinatorScope, resolveScope({ ...r?.input, ...r }))
+    );
+
+    const mappedRequests = scopedRequests.map((r: any) => {
+      const input = r.input || {};
+      let patientName = input.patientName || r.patientName || "";
       if (!patientName && (r.firstName || r.lastName)) {
         patientName = `${r.firstName || ""} ${r.lastName || ""}`.trim();
       }
       if (!patientName) patientName = "Anonymous Patient";
 
       return {
-        ...r,
-        patientName
+        requestId: r.requestId,
+        patientId: input.patientId || r.patientId || undefined,
+        patientName,
+        bloodType: input.bloodGroup || r.bloodType || r.bloodGroup || "",
+        hospitalName: input.hospital || r.hospitalName || "",
+        city: input.city || r.city || r.patientCity || "",
+        diagnosis: input.diagnosis || r.diagnosis || undefined,
+        urgency: input.urgency || r.urgency || "ROUTINE",
+        status: r.status || "CREATED",
+        slaBreach: Boolean(r.slaBreach),
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        completedAt: r.completedAt,
+        escalatedAt: r.escalatedAt,
+        auditHistory: Array.isArray(r.auditHistory) ? r.auditHistory : [],
       };
     });
 
-    // 4. Fetch Bridges
-    let bridges = (await db.collection("bridges").find({}).toArray()) as any[];
-    if (bridges.length === 0) {
-      const defaultBridges = [
-        { id: "BR-1", patient: "Arjun Sharma", bloodType: "B+", hospital: "KIMS Hospital", primaryDonor: "Ramesh R.", backupDonor: "Suresh K.", reliability: "97%", status: "solid" },
-        { id: "BR-2", patient: "Ananya R.", bloodType: "B+", hospital: "KEM Hospital", primaryDonor: "Awaiting match", backupDonor: "Awaiting match", reliability: "0%", status: "broken" },
-        { id: "BR-3", patient: "Karan M.", bloodType: "O-", hospital: "AIIMS Delhi", primaryDonor: "Vikram Shah", backupDonor: "Awaiting match", reliability: "64%", status: "vulnerable" },
-        { id: "BR-4", patient: "Priya S.", bloodType: "A+", hospital: "Manipal Hospital", primaryDonor: "Rahul V.", backupDonor: "Priya Patel", reliability: "88%", status: "solid" },
-      ];
-      await db.collection("bridges").insertMany(defaultBridges);
-      bridges = (await db.collection("bridges").find({}).toArray()) as any[];
-    }
+    // 3. Fetch persisted bridges and inactive_users scoped to coordinator (honest empty arrays, no seeding)
+    const allBridges = (await db.collection("bridges").find({}).toArray()) as any[];
+    const scopedBridges = allBridges
+      .filter((b: any) => isCoordinatorScopeAuthorized(coordinatorScope, resolveScope(b)))
+      .map(({ _id, ...rest }) => rest);
 
-    // 5. Fetch Inactive Users
-    let inactiveUsers = (await db.collection("inactive_users").find({}).toArray()) as any[];
-    if (inactiveUsers.length === 0) {
-      const defaultInactive = [
-        { name: "Rahul V.", role: "Donor", lastActive: "23 days ago", reason: "Deferred status, needs confirmation check" },
-        { name: "Karan M.", role: "Patient", lastActive: "14 days ago", reason: "SLA window warning alert" },
-        { name: "Amit Sen", role: "Donor", lastActive: "60 days ago", reason: "No response to latest match outreach" },
-      ];
-      await db.collection("inactive_users").insertMany(defaultInactive);
-      inactiveUsers = (await db.collection("inactive_users").find({}).toArray()) as any[];
-    }
+    const allInactive = (await db.collection("inactive_users").find({}).toArray()) as any[];
+    const scopedInactive = allInactive
+      .filter((u: any) => isCoordinatorScopeAuthorized(coordinatorScope, resolveScope(u)))
+      .map(({ _id, ...rest }) => rest);
 
-    // 6. Compute Stats Panel Data
-    const activeRequestsCount = mappedRequests.filter((r: any) => r.status === "pending").length;
-    const criticalRequestsCount = mappedRequests.filter((r: any) => r.status === "escalated" || r.urgency === "Critical" || r.urgency === "High").length;
+    // 4. Fetch persisted donors scoped to coordinator
+    const allDonors = (await db.collection("donors").find({}).toArray()) as any[];
+    const scopedDonors = allDonors.filter((d: any) =>
+      isCoordinatorScopeAuthorized(coordinatorScope, resolveScope(d))
+    );
+
+    // 5. Compute Stats strictly from persisted scoped records
+    const terminalStatuses = new Set([
+      "COMPLETED",
+      "CANCELLED",
+      "COORDINATOR_REJECTED",
+      "completed",
+      "fulfilled",
+      "cancelled",
+    ]);
+    const activeRequestsCount = mappedRequests.filter(
+      (r: any) => !terminalStatuses.has(String(r.status))
+    ).length;
+    const criticalRequestsCount = mappedRequests.filter((r: any) => {
+      const st = String(r.status).toUpperCase();
+      const urg = String(r.urgency).toUpperCase();
+      return st === "ESCALATED" || urg === "CRITICAL" || urg === "HIGH";
+    }).length;
+
     const stats = {
       activeMatchEvents: activeRequestsCount.toString(),
       criticalPatients: criticalRequestsCount.toString(),
-      activeDonorBridgePool: totalDonorsCount.toString(),
-      avgBridgeResponse: "92s"
+      activeDonorBridgePool: scopedDonors.length.toString(),
+      avgBridgeResponse: "—",
     };
 
-    // 7. Compute Step Function Executions
+    // 6. Compute Step Functions strictly from persisted scoped requests
     const stepFunctions = mappedRequests.slice(-4).map((r: any, idx: number) => {
+      const st = String(r.status).toUpperCase();
       let status = "RUNNING";
       let step = "Outreach WaitPeriod";
-      let duration = "2m 14s";
-      
-      if (r.status === "completed" || r.status === "fulfilled") {
+      let duration = "0m 0s";
+
+      if (st === "COMPLETED" || st === "ACCEPTED_FULFILLED" || st === "FULFILLED") {
         status = "SUCCEEDED";
         step = "EndFulfilled";
-      } else if (r.status === "escalated") {
+      } else if (st === "ESCALATED") {
         status = "ESCALATED";
         step = "EscalateOutreach";
+      } else if (st === "CANCELLED" || st === "COORDINATOR_REJECTED") {
+        status = "ABORTED";
+        step = "WorkflowClosed";
       }
 
       if (r.createdAt) {
-        const diffMs = Date.now() - new Date(r.createdAt).getTime();
+        const diffMs = Math.max(0, Date.now() - new Date(r.createdAt).getTime());
         const diffMins = Math.floor(diffMs / 60000);
         const diffSecs = Math.floor((diffMs % 60000) / 1000);
         duration = `${diffMins}m ${diffSecs}s`;
       }
 
       return {
-        id: `SF-${r.requestId ? r.requestId.substring(4) : 9870 + idx}`,
+        id: `SF-${r.requestId ? String(r.requestId).substring(4) : 9870 + idx}`,
         patient: r.patientName || "Emergency Request",
         status,
         duration,
-        step
+        step,
       };
     });
 
-    // 8. Compute Activity Stream
-    const logActivity = [
-      `[INFO] AWS Lambda warm-start complete in 42ms.`,
-      `[METRIC] ConsumedReadCapacityUnits: ${4.2 + (mappedRequests.length * 0.1)} units/sec (donors table)`,
-      `[WARN] Bedrock AccessDenied: Falling back to local model simulation.`
-    ];
-    mappedRequests.slice(-2).forEach((r: any) => {
-      if (r.targetPhone) {
-        logActivity.push(`[INFO] SMS outreach sent to ${r.targetPhone} via Amazon SNS.`);
-      }
-      if (r.status === "escalated") {
-        logActivity.push(`[WARN] SLA Breach detected for request ${r.requestId}. Escalating protocol...`);
+    // 7. Compute Activity Stream strictly from persisted audit history (no fabricated infra logs or raw PII)
+    const logActivity: string[] = [];
+    mappedRequests.slice(-5).forEach((r: any) => {
+      const events = Array.isArray(r.auditHistory) ? r.auditHistory : [];
+      events.slice(-2).forEach((ev: any) => {
+        logActivity.push(
+          `[${ev.timestamp || r.createdAt || ""}] ${ev.action || r.status} (${r.requestId})`
+        );
+      });
+      if (String(r.status).toUpperCase() === "ESCALATED") {
+        logActivity.push(`[WARN] SLA Breach detected for request ${r.requestId}.`);
       }
     });
 
-    // 9. Compute Demand Map Supply Balance
+    // 8. Compute Demand Map Supply Balance strictly from persisted scoped data (no hardcoded city counts)
     const cities = ["Mumbai", "Delhi", "Hyderabad", "Bengaluru", "Chennai"];
+    const demandCities = cities.map((city) => {
+      const cityLower = city.toLowerCase();
+      const cityDonorsCount = scopedDonors.filter(
+        (d: any) => typeof d?.city === "string" && d.city.trim().toLowerCase() === cityLower
+      ).length;
+      const cityRequestsCount = mappedRequests.filter(
+        (r: any) => typeof r?.city === "string" && r.city.trim().toLowerCase() === cityLower
+      ).length;
 
-    // Aggregate donor counts by city directly in MongoDB
-    const cityDonorsGroup = await db.collection("donors").aggregate([
-      { $match: { city: { $in: cities } } },
-      { $group: { _id: "$city", count: { $sum: 1 } } }
-    ]).toArray();
-
-    const cityDonorsCounts = cityDonorsGroup.reduce((acc: any, curr: any) => {
-      acc[curr._id] = curr.count;
-      return acc;
-    }, {});
-
-    const demandCities = cities.map(city => {
-      const cityDonorsCount = cityDonorsCounts[city] || 0;
-      const cityRequestsCount = mappedRequests.filter((r: any) => r.city?.toLowerCase() === city.toLowerCase() || r.patientCity?.toLowerCase() === city.toLowerCase()).length;
-      
-      let status: "Surplus" | "Balanced" | "Critical" = "Balanced";
-      let ratio = 80;
+      let status: "Surplus" | "Balanced" | "Critical" | "No Data" = "No Data";
+      let ratio = 0;
 
       if (cityDonorsCount > 0) {
         const val = (cityDonorsCount / (cityRequestsCount || 1)) * 10;
@@ -196,101 +324,87 @@ export async function GET(request: Request) {
           status = "Critical";
         } else if (ratio > 90) {
           status = "Surplus";
+        } else {
+          status = "Balanced";
         }
-      } else {
-        ratio = cityRequestsCount > 0 ? 10 : 50;
-        status = cityRequestsCount > 0 ? "Critical" : "Balanced";
+      } else if (cityRequestsCount > 0) {
+        ratio = 10;
+        status = "Critical";
       }
-
-      if (city === "Mumbai" && ratio === 50) { ratio = 85; status = "Balanced"; }
-      if (city === "Delhi" && ratio === 50) { ratio = 38; status = "Critical"; }
-      if (city === "Hyderabad" && ratio === 50) { ratio = 95; status = "Surplus"; }
-      if (city === "Bengaluru" && ratio === 50) { ratio = 72; status = "Balanced"; }
-      if (city === "Chennai" && ratio === 50) { ratio = 80; status = "Balanced"; }
 
       return {
         city,
-        requests: cityRequestsCount || (city === "Mumbai" ? 12 : city === "Delhi" ? 18 : city === "Hyderabad" ? 6 : city === "Bengaluru" ? 9 : 4),
-        donors: cityDonorsCount || (city === "Mumbai" ? 84 : city === "Delhi" ? 42 : city === "Hyderabad" ? 114 : city === "Bengaluru" ? 56 : 32),
+        requests: cityRequestsCount,
+        donors: cityDonorsCount,
         status,
-        ratio
+        ratio,
       };
     });
 
-    // 10. Fetch Eligible Donors directly from MongoDB with a limit of 25 (optimized payload)
-    const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-    const eligibleDonorsDb = await db.collection("donors").find({
-      hasConditions: { $ne: "yes" },
-      conditions: { $in: [null, ""] },
-      $or: [
-        { lastDonated: { $in: ["Never", "", null] } },
-        { lastDonated: { $lte: ninetyDaysAgo } }
-      ]
-    }).limit(25).toArray();
+    // 9. Eligible donors & preview list strictly from persisted scoped donors
+    const nowMs = Date.now();
 
-    const eligibleDonors = eligibleDonorsDb.map((d: any) => {
-      let daysReady = 180;
-      const lastDonatedVal = d.lastDonated || d.lastDonation;
-      if (lastDonatedVal && lastDonatedVal !== "Never" && lastDonatedVal !== "") {
-        const diffMs = Date.now() - new Date(lastDonatedVal).getTime();
-        daysReady = Math.floor(diffMs / (1000 * 60 * 60 * 24)) - 90;
-        if (daysReady < 0) daysReady = 0;
-      }
-      return {
-        name: d.name || `${d.firstName || ""} ${d.lastName || ""}`.trim() || "Eligible Donor",
-        bloodType: d.bloodType || d.bloodGroup || "O+",
-        city: d.city || "Hyderabad",
-        readiness: "100%",
-        daysReady
-      };
-    });
-
-    // Fetch a tiny sample of 10 donors as fallback preview metadata for the main call
-    const donorsSample = await db.collection("donors").find({}).limit(10).toArray();
-    const mappedDonors = donorsSample.map((d: any) => {
-      let calcStatus: "eligible" | "deferred" = "eligible";
-      if (d.hasConditions === "yes" || d.conditions) {
-        calcStatus = "deferred";
-      } else if (d.lastDonated && d.lastDonated !== "Never" && d.lastDonated !== "") {
-        const lastDate = new Date(d.lastDonated).getTime();
-        const diffMs = Date.now() - lastDate;
-        const ninetyDaysMs = 90 * 24 * 60 * 60 * 1000;
-        if (diffMs < ninetyDaysMs) {
-          calcStatus = "deferred";
+    const eligibleDonors = scopedDonors
+      .filter((d: any) => isDonorEligible(d, nowMs))
+      .slice(0, 25)
+      .map((d: any) => {
+        let daysReady = 180;
+        const lastDonatedVal = d.lastDonated ?? d.lastDonation;
+        if (!isAbsentDonationDate(lastDonatedVal)) {
+          const ts = parseDonationTimestamp(lastDonatedVal);
+          if (ts !== null) {
+            daysReady = Math.max(0, Math.floor((nowMs - ts - NINETY_DAYS_MS) / (1000 * 60 * 60 * 24)));
+          }
         }
-      }
+        return {
+          name: d.name || `${d.firstName || ""} ${d.lastName || ""}`.trim() || "Eligible Donor",
+          bloodType: d.bloodType || d.bloodGroup || "",
+          city: d.city || "",
+          readiness: "100%",
+          daysReady,
+        };
+      });
+
+    const mappedDonors = scopedDonors.slice(0, 10).map((d: any) => {
+      const calcStatus: "eligible" | "deferred" = isDonorEligible(d, nowMs) ? "eligible" : "deferred";
 
       return {
-        id: d.donorId || d.donor_id || d._id.toString(),
+        id: d.donorId || d.donor_id || d._id?.toString?.() || "",
         name: d.name || `${d.firstName || ""} ${d.lastName || ""}`.trim() || "Unknown Donor",
-        bloodType: d.bloodType || d.bloodGroup || "O+",
-        city: d.city || "Hyderabad",
-        phone: d.phone || "",
-        email: d.email || "",
+        bloodType: d.bloodType || d.bloodGroup || "",
+        city: d.city || "",
         lastDonation: d.lastDonated || d.lastDonation || "Never",
-        status: calcStatus
+        status: calcStatus,
       };
     });
 
-    // Clean MongoDB IDs before sending
-    const cleanBridges = bridges.map(({ _id, ...rest }) => rest);
-    const cleanInactive = inactiveUsers.map(({ _id, ...rest }) => rest);
-    const cleanRequests = mappedRequests.map(({ _id, ...rest }) => rest);
+    const cleanRequests = mappedRequests.map(({ auditHistory: _auditHistory, ...rest }: any) => rest);
 
-    return NextResponse.json({
+    return Response.json({
       success: true,
       stats,
       donors: mappedDonors,
-      bridges: cleanBridges,
-      inactiveUsers: cleanInactive,
+      bridges: scopedBridges,
+      inactiveUsers: scopedInactive,
       bloodRequests: cleanRequests,
       stepFunctions,
       logActivity,
       demandCities,
-      eligibleDonors
+      eligibleDonors,
     });
   } catch (err: any) {
-    console.error("Failed to fetch console data:", err);
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+    const isDbError =
+      err?.name === "DatabasePersistenceUnavailableError" ||
+      err?.name === "CoordinationPersistenceUnavailableError";
+    console.error("Failed to fetch console data safely.");
+    return Response.json(
+      {
+        success: false,
+        error: isDbError
+          ? "Persistent storage unavailable; console data could not be loaded."
+          : "Unable to load console data.",
+      },
+      { status: isDbError ? 503 : 500 }
+    );
   }
 }
