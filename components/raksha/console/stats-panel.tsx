@@ -21,11 +21,14 @@ interface StatsPanelProps {
 
 export function StatsPanel({ stats, stepFunctions, logActivity }: StatsPanelProps) {
   const cards = [
-    { label: "Active Match Events", value: stats?.activeMatchEvents || "8", change: "Updated live", color: "text-raksha-teal border-raksha-teal", icon: <Activity className="w-5 h-5" /> },
-    { label: "Critical Priority Patients", value: stats?.criticalPatients || "3", change: "Requires attention", color: "text-raksha-blood border-raksha-blood", icon: <ShieldAlert className="w-5 h-5" /> },
-    { label: "Active Donor Bridge Pool", value: stats?.activeDonorBridgePool || "482", change: "Registered donors", color: "text-raksha-white border-raksha-wine", icon: <Users className="w-5 h-5" /> },
-    { label: "Average Bridge Response", value: stats?.avgBridgeResponse || "92s", change: "SLA target: <120s", color: "text-raksha-gold border-raksha-gold", icon: <TrendingUp className="w-5 h-5" /> },
+    { label: "Active Match Events", value: stats?.activeMatchEvents ?? "0", change: "Calculated from persisted requests", color: "text-raksha-teal border-raksha-teal", icon: <Activity className="w-5 h-5" /> },
+    { label: "Critical Priority Patients", value: stats?.criticalPatients ?? "0", change: "Calculated from persisted requests", color: "text-raksha-blood border-raksha-blood", icon: <ShieldAlert className="w-5 h-5" /> },
+    { label: "Active Donor Bridge Pool", value: stats?.activeDonorBridgePool ?? "0", change: "Persisted scoped donors", color: "text-raksha-white border-raksha-wine", icon: <Users className="w-5 h-5" /> },
+    { label: "Average Bridge Response", value: stats?.avgBridgeResponse ?? "—", change: "Unavailable until response telemetry is recorded", color: "text-raksha-gold border-raksha-gold", icon: <TrendingUp className="w-5 h-5" /> },
   ];
+
+  const activeSteps = Array.isArray(stepFunctions) ? stepFunctions : [];
+  const activeLogs = Array.isArray(logActivity) ? logActivity : [];
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -45,13 +48,9 @@ export function StatsPanel({ stats, stepFunctions, logActivity }: StatsPanelProp
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* System Health */}
         <div className="lg:col-span-2 bg-raksha-navy/20 border border-raksha-wine/20 p-6 rounded-xl">
-          <h2 className="font-display text-xl font-bold text-raksha-white mb-4">AWS Step Functions Execution Health</h2>
+          <h2 className="font-display text-xl font-bold text-raksha-white mb-4">Workflow Execution Health</h2>
           <div className="space-y-4">
-            {(stepFunctions || [
-              { id: "SF-9872", patient: "Arjun Sharma", status: "RUNNING", duration: "12m 42s", step: "Outreach WaitPeriod" },
-              { id: "SF-9871", patient: "Ananya R.", status: "ESCALATED", duration: "2h 14m", step: "EscalateOutreach" },
-              { id: "SF-9869", patient: "Priya S.", status: "SUCCEEDED", duration: "47m 12s", step: "EndFulfilled" },
-            ]).map((sf) => (
+            {activeSteps.length > 0 ? activeSteps.map((sf) => (
               <div key={sf.id} className="flex items-center justify-between p-3 bg-raksha-deep/55 rounded-lg border border-raksha-wine/10">
                 <div>
                   <span className="text-xs font-mono text-raksha-teal">{sf.id}</span>
@@ -68,21 +67,17 @@ export function StatsPanel({ stats, stepFunctions, logActivity }: StatsPanelProp
                   <span className="text-xs text-raksha-muted block mt-1">{sf.duration}</span>
                 </div>
               </div>
-            ))}
+            )) : (
+              <p className="text-sm text-raksha-muted py-6 text-center">No workflow execution records available yet.</p>
+            )}
           </div>
         </div>
 
         {/* Live System Logs */}
         <div className="bg-raksha-navy/20 border border-raksha-wine/20 p-6 rounded-xl flex flex-col">
-          <h2 className="font-display text-xl font-bold text-raksha-white mb-4">CloudWatch Activity Stream</h2>
+          <h2 className="font-display text-xl font-bold text-raksha-white mb-4">System Activity Stream</h2>
           <div className="font-mono text-[0.7rem] space-y-3 flex-1 overflow-y-auto max-h-[220px] text-raksha-muted">
-            {(logActivity || [
-              "[INFO] AWS Lambda warm-start complete in 42ms.",
-              "[METRIC] ConsumedReadCapacityUnits: 4.2 units/sec (donors table)",
-              "[WARN] Bedrock AccessDenied: Falling back to local model simulation.",
-              "[INFO] SMS outreach sent to +919999999999 via Amazon SNS.",
-              "[SUCCESS] Step Function instance SF-9869 completed successfully.",
-            ]).map((log, i) => {
+            {activeLogs.length > 0 ? activeLogs.map((log, i) => {
               let color = "text-raksha-muted";
               if (log.includes("[SUCCESS]") || log.includes("[INFO]")) {
                 color = "text-raksha-teal";
@@ -92,7 +87,9 @@ export function StatsPanel({ stats, stepFunctions, logActivity }: StatsPanelProp
                 color = "text-raksha-blood";
               }
               return <p key={i} className={color}>{log}</p>;
-            })}
+            }) : (
+              <p className="text-raksha-muted">No live system log stream connected.</p>
+            )}
           </div>
         </div>
       </div>

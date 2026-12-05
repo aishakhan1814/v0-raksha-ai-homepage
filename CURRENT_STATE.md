@@ -37,6 +37,7 @@
 - Logging out or switching accounts cleanly isolates private state with no cross-user leakage.
 - Empty transfusion/hemoglobin histories display explicit empty notices instead of fabricated numbers.
 - The decorative fake scanning counter (`7033` / `setInterval`) on `app/patient/search/page.tsx` has been removed and replaced with a truthful loading indicator.
+- Coordinator console overview (`components/raksha/console/stats-panel.tsx`), admin portal (`app/admin/page.tsx`), and donor dashboard (`app/dashboard/donor/page.tsx`) contain no hardcoded/fabricated clinical or execution defaults (no fake Step Functions, CloudWatch logs, `Dr. Meera Iyer`, `"7.6 g/dL"`, `"2026-06-15"`, or `"Mumbai"` fallbacks); empty accounts render explicit empty/unavailable states.
 
 ### Durable Persistence (MongoDB-Backed, Fail-Closed)
 - **Opt-outs:** Stored in `donor_opt_outs` (unique sparse index on `phoneNormalized`, sparse index on `donorId`).

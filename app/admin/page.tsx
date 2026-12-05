@@ -24,7 +24,8 @@ interface Donor {
 }
 
 interface Patient {
-  requestId: string;
+  requestId?: string;
+  patientId?: string;
   firstName: string;
   lastName: string;
   phone: string;
@@ -47,7 +48,8 @@ type TabType = "dashboard" | "donors" | "patients" | "register" | "config" | "ou
 
 export default function AdminPage() {
   // Auth state
-  const [isAuthenticated, setIsAuthenticated] = useState(true);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [adminEmail, setAdminEmail] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState("");
@@ -70,20 +72,20 @@ export default function AdminPage() {
     hasConditions: "No", conditions: "", preferredTime: "Anytime", maxDistance: "20km"
   });
   const [patientForm, setPatientForm] = useState({
-    firstName: "", lastName: "", dob: "2014-06-01", gender: "Male",
-    address: "Flat 302, Green Meadows, Gachibowli, Hyderabad", phone: "", email: "",
-    parentName: "", parentPhone: "", diagnosis: "Thalassemia Major", bloodGroup: "B+",
-    transfusionFreq: "Every 21 days", hospital: "Rainbow Thalassemia Centre",
-    hematologist: "Dr. Meera Iyer", lastHb: "7.6", medications: "Deferasirox, Folic Acid"
+    firstName: "", lastName: "", dob: "", gender: "",
+    address: "", phone: "", email: "",
+    parentName: "", parentPhone: "", diagnosis: "", bloodGroup: "",
+    transfusionFreq: "", hospital: "",
+    hematologist: "", lastHb: "", medications: ""
   });
   const [formSuccess, setFormSuccess] = useState("");
   const [formError, setFormError] = useState("");
   const [formLoading, setFormLoading] = useState(false);
 
   // Outreach Broadcaster States
-  const [outreachGroup, setOutreachGroup] = useState("B+");
-  const [outreachCity, setOutreachCity] = useState("Hyderabad");
-  const [outreachMessage, setOutreachMessage] = useState("Emergency B+ blood required at Rainbow Thalassemia Centre. Please reply YES if available.");
+  const [outreachGroup, setOutreachGroup] = useState("");
+  const [outreachCity, setOutreachCity] = useState("");
+  const [outreachMessage, setOutreachMessage] = useState("");
   const [outreachLogs, setOutreachLogs] = useState<string[]>([]);
   const [outreachSending, setOutreachSending] = useState(false);
 
@@ -101,6 +103,7 @@ export default function AdminPage() {
       .then((data) => {
         if (!active) return;
         if (!data?.success || data.user?.role !== "coordinator") { window.location.replace("/signin"); return; }
+        setAdminEmail(data.user.email || "");
         setIsAuthenticated(true);
         void fetchDatabaseData();
       })
@@ -151,22 +154,21 @@ export default function AdminPage() {
     };
   }, []);
 
-  // Fetch tables
+  // Fetch tables from authenticated RakshAI APIs
   async function fetchDatabaseData() {
     setLoadingData(true);
     try {
-      // Donors Scan
-      const dRes = await fetch(`${apiUrl}/donors`);
-      const dData = await dRes.json();
-      setDonors(Array.isArray(dData) ? dData : []);
-
-      // Patients Scan
-      const pRes = await fetch(`${apiUrl}/patients`);
-      const pData = await pRes.json();
+      const [dRes, pRes] = await Promise.all([
+        fetch("/api/console/donors", { cache: "no-store", credentials: "same-origin" }),
+        fetch("/api/patients", { cache: "no-store", credentials: "same-origin" }),
+      ]);
+      const dData = dRes.ok ? await dRes.json() : [];
+      const pData = pRes.ok ? await pRes.json() : [];
+      setDonors(Array.isArray(dData) ? dData : Array.isArray(dData?.donors) ? dData.donors : []);
       setPatients(Array.isArray(pData) ? pData : []);
     } catch (err) {
-      console.error("Failed to fetch DynamoDB data:", err);
-      setActionMessage("Error fetching database records. Using fallback memory cache.");
+      console.error("Failed to fetch persisted database data:", err);
+      setActionMessage("Unable to load persisted database records.");
     } finally {
       setLoadingData(false);
     }
@@ -297,11 +299,11 @@ export default function AdminPage() {
         const data = await res.json();
         setFormSuccess(`Patient Request registered successfully! ID: ${data.requestId}`);
         setPatientForm({
-          firstName: "", lastName: "", dob: "2014-06-01", gender: "Male",
-          address: "Flat 302, Green Meadows, Gachibowli, Hyderabad", phone: "", email: "",
-          parentName: "", parentPhone: "", diagnosis: "Thalassemia Major", bloodGroup: "B+",
-          transfusionFreq: "Every 21 days", hospital: "Rainbow Thalassemia Centre",
-          hematologist: "Dr. Meera Iyer", lastHb: "7.6", medications: "Deferasirox, Folic Acid"
+          firstName: "", lastName: "", dob: "", gender: "",
+          address: "", phone: "", email: "",
+          parentName: "", parentPhone: "", diagnosis: "", bloodGroup: "",
+          transfusionFreq: "", hospital: "",
+          hematologist: "", lastHb: "", medications: ""
         });
         fetchDatabaseData();
       } else {
@@ -751,7 +753,7 @@ export default function AdminPage() {
             <div className="admin-sidebar">
               <div style={{ padding: "0 16px 16px 16px", borderBottom: "1px solid rgba(255,255,255,0.05)", marginBottom: 12 }}>
                 <p style={{ fontSize: "0.6rem", textTransform: "uppercase", letterSpacing: "0.2em", color: "#C0152A", fontWeight: 700 }}>Circle Administrator</p>
-                <h3 style={{ fontSize: "0.95rem", fontWeight: 600, color: "#fff", marginTop: 4 }}>admin@raksha.ai</h3>
+                <h3 style={{ fontSize: "0.95rem", fontWeight: 600, color: "#fff", marginTop: 4 }}>{adminEmail || "Coordinator"}</h3>
               </div>
               <button className={`sidebar-btn ${activeTab === "dashboard" ? "active" : ""}`} onClick={() => setActiveTab("dashboard")}>
                 📊 Overview
@@ -800,7 +802,7 @@ export default function AdminPage() {
                 </div>
                 <div className="stat-card">
                   <div className="stat-val" style={{ color: "#EF4444" }}>
-                    {patients.filter(p => p.transfusionFreq.toLowerCase().includes("21")).length}
+                    {patients.filter(p => (p.transfusionFreq || "").toLowerCase().includes("21")).length}
                   </div>
                   <div className="stat-label">Critical Needs (21d)</div>
                 </div>
@@ -823,22 +825,26 @@ export default function AdminPage() {
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "2rem", marginTop: "1rem" }}>
                       <div className="config-card">
                         <h4 style={{ marginBottom: 12, borderBottom: "1px solid rgba(255,255,255,0.05)", paddingBottom: 6 }}>Recent Donor Profiles</h4>
-                        {donors.slice(-4).reverse().map(d => (
+                        {donors.length > 0 ? donors.slice(-4).reverse().map(d => (
                           <div key={d.donorId} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", fontSize: "0.85rem" }}>
                             <span>{d.firstName} {d.lastName} ({d.city})</span>
                             <span className="badge-blood">{d.bloodType}</span>
                           </div>
-                        ))}
+                        )) : (
+                          <p style={{ color: "#9CA3AF", fontSize: "0.85rem" }}>No donor records available yet.</p>
+                        )}
                       </div>
 
                       <div className="config-card">
                         <h4 style={{ marginBottom: 12, borderBottom: "1px solid rgba(255,255,255,0.05)", paddingBottom: 6 }}>Recent Blood Requests</h4>
-                        {patients.slice(-4).reverse().map(p => (
-                          <div key={p.requestId} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", fontSize: "0.85rem" }}>
-                            <span>{p.firstName} {p.lastName} ({p.hospital})</span>
+                        {patients.length > 0 ? patients.slice(-4).reverse().map(p => (
+                          <div key={p.requestId || p.patientId} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", fontSize: "0.85rem" }}>
+                            <span>{p.firstName} {p.lastName} ({p.hospital || "—"})</span>
                             <span className="badge-blood" style={{ background: "rgba(44,168,160,0.15)", borderColor: "rgba(44,168,160,0.4)", color: "#2CA8A0" }}>{p.bloodGroup}</span>
                           </div>
-                        ))}
+                        )) : (
+                          <p style={{ color: "#9CA3AF", fontSize: "0.85rem" }}>No patient records available yet.</p>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -944,8 +950,8 @@ export default function AdminPage() {
                         </thead>
                         <tbody>
                           {filteredPatients.map(p => (
-                            <tr key={p.requestId}>
-                              <td style={{ fontFamily: "monospace", fontSize: "0.78rem" }}>{p.requestId}</td>
+                            <tr key={p.requestId || p.patientId}>
+                              <td style={{ fontFamily: "monospace", fontSize: "0.78rem" }}>{p.requestId || p.patientId || "—"}</td>
                               <td>{p.firstName} {p.lastName}</td>
                               <td>
                                 <span className="badge-blood" style={{ background: "rgba(44,168,160,0.15)", borderColor: "rgba(44,168,160,0.4)", color: "#2CA8A0" }}>
@@ -954,10 +960,10 @@ export default function AdminPage() {
                               </td>
                               <td>{p.transfusionFreq}</td>
                               <td>{p.hospital}</td>
-                              <td>{p.hematologist || "Dr. Meera Iyer"}</td>
-                              <td style={{ textAlign: "center", fontWeight: "bold" }}>{p.lastHb || "7.6"} g/dL</td>
+                              <td>{p.hematologist || "—"}</td>
+                              <td style={{ textAlign: "center", fontWeight: "bold" }}>{p.lastHb ? `${p.lastHb} g/dL` : "Unavailable"}</td>
                               <td>
-                                <button className="btn-action" onClick={() => handleDeletePatient(p.requestId)}>Delete</button>
+                                <button className="btn-action" onClick={() => handleDeletePatient(p.requestId || p.patientId || "")}>Delete</button>
                               </td>
                             </tr>
                           ))}

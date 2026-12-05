@@ -183,7 +183,7 @@ function PanelHome({
   onConfirmAppointment: () => void; 
   notifications: any[]; 
 }) {
-  const targetDate = appointment ? appointment.scheduledAt : "2026-06-15T10:30:00";
+  const targetDate = appointment ? appointment.scheduledAt : "";
   const cd = useCountdown(targetDate);
 
   return (
@@ -494,7 +494,7 @@ export default function DonorDashboard() {
     impact:    { sub: "Every donation â€” documented",      title: "My Impact" },
     circle:    { sub: "The people your blood protects",   title: "My Patient Circle" },
     badges:    { sub: "Your donation journey",            title: "Badges & Milestones" },
-    community: { sub: "Raksha Donors â€” Mumbai",           title: "Community" },
+    community: { sub: donor.city && donor.city !== "—" ? `Raksha Donors — ${donor.city}` : "Raksha Donors", title: "Community" },
   };
 
   return (
