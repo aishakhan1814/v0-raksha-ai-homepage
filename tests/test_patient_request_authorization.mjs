@@ -314,3 +314,103 @@ test("concurrent identical signup requests allow only one reservation and return
   const requests = (await getCoordinationEngine().getStore().listRequests()).filter((r) => r.input.patientId === patients[0].patientId);
   assert.equal(requests.length, 1);
 });
+
+test("duplicate key error (E11000) during patient reservation returns 409 without creating a request", async () => {
+  const payload = patientPayload({
+    phone: `+91906${Date.now().toString().slice(-7)}`,
+    email: `dupkey-${Date.now()}@example.test`,
+  });
+  const db = await getDb();
+  const patientsCol = db.collection("patients");
+  const origUpdateOne = patientsCol.updateOne.bind(patientsCol);
+  patientsCol.updateOne = async (filter, update, options) => {
+    if (options?.upsert) {
+      const err = new Error("E11000 duplicate key error collection: raksha.patients index: email_1");
+      err.code = 11000;
+      throw err;
+    }
+    return origUpdateOne(filter, update, options);
+  };
+
+  try {
+    const res = await bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload));
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.equal(body.success, false);
+  } finally {
+    patientsCol.updateOne = origUpdateOne;
+  }
+
+  assert.equal((await patientsCol.find({ email: payload.email }).toArray()).length, 0);
+});
+
+test("verification email dispatch failure after signup completion still returns 201 and prevents duplicate lockout", async () => {
+  const payload = patientPayload({
+    phone: `+91907${Date.now().toString().slice(-7)}`,
+    email: `verif-fail-${Date.now()}@example.test`,
+  });
+  const db = await getDb();
+  const verifCol = db.collection("email_verifications");
+  const origInsertOne = verifCol.insertOne.bind(verifCol);
+  const origUpdateOne = verifCol.updateOne.bind(verifCol);
+  verifCol.insertOne = async () => { throw new Error("synthetic verification store outage"); };
+  verifCol.updateOne = async () => { throw new Error("synthetic verification store outage"); };
+
+  let res;
+  try {
+    res = await bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload));
+  } finally {
+    verifCol.insertOne = origInsertOne;
+    verifCol.updateOne = origUpdateOne;
+  }
+
+  assert.equal(res.status, 201);
+  assert.ok(res.headers.get("set-cookie")?.includes("raksha_token="));
+  const data = await res.json();
+  assert.equal(data.success, true);
+  assert.equal(data.emailVerification?.deliveryDeferred, true);
+  const patient = await db.collection("patients").findOne({ email: payload.email });
+  assert.equal(patient.signupStatus, "complete");
+
+  const dup = await bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload));
+  assert.equal(dup.status, 409);
+});
+
+test("concurrent retry of request_pending signup creates at most one initial request and returns 409 for loser", async () => {
+  const payload = patientPayload({
+    phone: `+91908${Date.now().toString().slice(-7)}`,
+    email: `concurrent-retry-${Date.now()}@example.test`,
+  });
+  const store = getCoordinationEngine().getStore();
+  const origSaveRequest = store.saveRequest.bind(store);
+  let failFirst = true;
+  store.saveRequest = async (record) => {
+    if (failFirst) {
+      failFirst = false;
+      throw new Error("synthetic transient request outage");
+    }
+    return origSaveRequest(record);
+  };
+
+  try {
+    const failed = await bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload));
+    assert.equal(failed.status, 503);
+  } finally {
+    store.saveRequest = origSaveRequest;
+  }
+
+  const db = await getDb();
+  const pending = await db.collection("patients").findOne({ email: payload.email });
+  assert.equal(pending.signupStatus, "request_pending");
+
+  const [r1, r2] = await Promise.all([
+    bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload)),
+    bloodRequestPost(await request("http://localhost/api/blood/request", "POST", payload)),
+  ]);
+
+  assert.deepEqual([r1.status, r2.status].sort(), [201, 409]);
+  const completed = await db.collection("patients").findOne({ email: payload.email });
+  assert.equal(completed.signupStatus, "complete");
+  const createdRequests = (await store.listRequests()).filter((r) => r.requestId === pending.initialRequestId);
+  assert.equal(createdRequests.length, 1);
+});

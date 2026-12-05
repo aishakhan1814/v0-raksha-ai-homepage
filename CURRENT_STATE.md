@@ -1,10 +1,10 @@
 ﻿# RakshAI — Current State
 
-**Last updated:** 2026-12-02 (Asia/Calcutta)
+**Last updated:** 2026-12-05 (Asia/Calcutta)
 
 | | |
 |---|---|
-| **Frontend (Vercel)** | https://v0-raksha-ai-homepage.vercel.app |
+| **Frontend (Vercel)** | https://v0-raksha-ai-homepage-delta.vercel.app (latest deployment on commit `dcda3c1`; `v0-raksha-ai-homepage.vercel.app` belongs to a separate Vercel project) |
 | **ML Service (Render)** | https://rakshai-ml-inference.onrender.com |
 | **Repository** | https://github.com/aishakhan1814/v0-raksha-ai-homepage |
 | **Branch** | `main` |
@@ -30,7 +30,7 @@
 - **Unified login (`/signin` + `/login` -> `POST /api/auth/signin`):** Accepts either **email or phone number** (with `+91` normalization for donors and patients; coordinators require email). `POST /api/auth/login` remains intact for backwards compatibility.
 - **Session management:** JWT (HS256) sessions validated server-side via `verifyAuth()` against the `revoked_sessions` MongoDB collection (fail-closed). `POST /api/auth/signout` revokes the token and `clearPrivateClientState()` wipes private browser storage.
 - **Email ownership verification (mocked delivery):** New patient and donor signups start with `emailVerified: false`, store a 15-minute HMAC-hashed 6-digit code in `email_verifications` (max 5 attempts), and verify via `POST /api/auth/verify-email` or reissue via `POST /api/auth/resend-verification`. `/api/auth/me` and `/api/auth/signin` expose `emailVerified`. `devCode` is never exposed in production.
-- **Patient signup + initial request recovery:** Protected against concurrent signup races (`409` on race loser), supports unauthenticated and authenticated recovery for `request_pending` accounts, and reuses deterministic `REQ-INITIAL-...` IDs.
+- **Patient signup + initial request reliability:** Enforces partial unique indexes on `patients.email` and `patients.phone` (returning `409` on duplicate-key `E11000` or concurrent reservation races), wraps signup reservation + initial request creation + completion in a MongoDB transaction (`runWithMongoTransactionIfSupported`) when the deployment topology supports it (rolling back partial `patients` reservations on failure) and falls back to the deterministic `request_pending` + `REQ-INITIAL-...` recoverable/idempotent workflow otherwise (with concurrent-retry `409` protection and non-fatal `deliveryDeferred` handling if verification email dispatch fails after completion).
 
 ### Account Isolation & Honest Empty States (Playwright E2E Verified)
 - Patient dashboard loads data exclusively for the authenticated user's `patientId` (`foundPatient.patientId !== loggedInUser.userId` redirects to `/signin`).

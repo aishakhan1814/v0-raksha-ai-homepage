@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { getDb, getPersistentDb } from "../../../../lib/mongodb.ts";
+import { getDb, getPersistentDb, runWithMongoTransactionIfSupported } from "../../../../lib/mongodb.ts";
 import { getCoordinationEngine, type ActorContext } from "../../../../lib/coordination/engine.ts";
 import { ABO_COMPATIBILITY_TABLE } from "../../../../lib/coordination/types.ts";
 import type { BloodRequestInput } from "../../../../lib/coordination/types.ts";
@@ -34,6 +34,29 @@ function normalizeBloodGroup(bg: string): string {
     .replace(/\s*NEGATIVE|-VE/g, "-")
     .replace(/\s+/g, "");
   return cleaned;
+}
+
+let patientIndexesEnsured = false;
+
+async function ensurePatientSignupIndexes(db: any): Promise<void> {
+  if (patientIndexesEnsured || db?.isInMemory) return;
+  const col = db.collection("patients");
+  if (typeof col?.createIndex !== "function") return;
+  patientIndexesEnsured = true;
+  await Promise.all([
+    col.createIndex(
+      { email: 1 },
+      { unique: true, partialFilterExpression: { email: { $gt: "" } } }
+    ).catch(() => {}),
+    col.createIndex(
+      { phone: 1 },
+      { unique: true, partialFilterExpression: { phone: { $gt: "" } } }
+    ).catch(() => {}),
+  ]);
+}
+
+function isDuplicateKeyError(err: any): boolean {
+  return err?.code === 11000 || /E11000/i.test(String(err?.message || ""));
 }
 
 export async function POST(request: Request) {
@@ -211,138 +234,188 @@ export async function POST(request: Request) {
       updatedAt: new Date().toISOString()
     };
 
-    if (isNewSignup && !patientRecord) {
-      if (!hospital?.trim()) {
-        return Response.json({ success: false, error: "Hospital is required to create the initial coordination request" }, { status: 400 });
-      }
-      const signupKey = crypto.createHmac("sha256", JWT_SECRET)
-        .update(`${cleanEmail}|${cleanPhone}`)
-        .digest("hex");
-      const stableRequestId = `REQ-INITIAL-${signupKey.slice(0, 24).toUpperCase()}`;
-      patientRecord = {
-        ...patientDoc,
-        _id: `patient-signup-${signupKey}`,
-        emailVerified: false,
-        emailVerifiedAt: null,
-        signupStatus: "request_pending",
-        initialRequestId: stableRequestId,
-        createdAt: new Date().toISOString()
-      };
-      const reservation = await db.collection("patients").updateOne(
-        { _id: patientRecord._id },
-        { $setOnInsert: patientRecord },
-        { upsert: true }
-      );
-      if (reservation?.acknowledged === false) throw new Error("Patient signup reservation was not acknowledged");
-      if (!reservation?.upsertedCount) {
-        return Response.json({ success: false, error: "An account already exists for this email or phone. Sign in to continue." }, { status: 409 });
-      }
-      patientRecord = await db.collection("patients").findOne({ _id: patientRecord._id });
-      if (!patientRecord) throw new Error("Patient signup reservation could not be read back");
-      if (patientRecord.email !== cleanEmail || patientRecord.phone !== cleanPhone) {
-        return Response.json({ success: false, error: "An account already exists for this email or phone. Sign in to continue." }, { status: 409 });
-      }
-      patientId = patientRecord.patientId;
-    } else if (isNewSignup) {
-      // A prior attempt reserved this account before request persistence failed.
-      // Retry resumes the same patient and stable initial request identity.
-      patientRecord = await db.collection("patients").findOne({ patientId });
-      if (!patientRecord || patientRecord.signupStatus !== "request_pending") {
-        return Response.json({ success: false, error: "Signup recovery is unavailable; sign in or contact support." }, { status: 409 });
-      }
+    if (isNewSignup && !hospital?.trim()) {
+      return Response.json({ success: false, error: "Hospital is required to create the initial coordination request" }, { status: 400 });
     }
 
-    // 4. Duplicate Request Protection & Initial Request Recovery via Coordination Engine Store
-    const engine = getCoordinationEngine();
-    const hasPendingInitialSignup =
-      patientRecord?.signupStatus === "request_pending" &&
-      typeof patientRecord?.initialRequestId === "string" &&
-      patientRecord.initialRequestId.length > 0;
-    const initialRequestId = (isNewSignup || hasPendingInitialSignup) ? patientRecord.initialRequestId : undefined;
-    const recoveredInitialRequest = initialRequestId
-      ? await engine.getStore().getRequest(initialRequestId)
-      : null;
-    const existingRequests = recoveredInitialRequest ? [] : await engine.getStore().listRequests();
-    const activeDuplicate = existingRequests.find((r) =>
-      r.input.patientId === patientId &&
-      r.status !== "COMPLETED" &&
-      r.status !== "CANCELLED" &&
-      r.status !== "COORDINATOR_REJECTED" &&
-      r.input.bloodGroup === normalizedBg
-    );
+    await ensurePatientSignupIndexes(db);
 
-    if (activeDuplicate) {
-      return Response.json({
-        success: false,
-        error: "Duplicate request: An active blood request already exists for this patient",
-        requestId: activeDuplicate.requestId,
-        status: activeDuplicate.status,
-        request: activeDuplicate
-      }, { status: 409 });
-    }
-
-    // 5. Create Blood Request conforming strictly to BloodRequestRecord schema
-    const units = parseInt(unitsRequired) || parseInt(donorCount) || 1;
+    const units = Math.max(1, parseInt(unitsRequired) || parseInt(donorCount) || 1);
     const standardUrgency = (urgency === "CRITICAL" || urgency === "URGENT") ? urgency : "ROUTINE";
+    const engine = getCoordinationEngine();
 
-    // For authenticated requests, use clinical and identity values from the
-    // stored patient record instead of accepting a body-supplied identity.
-    const requestBloodGroup = isNewSignup ? normalizedBg : normalizeBloodGroup(patientRecord.bloodGroup || patientRecord.blood_group || "");
-    if (!ABO_COMPATIBILITY_TABLE[requestBloodGroup]) {
-      return Response.json({ success: false, error: "Patient record has an invalid blood group; coordinator review is required" }, { status: 409 });
-    }
-    const requestCity = isNewSignup ? city : (patientRecord.city || city);
-    const requestHospital = isNewSignup ? (patientRecord.hospital || hospital || "") : (patientRecord.hospital || hospital || "");
-    const hasCoordinatorRecordedAntibodies = Array.isArray(patientRecord.antibodyHistory) && patientRecord.antibodyHistorySource === "coordinator_recorded";
-    const requestAntibodies = hasCoordinatorRecordedAntibodies ? patientRecord.antibodyHistory : undefined;
+    let earlyResponse: Response | null = null;
+    let record: any = null;
+    let emailVerification: { required: boolean; verified: boolean; expiresAt?: string; devCode?: string; deliveryDeferred?: boolean } | undefined;
 
-    const requestInput: BloodRequestInput = {
-      patientId,
-      patientName: isNewSignup ? `${firstName} ${lastName}`.trim() : `${patientRecord.firstName || ""} ${patientRecord.lastName || ""}`.trim(),
-      bloodGroup: requestBloodGroup,
-      city: requestCity,
-      latitude: isNewSignup ? coords.lat : patientRecord.latitude,
-      longitude: isNewSignup ? coords.lon : patientRecord.longitude,
-      unitsRequired: units,
-      urgency: standardUrgency,
-      diagnosis: isNewSignup ? (diagnosis || null) : (patientRecord.diagnosis || diagnosis || null),
-      hospital: requestHospital,
-      hematologist: isNewSignup ? (hematologist || null) : (patientRecord.hematologist || null),
-      antibodyHistory: requestAntibodies,
-      antibodyHistoryStatus: hasCoordinatorRecordedAntibodies ? "recorded" : "not_recorded"
-    };
-
-    const actor: ActorContext = {
-      userId: authenticatedUser?.userId ?? patientId,
-      role: "patient",
-      email: authenticatedUser?.email ?? cleanEmail
-    };
-
-    const record = recoveredInitialRequest || await engine.createRequest(requestInput, actor, initialRequestId);
-
-    let emailVerification: { required: boolean; verified: boolean; expiresAt: string; devCode?: string } | undefined;
-    if (isNewSignup || hasPendingInitialSignup) {
-      const completion = await db.collection("patients").updateOne(
-        { patientId, signupStatus: "request_pending", initialRequestId },
-        { $set: { signupStatus: "complete", initialRequestCompletedAt: new Date().toISOString() } }
-      );
-      if (completion?.acknowledged === false || completion?.matchedCount === 0) {
-        throw new Error("Patient signup completion was not acknowledged");
+    await runWithMongoTransactionIfSupported(async (session) => {
+      const sessionOpt = session ? { session } : undefined;
+      if (isNewSignup && !patientRecord) {
+        const signupKey = crypto.createHmac("sha256", JWT_SECRET)
+          .update(`${cleanEmail}|${cleanPhone}`)
+          .digest("hex");
+        const stableRequestId = `REQ-INITIAL-${signupKey.slice(0, 24).toUpperCase()}`;
+        patientRecord = {
+          ...patientDoc,
+          _id: `patient-signup-${signupKey}`,
+          emailVerified: false,
+          emailVerifiedAt: null,
+          signupStatus: "request_pending",
+          initialRequestId: stableRequestId,
+          createdAt: new Date().toISOString()
+        };
+        let reservation: any;
+        try {
+          reservation = await db.collection("patients").updateOne(
+            { _id: patientRecord._id },
+            { $setOnInsert: patientRecord },
+            session ? { upsert: true, session } : { upsert: true }
+          );
+        } catch (err: any) {
+          if (isDuplicateKeyError(err)) {
+            earlyResponse = Response.json({ success: false, error: "An account already exists for this email or phone. Sign in to continue." }, { status: 409 });
+            return;
+          }
+          throw err;
+        }
+        if (reservation?.acknowledged === false) throw new Error("Patient signup reservation was not acknowledged");
+        if (!reservation?.upsertedCount) {
+          earlyResponse = Response.json({ success: false, error: "An account already exists for this email or phone. Sign in to continue." }, { status: 409 });
+          return;
+        }
+        patientRecord = await db.collection("patients").findOne({ _id: patientRecord._id }, sessionOpt);
+        if (!patientRecord) throw new Error("Patient signup reservation could not be read back");
+        if (patientRecord.email !== cleanEmail || patientRecord.phone !== cleanPhone) {
+          earlyResponse = Response.json({ success: false, error: "An account already exists for this email or phone. Sign in to continue." }, { status: 409 });
+          return;
+        }
+        patientId = patientRecord.patientId;
+      } else if (isNewSignup) {
+        // A prior attempt reserved this account before request persistence failed.
+        // Retry resumes the same patient and stable initial request identity.
+        patientRecord = await db.collection("patients").findOne({ patientId }, sessionOpt);
+        if (!patientRecord || patientRecord.signupStatus !== "request_pending") {
+          earlyResponse = Response.json({ success: false, error: "Signup recovery is unavailable; sign in or contact support." }, { status: 409 });
+          return;
+        }
       }
-    }
-    if (isNewSignup) {
-      const verification = await createAndSendVerification(db, {
-        email: cleanEmail,
-        userId: patientId,
-        role: "patient",
-        name: `${firstName} ${lastName}`.trim(),
-      });
-      emailVerification = {
-        required: true,
-        verified: false,
-        expiresAt: verification.expiresAt,
-        ...(verification.devCode ? { devCode: verification.devCode } : {}),
+
+      // 4. Duplicate Request Protection & Initial Request Recovery via Coordination Engine Store
+      const hasPendingInitialSignup =
+        patientRecord?.signupStatus === "request_pending" &&
+        typeof patientRecord?.initialRequestId === "string" &&
+        patientRecord.initialRequestId.length > 0;
+      const initialRequestId = (isNewSignup || hasPendingInitialSignup) ? patientRecord.initialRequestId : undefined;
+      const recoveredInitialRequest = initialRequestId
+        ? await engine.getStore().getRequest(initialRequestId)
+        : null;
+      const existingRequests = recoveredInitialRequest ? [] : await engine.getStore().listRequests();
+      const activeDuplicate = existingRequests.find((r) =>
+        r.input.patientId === patientId &&
+        r.status !== "COMPLETED" &&
+        r.status !== "CANCELLED" &&
+        r.status !== "COORDINATOR_REJECTED" &&
+        r.input.bloodGroup === normalizedBg
+      );
+
+      if (activeDuplicate) {
+        earlyResponse = Response.json({
+          success: false,
+          error: "Duplicate request: An active blood request already exists for this patient",
+          requestId: activeDuplicate.requestId,
+          status: activeDuplicate.status,
+          request: activeDuplicate
+        }, { status: 409 });
+        return;
+      }
+
+      // 5. Create Blood Request conforming strictly to BloodRequestRecord schema
+      // For authenticated requests, use clinical and identity values from the
+      // stored patient record instead of accepting a body-supplied identity.
+      const requestBloodGroup = isNewSignup ? normalizedBg : normalizeBloodGroup(patientRecord.bloodGroup || patientRecord.blood_group || "");
+      if (!ABO_COMPATIBILITY_TABLE[requestBloodGroup]) {
+        earlyResponse = Response.json({ success: false, error: "Patient record has an invalid blood group; coordinator review is required" }, { status: 409 });
+        return;
+      }
+      const requestCity = isNewSignup ? city : (patientRecord.city || city);
+      const requestHospital = isNewSignup ? (patientRecord.hospital || hospital || "") : (patientRecord.hospital || hospital || "");
+      const hasCoordinatorRecordedAntibodies = Array.isArray(patientRecord.antibodyHistory) && patientRecord.antibodyHistorySource === "coordinator_recorded";
+      const requestAntibodies = hasCoordinatorRecordedAntibodies ? patientRecord.antibodyHistory : undefined;
+
+      const requestInput: BloodRequestInput = {
+        patientId,
+        patientName: isNewSignup ? `${firstName} ${lastName}`.trim() : `${patientRecord.firstName || ""} ${patientRecord.lastName || ""}`.trim(),
+        bloodGroup: requestBloodGroup,
+        city: requestCity,
+        latitude: isNewSignup ? coords.lat : patientRecord.latitude,
+        longitude: isNewSignup ? coords.lon : patientRecord.longitude,
+        unitsRequired: units,
+        urgency: standardUrgency,
+        diagnosis: isNewSignup ? (diagnosis || null) : (patientRecord.diagnosis || diagnosis || null),
+        hospital: requestHospital,
+        hematologist: isNewSignup ? (hematologist || null) : (patientRecord.hematologist || null),
+        antibodyHistory: requestAntibodies,
+        antibodyHistoryStatus: hasCoordinatorRecordedAntibodies ? "recorded" : "not_recorded"
       };
+
+      const actor: ActorContext = {
+        userId: authenticatedUser?.userId ?? patientId,
+        role: "patient",
+        email: authenticatedUser?.email ?? cleanEmail
+      };
+
+      record = recoveredInitialRequest || await engine.createRequest(requestInput, actor, initialRequestId);
+
+      if (isNewSignup || hasPendingInitialSignup) {
+        const completion = await db.collection("patients").updateOne(
+          { patientId, signupStatus: "request_pending", initialRequestId },
+          { $set: { signupStatus: "complete", initialRequestCompletedAt: new Date().toISOString() } },
+          sessionOpt
+        );
+        if (completion?.acknowledged === false) {
+          throw new Error("Patient signup completion was not acknowledged");
+        }
+        if (completion?.matchedCount === 0) {
+          const latestPatient = await db.collection("patients").findOne({ patientId }, sessionOpt);
+          if (latestPatient?.signupStatus === "complete") {
+            earlyResponse = Response.json({
+              success: false,
+              error: "Duplicate request: An active blood request already exists for this patient",
+              requestId: record.requestId,
+              status: record.status,
+              request: record
+            }, { status: 409 });
+            return;
+          }
+          throw new Error("Patient signup completion was not acknowledged");
+        }
+      }
+    });
+
+    if (earlyResponse) return earlyResponse;
+
+    if (isNewSignup) {
+      try {
+        const verification = await createAndSendVerification(db, {
+          email: cleanEmail,
+          userId: patientId,
+          role: "patient",
+          name: `${firstName} ${lastName}`.trim(),
+        });
+        emailVerification = {
+          required: true,
+          verified: false,
+          expiresAt: verification.expiresAt,
+          ...(verification.devCode ? { devCode: verification.devCode } : {}),
+        };
+      } catch {
+        console.warn("Patient verification email dispatch deferred after signup completion.");
+        emailVerification = {
+          required: true,
+          verified: false,
+          deliveryDeferred: true,
+        };
+      }
     }
 
     const response = Response.json({

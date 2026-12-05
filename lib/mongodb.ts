@@ -324,3 +324,61 @@ export async function connectToDatabase() {
   const db = await getDb();
   return { client: null, db };
 }
+
+/**
+ * Determine whether the connected MongoDB topology supports multi-document
+ * ACID transactions (replica set or sharded cluster). Standalone servers
+ * and the in-memory test adapter return false so callers fall back to the
+ * recoverable/idempotent workflow.
+ */
+export async function supportsMongoTransactions(client?: any): Promise<boolean> {
+  try {
+    const resolvedClient = client ?? (await getClientPromise());
+    if (!resolvedClient || isInMemory || typeof resolvedClient.startSession !== "function") {
+      return false;
+    }
+    const topologyType = resolvedClient?.topology?.description?.type;
+    if (topologyType === "ReplicaSetWithPrimary" || topologyType === "Sharded") {
+      return true;
+    }
+    if (typeof resolvedClient.db === "function") {
+      const hello = await resolvedClient.db("admin").command({ hello: 1 }).catch(() => null);
+      if (hello && (Boolean(hello.setName) || hello.msg === "isdbgrid")) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Execute work inside a MongoDB transaction when the deployment topology
+ * supports it; otherwise run directly with `session = null` using the
+ * caller's recoverable/idempotent workflow.
+ */
+export async function runWithMongoTransactionIfSupported<T>(
+  work: (session: any | null) => Promise<T>
+): Promise<{ usedTransaction: boolean; result: T }> {
+  let client: any = null;
+  try {
+    client = await getClientPromise();
+  } catch {
+    client = null;
+  }
+  if (!client || !(await supportsMongoTransactions(client))) {
+    const result = await work(null);
+    return { usedTransaction: false, result };
+  }
+  const session = client.startSession();
+  try {
+    let result!: T;
+    await session.withTransaction(async () => {
+      result = await work(session);
+    });
+    return { usedTransaction: true, result };
+  } finally {
+    await session.endSession().catch(() => {});
+  }
+}
