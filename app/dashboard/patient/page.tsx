@@ -694,13 +694,15 @@ export default function PatientDashboard() {
           } else {
             setHistoryState("unavailable");
           }
-        } catch (historyErr) {
+        } catch (historyErr: any) {
+          if (historyErr?.name === "AbortError" || controller.signal.aborted) return;
           setHistoryState("unavailable");
           console.error("Failed to load transfusion history:", historyErr);
         }
 
         // Care memory chat history handled via global ChatWidget
-      } catch (err) {
+      } catch (err: any) {
+        if (err?.name === "AbortError" || controller.signal.aborted) return;
         console.error("Failed to load patient live dashboard data:", err);
       }
     }

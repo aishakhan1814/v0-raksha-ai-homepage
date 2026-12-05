@@ -239,6 +239,7 @@ test("SEC-04: Patient registry access strictly isolated (cross-patient access pr
     lastName: "Kumar",
     email: "alpha@patient.com",
     phone: "+919876500010",
+    organizationId: "ORG-AUDIT",
     diagnosis: "Thalassemia Major",
     hospital: "Rainbow Hospital"
   };
@@ -248,6 +249,7 @@ test("SEC-04: Patient registry access strictly isolated (cross-patient access pr
     lastName: "Verma",
     email: "beta@patient.com",
     phone: "+919876500020",
+    organizationId: "ORG-AUDIT",
     diagnosis: "Thalassemia Intermedia",
     hospital: "Apollo Hospital"
   };
@@ -263,7 +265,7 @@ test("SEC-04: Patient registry access strictly isolated (cross-patient access pr
     JWT_SECRET
   );
   const tokenCoordinator = signJWT(
-    { userId: "COORD-AUDIT", email: "audit@raksha.ai", role: "coordinator" },
+    { userId: "COORD-AUDIT", email: "audit@raksha.ai", role: "coordinator", orgId: "ORG-AUDIT" },
     JWT_SECRET
   );
   const tokenDonor = signJWT(

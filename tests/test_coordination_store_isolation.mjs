@@ -55,7 +55,8 @@ test("opt-outs persist within one storage scope and only exclude the matching id
       city: "Hyderabad",
       phone: "+919876543240",
       hasConditions: "no",
-      lastDonated: "2024-01-01"
+      lastDonated: "2024-01-01",
+      consentNotify: true
     },
     {
       donorId: "SYNTHETIC-DISTINCT",
@@ -63,7 +64,8 @@ test("opt-outs persist within one storage scope and only exclude the matching id
       city: "Hyderabad",
       phone: "+919876543241",
       hasConditions: "no",
-      lastDonated: "2024-01-01"
+      lastDonated: "2024-01-01",
+      consentNotify: true
     }
   ]);
   const engine = new CoordinationEngine(restartedStore);

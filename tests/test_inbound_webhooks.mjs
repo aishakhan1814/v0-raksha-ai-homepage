@@ -72,7 +72,8 @@ function createHarness() {
       city: "Hyderabad",
       phone: "+919876543210",
       hasConditions: "no",
-      lastDonated: "2024-01-01"
+      lastDonated: "2024-01-01",
+      consentNotify: true
     },
     {
       donorId: "DNR-HYD-002",
@@ -82,7 +83,8 @@ function createHarness() {
       city: "Hyderabad",
       phone: "+919876543220",
       hasConditions: "no",
-      lastDonated: "2023-11-15"
+      lastDonated: "2023-11-15",
+      consentNotify: true
     }
   ]);
 
@@ -117,7 +119,7 @@ async function setupActiveOutreachRequest(engine, patientBlood = "B+") {
   const dispatchKey = `disp-${req.requestId}-${Date.now()}`;
   const dispatched = await engine.dispatchOutreach(
     req.requestId,
-    { userId: "COORD-ADM", role: "coordinator" },
+    { userId: "COORD-ADM", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" },
     dispatchKey
   );
 

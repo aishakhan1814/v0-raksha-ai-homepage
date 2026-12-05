@@ -139,8 +139,14 @@ class InMemoryCollection {
     const matched = this.docs.filter((doc) => matchQuery(doc, query));
     return {
       toArray: async () => matched.map((doc) => JSON.parse(JSON.stringify(doc))),
+      limit: (n: number) => ({
+        toArray: async () => matched.slice(0, n).map((doc) => JSON.parse(JSON.stringify(doc)))
+      }),
       sort: () => ({
-        toArray: async () => matched.map((doc) => JSON.parse(JSON.stringify(doc)))
+        toArray: async () => matched.map((doc) => JSON.parse(JSON.stringify(doc))),
+        limit: (n: number) => ({
+          toArray: async () => matched.slice(0, n).map((doc) => JSON.parse(JSON.stringify(doc)))
+        }),
       })
     };
   }
@@ -200,9 +206,10 @@ let databasePersistenceMode: "mongodb" | "ephemeral" | "connecting" | "unavailab
 let memoryDbInstance: any = null;
 
 function getMemoryDb() {
-  if (!memoryDbInstance) {
+  const globalStore = globalThis as any;
+  if (!globalStore.__rakshaMemoryDb) {
     const collections = new Map<string, InMemoryCollection>();
-    memoryDbInstance = {
+    globalStore.__rakshaMemoryDb = {
       isInMemory: true,
       persistenceMode: "ephemeral",
       collection(name: string) {
@@ -214,6 +221,7 @@ function getMemoryDb() {
       })
     };
   }
+  memoryDbInstance = globalStore.__rakshaMemoryDb;
   return memoryDbInstance;
 }
 

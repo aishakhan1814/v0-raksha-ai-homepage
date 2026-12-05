@@ -769,9 +769,9 @@ export default function AdminPage() {
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "2rem", marginTop: "1rem" }}>
                       <div className="config-card">
                         <h4 style={{ marginBottom: 12, borderBottom: "1px solid rgba(255,255,255,0.05)", paddingBottom: 6 }}>Recent Donor Profiles</h4>
-                        {donors.length > 0 ? donors.slice(-4).reverse().map(d => (
-                          <div key={d.donorId} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", fontSize: "0.85rem" }}>
-                            <span>{d.firstName} {d.lastName} ({d.city})</span>
+                        {donors.length > 0 ? donors.slice(-4).reverse().map((d: any, idx: number) => (
+                          <div key={d.donorId || d.id || idx} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", fontSize: "0.85rem" }}>
+                            <span>{d.firstName || d.name} {d.lastName || ""} ({d.city})</span>
                             <span className="badge-blood">{d.bloodType}</span>
                           </div>
                         )) : (
@@ -831,9 +831,9 @@ export default function AdminPage() {
                           </tr>
                         </thead>
                         <tbody>
-                          {filteredDonors.map(d => (
-                            <tr key={d.donorId}>
-                              <td style={{ fontFamily: "monospace", fontSize: "0.78rem" }}>{d.donorId}</td>
+                          {filteredDonors.map((d: any, idx: number) => (
+                            <tr key={d.donorId || d.id || idx}>
+                              <td style={{ fontFamily: "monospace", fontSize: "0.78rem" }}>{d.donorId || d.id || "—"}</td>
                               <td>{d.firstName} {d.lastName}</td>
                               <td><span className="badge-blood">{d.bloodType}</span></td>
                               <td>{d.city}</td>

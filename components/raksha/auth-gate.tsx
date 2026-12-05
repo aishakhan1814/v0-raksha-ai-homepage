@@ -99,8 +99,17 @@ export default function AuthGate({ children }: AuthGateProps) {
   useEffect(() => {
     setLoading(true);
     void checkSession();
-    const accountChanged = () => { setLoading(true); void checkSession(true); };
-    const sessionEnding = () => { checkGeneration.current += 1; clearPrivateClientState(); setUser(null); setIsAuthenticated(false); setLoading(true); };
+    const accountChanged = () => {
+      if (!PUBLIC_ROUTES.includes(pathname)) setLoading(true);
+      void checkSession(true);
+    };
+    const sessionEnding = () => {
+      checkGeneration.current += 1;
+      clearPrivateClientState();
+      setUser(null);
+      setIsAuthenticated(false);
+      if (!PUBLIC_ROUTES.includes(pathname)) setLoading(true);
+    };
     const storageChanged = (event: StorageEvent) => { if (event.key === "raksha_session_signal") accountChanged(); };
     const onFocus = () => { void checkSession(); };
     const onPageShow = (event: PageTransitionEvent) => {
