@@ -88,6 +88,20 @@ export function buildCycleDraftRequestId(patientId: string, dueDate: string): st
   return `REQ-CYCLE-${cleanPatientId}-${dueDate.trim()}`;
 }
 
+export class CycleConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CycleConflictError";
+  }
+}
+
+export class CycleNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CycleNotFoundError";
+  }
+}
+
 export interface CycleDraftResult {
   cycleId: string;
   patientId: string;
@@ -126,12 +140,76 @@ export class TransfusionCycleService {
     return actorScope;
   }
 
-  async createCycle(input: TransfusionCycleInput, actor: ActorContext): Promise<TransfusionCycleRecord> {
+  private validateCanonicalPatientHospital(
+    patient: any,
+    submittedHospitalId: unknown,
+    submittedHospitalName: unknown
+  ): void {
+    const canonicalHospital = extractNonEmptyString(patient?.hospital);
+    const canonicalHospitalId = extractNonEmptyString(patient?.hospitalId);
+    const cleanHospitalId = extractNonEmptyString(submittedHospitalId);
+    const cleanHospitalName = extractNonEmptyString(submittedHospitalName);
+
+    if (cleanHospitalId) {
+      if (!canonicalHospitalId) {
+        throw new Error(
+          `Hospital verification failed: patient '${patient?.patientId}' has no canonical hospitalId; unverified hospitalId '${cleanHospitalId}' is not permitted`
+        );
+      }
+      if (cleanHospitalId !== canonicalHospitalId) {
+        throw new Error(
+          `Hospital mismatch: submitted hospitalId '${cleanHospitalId}' does not match patient canonical hospitalId '${canonicalHospitalId}'`
+        );
+      }
+    }
+
+    if (cleanHospitalName) {
+      if (!canonicalHospital) {
+        throw new Error(
+          `Hospital verification failed: patient '${patient?.patientId}' has no canonical hospital name`
+        );
+      }
+      if (cleanHospitalName !== canonicalHospital) {
+        throw new Error(
+          `Hospital mismatch: submitted hospitalName '${cleanHospitalName}' does not match patient canonical hospital '${canonicalHospital}'`
+        );
+      }
+    }
+
+    if (!cleanHospitalId && !cleanHospitalName && !canonicalHospital && !canonicalHospitalId) {
+      throw new Error(`Missing hospital reference for patient '${patient?.patientId}'`);
+    }
+  }
+
+  async createCycle(
+    input: TransfusionCycleInput,
+    actor: ActorContext,
+    options: { requireCanonicalPatient?: boolean } = {}
+  ): Promise<TransfusionCycleRecord> {
     const actorScope = this.assertCoordinatorScope(actor);
 
     const patientId = extractNonEmptyString(input?.patientId);
     if (!patientId) {
       throw new Error("Missing required field: patientId");
+    }
+
+    if (options.requireCanonicalPatient) {
+      const patient = await this.store.getPatientRecord(patientId);
+      if (!patient) {
+        throw new Error(`Canonical patient record '${patientId}' not found`);
+      }
+      const patientScope = resolveScope(patient);
+      if (!isScopeAuthorized(actorScope, patientScope)) {
+        throw new Error(
+          `Unauthorized: Patient '${patientId}' is outside coordinator '${actor.userId}' organization/site scope`
+        );
+      }
+      const rawBlood = extractNonEmptyString(patient.bloodGroup || patient.blood_group || patient.bloodType);
+      const standardBg = rawBlood ? rawBlood.toUpperCase() : "";
+      if (!standardBg || !ABO_COMPATIBILITY_TABLE[standardBg]) {
+        throw new Error(`Patient '${patientId}' has missing or invalid bloodGroup`);
+      }
+      this.validateCanonicalPatientHospital(patient, input?.hospitalId, input?.hospitalName);
     }
 
     const frequencyDays = Number(input?.frequencyDays);
@@ -150,10 +228,20 @@ export class TransfusionCycleService {
     }
     parseIsoDateOnly(nextDateRaw);
 
-    const urgency: UrgencyLevel =
-      input?.urgency === "CRITICAL" || input?.urgency === "URGENT" || input?.urgency === "ROUTINE"
-        ? input.urgency
-        : "ROUTINE";
+    if (input?.hospitalId !== undefined && input.hospitalId !== null && typeof input.hospitalId !== "string") {
+      throw new Error("Invalid hospitalId");
+    }
+    if (input?.hospitalName !== undefined && input.hospitalName !== null && typeof input.hospitalName !== "string") {
+      throw new Error("Invalid hospitalName");
+    }
+
+    let urgency: UrgencyLevel = "ROUTINE";
+    if (input?.urgency !== undefined) {
+      if (input.urgency !== "CRITICAL" && input.urgency !== "URGENT" && input.urgency !== "ROUTINE") {
+        throw new Error(`Invalid urgency '${input.urgency}'. Must be 'ROUTINE', 'URGENT', or 'CRITICAL'`);
+      }
+      urgency = input.urgency;
+    }
 
     const now = new Date().toISOString();
     const cycleId = `CYC-${patientId}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
@@ -176,11 +264,35 @@ export class TransfusionCycleService {
       updatedAt: now,
     };
 
-    return this.store.createCycle(record);
+    try {
+      return await this.store.createCycle(record);
+    } catch (err: any) {
+      if (typeof err?.message === "string" && (err.message.includes("already exists") || err.message.includes("conflict"))) {
+        throw new CycleConflictError(err.message);
+      }
+      throw err;
+    }
   }
 
   async getCycle(cycleId: string): Promise<TransfusionCycleRecord | null> {
     return this.store.getCycle(cycleId);
+  }
+
+  async getCycleForActor(cycleId: string, actor: ActorContext): Promise<TransfusionCycleRecord> {
+    const cycle = await this.store.getCycle(cycleId);
+    if (!cycle) {
+      throw new CycleNotFoundError(`Transfusion cycle '${cycleId}' not found`);
+    }
+
+    if (actor.role === "patient") {
+      if (cycle.patientId !== actor.userId) {
+        throw new Error(`Unauthorized: Patient '${actor.userId}' cannot access cycle '${cycleId}'`);
+      }
+      return cycle;
+    }
+
+    this.assertCoordinatorScope(actor, cycle);
+    return cycle;
   }
 
   async getCycleByPatientId(patientId: string): Promise<TransfusionCycleRecord | null> {
@@ -191,6 +303,30 @@ export class TransfusionCycleService {
     filter: { status?: TransfusionCycleStatus; patientId?: string; dueOnOrBefore?: string } = {}
   ): Promise<TransfusionCycleRecord[]> {
     return this.store.listCycles(filter);
+  }
+
+  async listCyclesForActor(
+    actor: ActorContext,
+    options: { status?: TransfusionCycleStatus; limit?: number; offset?: number } = {}
+  ): Promise<{ cycles: TransfusionCycleRecord[]; total: number }> {
+    let all: TransfusionCycleRecord[];
+    if (actor.role === "patient") {
+      all = await this.store.listCycles({
+        ...(options.status ? { status: options.status } : {}),
+        patientId: actor.userId,
+      });
+    } else {
+      const actorScope = this.assertCoordinatorScope(actor);
+      const candidates = await this.store.listCycles(options.status ? { status: options.status } : {});
+      all = candidates.filter((c) => isScopeAuthorized(actorScope, resolveScope(c)));
+    }
+
+    all.sort((a, b) => a.nextTransfusionDate.localeCompare(b.nextTransfusionDate) || a.cycleId.localeCompare(b.cycleId));
+    const total = all.length;
+    const offset = options.offset && options.offset > 0 ? Math.floor(options.offset) : 0;
+    const limit = options.limit && options.limit > 0 ? Math.floor(options.limit) : total;
+    const cycles = limit > 0 ? all.slice(offset, offset + limit) : [];
+    return { cycles, total };
   }
 
   async updateCycle(
@@ -204,16 +340,23 @@ export class TransfusionCycleService {
       hospitalName: string;
       urgency: UrgencyLevel;
       notes: string;
+      expectedUpdatedAt: string;
     }>,
     actor: ActorContext
   ): Promise<TransfusionCycleRecord> {
-    const maxAttempts = 5;
+    const maxAttempts = patch.expectedUpdatedAt ? 1 : 5;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const existing = await this.store.getCycle(cycleId);
       if (!existing) {
-        throw new Error(`Transfusion cycle '${cycleId}' not found`);
+        throw new CycleNotFoundError(`Transfusion cycle '${cycleId}' not found`);
       }
       this.assertCoordinatorScope(actor, existing);
+
+      if (patch.expectedUpdatedAt !== undefined && existing.updatedAt !== patch.expectedUpdatedAt) {
+        throw new CycleConflictError(
+          `Concurrent modification conflict: cycle '${cycleId}' was modified (expected updatedAt '${patch.expectedUpdatedAt}', actual '${existing.updatedAt}')`
+        );
+      }
 
       const nextStatus = patch.status ?? existing.status;
       if (nextStatus !== "ACTIVE" && nextStatus !== "PAUSED") {
@@ -235,6 +378,34 @@ export class TransfusionCycleService {
           ? patch.nextTransfusionDate.trim()
           : existing.nextTransfusionDate;
       parseIsoDateOnly(nextDate);
+
+      if (patch.hospitalId !== undefined || patch.hospitalName !== undefined) {
+        if (patch.hospitalId !== undefined && patch.hospitalId !== null && typeof patch.hospitalId !== "string") {
+          throw new Error("Invalid hospitalId");
+        }
+        if (patch.hospitalName !== undefined && patch.hospitalName !== null && typeof patch.hospitalName !== "string") {
+          throw new Error("Invalid hospitalName");
+        }
+        const patient = await this.store.getPatientRecord(existing.patientId);
+        if (!patient) {
+          throw new Error(`Canonical patient record '${existing.patientId}' not found`);
+        }
+        this.validateCanonicalPatientHospital(
+          patient,
+          patch.hospitalId !== undefined ? patch.hospitalId : existing.hospitalId,
+          patch.hospitalName !== undefined ? patch.hospitalName : existing.hospitalName
+        );
+      }
+
+      if (
+        patch.nextTransfusionDate !== undefined &&
+        existing.lastDraftedDueDate &&
+        nextDate === existing.lastDraftedDueDate
+      ) {
+        throw new CycleConflictError(
+          `Schedule conflict: a draft request '${existing.lastDraftRequestId || "existing"}' was already generated for due date '${nextDate}'`
+        );
+      }
 
       const nextUrgency: UrgencyLevel =
         patch.urgency !== undefined
@@ -268,7 +439,7 @@ export class TransfusionCycleService {
       }
     }
 
-    throw new Error(`Concurrent modification conflict while updating transfusion cycle '${cycleId}'`);
+    throw new CycleConflictError(`Concurrent modification conflict while updating transfusion cycle '${cycleId}'`);
   }
 
   /**
