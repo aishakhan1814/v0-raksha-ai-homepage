@@ -219,7 +219,7 @@ function getMemoryDb() {
 
 const configuredUri = process.env.MONGODB_URI?.trim();
 const uri = configuredUri || "mongodb://127.0.0.1:27017/raksha";
-let clientPromise: Promise<any>;
+let clientPromise: Promise<any> | null = null;
 
 async function initClient() {
   if (process.env.NODE_ENV === "production" && !configuredUri) {
@@ -228,19 +228,29 @@ async function initClient() {
   }
   try {
     const mongoModule = await import("mongodb");
-    const client = new mongoModule.MongoClient(uri);
+    const clientOptions = uri.includes("serverSelectionTimeoutMS=")
+      ? undefined
+      : { serverSelectionTimeoutMS: 8000, connectTimeoutMS: 8000 };
+    const client = new mongoModule.MongoClient(uri, clientOptions);
     const connection = await client.connect();
     isInMemory = false;
     databasePersistenceMode = "mongodb";
     return connection;
-  } catch {
+  } catch (error: any) {
     if (process.env.NODE_ENV === "production") {
+      clientPromise = null;
       databasePersistenceMode = "unavailable";
+      console.error(
+        "[Database] MongoDB connection failed:",
+        error?.name || "Error",
+        error?.code || ""
+      );
       throw new DatabasePersistenceUnavailableError();
     }
     const explicitlyEnabledDevelopmentFallback =
       process.env.ALLOW_IN_MEMORY_DB === "true";
     if (!IS_NODE_TEST_RUNTIME && !explicitlyEnabledDevelopmentFallback) {
+      clientPromise = null;
       databasePersistenceMode = "unavailable";
       console.error(
         `[Database] Unable to connect to MongoDB (${configuredUri ? "configured MONGODB_URI" : uri}). ` +
@@ -258,9 +268,20 @@ async function initClient() {
   }
 }
 
-clientPromise = initClient();
+function getClientPromise(): Promise<any> {
+  if (!clientPromise) {
+    clientPromise = initClient();
+  }
+  return clientPromise;
+}
 
-export default clientPromise;
+const lazyClientPromise = {
+  then(onFulfilled?: any, onRejected?: any) {
+    return getClientPromise().then(onFulfilled, onRejected);
+  }
+};
+
+export default lazyClientPromise;
 
 export function isUsingMemoryDb(): boolean {
   return isInMemory;
@@ -272,7 +293,7 @@ export function getDatabasePersistenceMode(): "mongodb" | "ephemeral" | "connect
 
 export async function getDb() {
   try {
-    const client = await clientPromise;
+    const client = await getClientPromise();
     if (client && typeof client.db === "function") {
       const db = selectMongoDatabase(client, {
         uri: configuredUri,
