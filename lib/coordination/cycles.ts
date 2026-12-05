@@ -448,7 +448,12 @@ export class TransfusionCycleService {
    */
   async draftCycleById(
     cycleId: string,
-    options: { asOfDate?: string; windowDays?: number; actor?: ActorContext } = {}
+    options: {
+      asOfDate?: string;
+      windowDays?: number;
+      actor?: ActorContext;
+      strictHospitalVerification?: boolean;
+    } = {}
   ): Promise<CycleDraftResult> {
     const asOfDate = options.asOfDate || getTodayUtcIsoDate();
     parseIsoDateOnly(asOfDate);
@@ -652,6 +657,19 @@ export class TransfusionCycleService {
         throw new Error(`Scope mismatch between cycle '${cycle.cycleId}' and patient '${cycle.patientId}'`);
       }
 
+      if (options.strictHospitalVerification) {
+        this.validateCanonicalPatientHospital(patient, cycle.hospitalId, cycle.hospitalName);
+      } else {
+        const canonicalHospital = extractNonEmptyString(patient.hospital);
+        const canonicalHospitalId = extractNonEmptyString(patient.hospitalId);
+        if (canonicalHospital && cycle.hospitalName && cycle.hospitalName !== canonicalHospital) {
+          throw new Error(`Hospital name mismatch for cycle '${cycle.cycleId}'`);
+        }
+        if (canonicalHospitalId && cycle.hospitalId && cycle.hospitalId !== canonicalHospitalId) {
+          throw new Error(`Hospital ID mismatch for cycle '${cycle.cycleId}'`);
+        }
+      }
+
       const rawBlood = extractNonEmptyString(patient.bloodGroup || patient.blood_group || patient.bloodType);
       const standardBg = rawBlood ? rawBlood.toUpperCase() : "";
       if (!standardBg || !ABO_COMPATIBILITY_TABLE[standardBg]) {
@@ -814,9 +832,15 @@ export class TransfusionCycleService {
 
   /**
    * Scans all active cycles due within `windowDays` (default 7) and drafts each idempotently.
+   * When `actor` is a coordinator, restricts processing to cycles within that coordinator's scope.
    */
   async draftDueCycles(
-    options: { asOfDate?: string; windowDays?: number; actor?: ActorContext } = {}
+    options: {
+      asOfDate?: string;
+      windowDays?: number;
+      actor?: ActorContext;
+      strictHospitalVerification?: boolean;
+    } = {}
   ): Promise<CycleDraftResult[]> {
     const asOfDate = options.asOfDate || getTodayUtcIsoDate();
     parseIsoDateOnly(asOfDate);
@@ -826,18 +850,28 @@ export class TransfusionCycleService {
     }
     const cutoffDate = addDaysToIsoDate(asOfDate, windowDays);
 
+    let coordinatorScope: { orgId: string | null; siteId: string | null } | null = null;
+    if (options.actor?.role === "coordinator") {
+      coordinatorScope = this.assertCoordinatorScope(options.actor);
+    }
+
     const dueCycles = await this.store.listCycles({
       status: "ACTIVE",
       dueOnOrBefore: cutoffDate,
     });
 
+    const scopedCycles = coordinatorScope
+      ? dueCycles.filter((c) => isScopeAuthorized(coordinatorScope!, resolveScope(c)))
+      : dueCycles;
+
     const results: CycleDraftResult[] = [];
-    for (const cycle of dueCycles) {
+    for (const cycle of scopedCycles) {
       try {
         const res = await this.draftCycleById(cycle.cycleId, {
           asOfDate,
           windowDays,
           actor: options.actor,
+          strictHospitalVerification: options.strictHospitalVerification,
         });
         results.push(res);
       } catch (err: any) {
