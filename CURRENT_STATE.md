@@ -38,6 +38,7 @@
 - Empty transfusion/hemoglobin histories display explicit empty notices instead of fabricated numbers.
 - The decorative fake scanning counter (`7033` / `setInterval`) on `app/patient/search/page.tsx` has been removed and replaced with a truthful loading indicator.
 - Coordinator console overview (`components/raksha/console/stats-panel.tsx`), admin portal (`app/admin/page.tsx`), and donor dashboard (`app/dashboard/donor/page.tsx`) contain no hardcoded/fabricated clinical or execution defaults (no fake Step Functions, CloudWatch logs, `Dr. Meera Iyer`, `"7.6 g/dL"`, `"2026-06-15"`, or `"Mumbai"` fallbacks); empty accounts render explicit empty/unavailable states.
+- Admin portal write handlers (`app/admin/page.tsx`) use authenticated same-origin APIs (`POST /api/console/donors`, `POST /api/patients`, `DELETE /api/patient/[patientId]`) with coordinator-only org/site scope enforcement; bulk SMS outreach and donor deletion remain safely disabled without external `${apiUrl}` calls.
 
 ### Durable Persistence (MongoDB-Backed, Fail-Closed)
 - **Opt-outs:** Stored in `donor_opt_outs` (unique sparse index on `phoneNormalized`, sparse index on `donorId`).

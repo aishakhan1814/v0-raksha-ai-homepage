@@ -93,7 +93,6 @@ export default function AdminPage() {
   const [actionMessage, setActionMessage] = useState("");
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL || "https://bqg26gk0l4.execute-api.ap-south-1.amazonaws.com/dev";
 
   // The server layout authenticates and authorizes the coordinator session.
   useEffect(() => {
@@ -188,71 +187,57 @@ export default function AdminPage() {
     window.location.replace("/signin");
   }
 
-  // Delete Donor
-  async function handleDeleteDonor(donorId: string) {
-    if (!confirm(`Are you sure you want to delete Donor ${donorId}?`)) return;
+  // Delete Donor (disabled: no supported donor deletion endpoint)
+  async function handleDeleteDonor(_donorId: string) {
+    setActionMessage("Donor deletion is not supported in this portal.");
+    setTimeout(() => setActionMessage(""), 4000);
+  }
+
+  // Delete Patient (coordinator-authorized, org/site scoped)
+  async function handleDeletePatient(patientId: string) {
+    if (!patientId) {
+      setActionMessage("Cannot delete patient: missing patientId.");
+      return;
+    }
+    if (!confirm(`Are you sure you want to delete Patient ${patientId}?`)) return;
     try {
-      const res = await fetch(`${apiUrl}/donor/${donorId}`, {
+      const res = await fetch(`/api/patient/${encodeURIComponent(patientId)}`, {
         method: "DELETE",
+        credentials: "same-origin",
       });
-      if (res.ok) {
-        setActionMessage(`Donor ${donorId} deleted successfully.`);
-        // Refresh local state
-        setDonors(prev => prev.filter(d => d.donorId !== donorId));
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        setActionMessage(`Patient ${patientId} deleted successfully.`);
+        setPatients(prev => prev.filter(p => (p.patientId || p.requestId) !== patientId));
         setTimeout(() => setActionMessage(""), 4000);
       } else {
-        const errData = await res.json().catch(() => ({}));
-        alert(`Delete failed: ${errData.detail || "Server error"}`);
+        setActionMessage(`Delete failed: ${data?.error || "Server error"}`);
       }
-    } catch (err) {
-      alert("Failed to delete record. Check API connection.");
+    } catch {
+      setActionMessage("Failed to delete patient record. Check API connection.");
     }
   }
 
-  // Delete Patient
-  async function handleDeletePatient(requestId: string) {
-    if (!confirm(`Are you sure you want to delete Patient request ${requestId}?`)) return;
-    try {
-      const res = await fetch(`${apiUrl}/patient/${requestId}`, {
-        method: "DELETE",
-      });
-      if (res.ok) {
-        setActionMessage(`Patient request ${requestId} deleted successfully.`);
-        // Refresh local state
-        setPatients(prev => prev.filter(p => p.requestId !== requestId));
-        setTimeout(() => setActionMessage(""), 4000);
-      } else {
-        const errData = await res.json().catch(() => ({}));
-        alert(`Delete failed: ${errData.detail || "Server error"}`);
-      }
-    } catch (err) {
-      alert("Failed to delete record. Check API connection.");
-    }
-  }
-
-  // Register New Donor
+  // Register New Donor (coordinator-authorized)
   async function handleRegisterDonor(e: React.FormEvent) {
     e.preventDefault();
     setFormLoading(true);
     setFormSuccess("");
     setFormError("");
-    
+
     try {
-      const res = await fetch(`${apiUrl}/donor/register`, {
+      const res = await fetch("/api/console/donors", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
         body: JSON.stringify({
           ...donorForm,
-          availability: ["Weekends", "Evenings"],
-          consentShare: true,
-          consentNotify: true,
-          consentData: true,
-          consentAge: true
+          consentNotify: false,
         })
       });
-      
-      if (res.ok) {
-        const data = await res.json();
+
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
         setFormSuccess(`Donor registered successfully! ID: ${data.donorId}`);
         setDonorForm({
           firstName: "", lastName: "", phone: "", email: "", age: 25, gender: "Male",
@@ -261,43 +246,33 @@ export default function AdminPage() {
         });
         fetchDatabaseData();
       } else {
-        const errData = await res.json().catch(() => ({}));
-        setFormError(errData.detail || "Registration failed. Verify fields.");
+        setFormError(data?.error || "Registration failed. Verify fields.");
       }
-    } catch (err) {
-      setFormError("Network failure connecting to backend database registry.");
+    } catch {
+      setFormError("Network failure connecting to donor registry.");
     } finally {
       setFormLoading(false);
     }
   }
 
-  // Register New Patient
+  // Register New Patient (coordinator-authorized -> persists to patients collection)
   async function handleRegisterPatient(e: React.FormEvent) {
     e.preventDefault();
     setFormLoading(true);
     setFormSuccess("");
     setFormError("");
-    
+
     try {
-      const res = await fetch(`${apiUrl}/blood/request`, {
+      const res = await fetch("/api/patients", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...patientForm,
-          parentPhone: patientForm.phone,
-          parentName: "Guardian",
-          emergencyName: "Contact",
-          emergencyPhone: patientForm.phone,
-          emergencyRelation: "Parent",
-          donorCount: "2",
-          consent1: true,
-          consent2: true
-        })
+        credentials: "same-origin",
+        body: JSON.stringify(patientForm)
       });
-      
-      if (res.ok) {
-        const data = await res.json();
-        setFormSuccess(`Patient Request registered successfully! ID: ${data.requestId}`);
+
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        setFormSuccess(`Patient registered successfully! ID: ${data.patientId}`);
         setPatientForm({
           firstName: "", lastName: "", dob: "", gender: "",
           address: "", phone: "", email: "",
@@ -307,54 +282,23 @@ export default function AdminPage() {
         });
         fetchDatabaseData();
       } else {
-        const errData = await res.json().catch(() => ({}));
-        setFormError(errData.detail || "Registration failed. Verify fields.");
+        setFormError(data?.error || "Registration failed. Verify fields.");
       }
-    } catch (err) {
-      setFormError("Network failure connecting to backend database registry.");
+    } catch {
+      setFormError("Network failure connecting to patient registry.");
     } finally {
       setFormLoading(false);
     }
   }
 
-  // Send SMS Outreach Alert Simulation
+  // Bulk Outreach Broadcaster (intentionally disabled in this environment)
   function handleOutreachAlert(e: React.FormEvent) {
     e.preventDefault();
-    setOutreachSending(true);
-    setOutreachLogs([]);
-    
-    const matchingDonors = donors.filter(d => 
-      d.bloodType === outreachGroup && d.city.toLowerCase() === outreachCity.toLowerCase()
-    );
-
-    const logs: string[] = [
-      `[INIT] Scanning database for compatible ${outreachGroup} donors in ${outreachCity}...`,
-      `[MATCH] Found ${matchingDonors.length} matching donor profiles in DynamoDB.`
-    ];
-
-    if (matchingDonors.length === 0) {
-      logs.push(`[WARN] No matching donors found in DynamoDB. Simulating alert to standby O+ list.`);
-      logs.push(`[SMS] Alert dispatched to seed backup: Ramesh R. (+919999999999)`);
-      logs.push(`[SUCCESS] Outbound notification triggers successfully executed via Amazon SNS.`);
-    } else {
-      matchingDonors.forEach((donor, idx) => {
-        logs.push(`[SMS] Sending alert to matched donor [${idx+1}] ${donor.firstName} ${donor.lastName} (${donor.phone})`);
-        logs.push(`[SNS] Message successfully queued for delivery: "${outreachMessage}"`);
-      });
-      logs.push(`[SUCCESS] All matches alerted! Outreach Step Function orchestrator completed.`);
-    }
-
-    // Simulate logs typewriter
-    let currentIdx = 0;
-    const interval = setInterval(() => {
-      if (currentIdx < logs.length) {
-        setOutreachLogs(prev => [...prev, logs[currentIdx]]);
-        currentIdx++;
-      } else {
-        clearInterval(interval);
-        setOutreachSending(false);
-      }
-    }, 400);
+    setOutreachSending(false);
+    setOutreachLogs([
+      "[DISABLED] Bulk SMS/WhatsApp outreach is disabled in this environment (ENABLE_LIVE_NOTIFICATIONS is off).",
+      "[INFO] Individual coordinator-approved outreach is gated in the Coordinator Console (/console).",
+    ]);
   }
 
   // Filter logs logic
@@ -963,7 +907,7 @@ export default function AdminPage() {
                               <td>{p.hematologist || "—"}</td>
                               <td style={{ textAlign: "center", fontWeight: "bold" }}>{p.lastHb ? `${p.lastHb} g/dL` : "Unavailable"}</td>
                               <td>
-                                <button className="btn-action" onClick={() => handleDeletePatient(p.requestId || p.patientId || "")}>Delete</button>
+                                <button className="btn-action" onClick={() => handleDeletePatient(p.patientId || p.requestId || "")}>Delete</button>
                               </td>
                             </tr>
                           ))}
@@ -1127,9 +1071,12 @@ export default function AdminPage() {
                         />
                       </div>
 
-                      <button type="submit" className="admin-button" disabled={outreachSending}>
-                        {outreachSending ? "Typewriting Logs..." : "Dispatch Automated Outreach"}
+                      <button type="submit" className="admin-button" disabled title="Bulk outreach is disabled in this environment">
+                        Bulk Outreach Disabled (Notifications Off)
                       </button>
+                      <p style={{ fontSize: "0.78rem", color: "#9CA3AF" }}>
+                        Bulk SMS/WhatsApp outreach is disabled in this environment. Individual coordinator-approved outreach is gated in the Coordinator Console.
+                      </p>
                     </form>
 
                     {outreachLogs.length > 0 && (
@@ -1162,8 +1109,8 @@ export default function AdminPage() {
                         <span className="config-val" style={{ color: "#E8897A" }}>ap-south-1 (Mumbai)</span>
                       </div>
                       <div className="config-row">
-                        <span className="config-key">FastAPI Base Endpoint</span>
-                        <span className="config-val" style={{ fontFamily: "monospace", fontSize: "0.8rem" }}>{apiUrl}</span>
+                        <span className="config-key">API Mode</span>
+                        <span className="config-val" style={{ fontFamily: "monospace", fontSize: "0.8rem" }}>Same-origin authenticated APIs</span>
                       </div>
                     </div>
 
