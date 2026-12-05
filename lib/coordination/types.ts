@@ -195,6 +195,42 @@ export interface BloodRequestRecord {
   updatedAt: string;
 }
 
+export type TransfusionCycleStatus = "ACTIVE" | "PAUSED";
+
+export interface TransfusionCycleInput {
+  patientId: string;
+  frequencyDays: number;
+  unitsRequired?: number;
+  nextTransfusionDate: string; // YYYY-MM-DD (UTC)
+  hospitalId?: string;
+  hospitalName?: string;
+  urgency?: UrgencyLevel;
+  notes?: string;
+}
+
+export interface TransfusionCycleRecord {
+  cycleId: string;
+  patientId: string;
+  organizationId?: string;
+  orgId?: string;
+  siteId?: string;
+  frequencyDays: number;
+  unitsRequired: number;
+  nextTransfusionDate: string; // YYYY-MM-DD (UTC)
+  hospitalId?: string;
+  hospitalName?: string;
+  urgency: UrgencyLevel;
+  status: TransfusionCycleStatus;
+  lastDraftedDueDate?: string; // YYYY-MM-DD (UTC)
+  lastDraftRequestId?: string; // REQ-CYCLE-{patientId}-{dueDate}
+  lastDraftedAt?: string; // ISO 8601
+  notes?: string;
+  createdBy: string;
+  updatedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export const AuditEvent = {};
 export const BloodRequestRecord = {};
 export const DonorCandidate = {};

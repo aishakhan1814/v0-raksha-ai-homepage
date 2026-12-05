@@ -8,7 +8,14 @@
 
 import fs from "fs";
 import path from "path";
-import type { BloodRequestRecord, AuditEvent, RequestStatus, DonorOptOutRecord } from "./types.ts";
+import type {
+  BloodRequestRecord,
+  AuditEvent,
+  RequestStatus,
+  DonorOptOutRecord,
+  TransfusionCycleRecord,
+  TransfusionCycleStatus,
+} from "./types.ts";
 
 export type IdempotencyClaimState =
   | "IN_PROGRESS"
@@ -33,11 +40,13 @@ export class CoordinationPersistenceUnavailableError extends Error {
 
 export class CoordinationStore {
   private memoryRequests: Map<string, BloodRequestRecord> = new Map();
+  private memoryCycles: Map<string, TransfusionCycleRecord> = new Map();
   private memoryAuditLogs: Map<string, AuditEvent[]> = new Map();
   private memoryIdempotency: Map<string, any> = new Map();
   private memoryOptOuts: Map<string, DonorOptOutRecord> = new Map();
   private memoryWebhookDedup: Map<string, { timestamp: number; requestId?: string; donorId?: string }> = new Map();
   private cachedDonors: any[] | null = null;
+  private cachedPatients: Map<string, any> = new Map();
   private dataDir: string;
   private optOutFilePath: string;
   private dedupFilePath: string;
@@ -45,6 +54,7 @@ export class CoordinationStore {
   private dbProvider?: () => Promise<any>;
   private indexPromise: Promise<void> | null = null;
   private idempotencyIndexPromise: Promise<void> | null = null;
+  private cycleIndexPromise: Promise<void> | null = null;
 
   constructor(options: { dataDir?: string; useMongo?: boolean; dbProvider?: () => Promise<any> } = {}) {
     if ((options.dataDir || options.useMongo === false || options.dbProvider) && !process.env.NODE_TEST_CONTEXT) {
@@ -158,9 +168,48 @@ export class CoordinationStore {
           await dedupCol.createIndex({ providerMessageId: 1 }, { unique: true }).catch(() => {});
           await dedupCol.createIndex({ createdAt: 1 }, { expireAfterSeconds: 86400 }).catch(() => {});
         }
+        await this.ensureCycleIndexes(db).catch(() => {});
       } catch {}
     })();
     return this.indexPromise;
+  }
+
+  private async ensureCycleIndexes(db: any): Promise<void> {
+    if (this.cycleIndexPromise) return this.cycleIndexPromise;
+    this.cycleIndexPromise = (async () => {
+      const cyclesCol = db.collection("transfusion_cycles");
+      if (typeof cyclesCol?.createIndex !== "function") {
+        throw new CoordinationPersistenceUnavailableError(
+          "Unique indexes on transfusion_cycles cannot be verified: createIndex is unavailable."
+        );
+      }
+      const requestsCol = db.collection("blood_requests");
+      if (typeof requestsCol?.createIndex !== "function") {
+        throw new CoordinationPersistenceUnavailableError(
+          "Unique index on blood_requests cannot be verified: createIndex is unavailable."
+        );
+      }
+
+      // Required unique guarantees (must fail closed on error or existing duplicates)
+      await cyclesCol.createIndex({ cycleId: 1 }, { unique: true });
+      await cyclesCol.createIndex(
+        { patientId: 1, organizationId: 1, siteId: 1, hospitalId: 1 },
+        { unique: true }
+      );
+      await requestsCol.createIndex({ requestId: 1 }, { unique: true });
+
+      // Non-unique query indexes
+      await cyclesCol.createIndex({ patientId: 1 }).catch(() => {});
+      await cyclesCol.createIndex({ status: 1, nextTransfusionDate: 1 }).catch(() => {});
+      await cyclesCol.createIndex({ organizationId: 1, siteId: 1 }).catch(() => {});
+    })().catch((err) => {
+      this.cycleIndexPromise = null;
+      if (err instanceof CoordinationPersistenceUnavailableError) throw err;
+      throw new CoordinationPersistenceUnavailableError(
+        "Unable to establish required unique indexes on transfusion_cycles or blood_requests."
+      );
+    });
+    return this.cycleIndexPromise;
   }
 
   private async getMongoDb(): Promise<any> {
@@ -805,6 +854,72 @@ export class CoordinationStore {
   }
 
   /**
+   * Atomically reclaims an AMBIGUOUS idempotency record into IN_PROGRESS for a single recovery worker.
+   * Returns true only for the winning recovery worker; returns false if already reclaimed/completed.
+   */
+  async reclaimAmbiguousIdempotencyKey(
+    key: string,
+    ownerId: string,
+    leaseMs = 30000
+  ): Promise<boolean> {
+    if (!key || !ownerId) return false;
+    const now = Date.now();
+    const leaseExpiresAt = now + leaseMs;
+
+    if (!this.useMongo) {
+      const existing = this.memoryIdempotency.get(key);
+      if (!existing || existing.state !== "AMBIGUOUS") {
+        return false;
+      }
+      this.memoryIdempotency.set(key, {
+        ...existing,
+        state: "IN_PROGRESS" as IdempotencyClaimState,
+        ownerId,
+        leaseExpiresAt,
+        updatedAt: now,
+      });
+      return true;
+    }
+
+    try {
+      const db = await this.getMongoDb();
+      if (db?.isInMemory && process.env.NODE_TEST_CONTEXT) {
+        const existing = this.memoryIdempotency.get(key);
+        if (!existing || existing.state !== "AMBIGUOUS") {
+          return false;
+        }
+        this.memoryIdempotency.set(key, {
+          ...existing,
+          state: "IN_PROGRESS" as IdempotencyClaimState,
+          ownerId,
+          leaseExpiresAt,
+          updatedAt: now,
+        });
+        return true;
+      }
+
+      const col = db.collection("coordination_idempotency");
+      const res = await col.findOneAndUpdate(
+        { key, state: "AMBIGUOUS" },
+        {
+          $set: {
+            state: "IN_PROGRESS",
+            ownerId,
+            leaseExpiresAt,
+            updatedAt: now,
+            timestamp: now,
+          },
+        },
+        { returnDocument: "after" }
+      );
+      const doc = res?.value !== undefined ? res.value : res;
+      return !!(doc && doc.state === "IN_PROGRESS" && doc.ownerId === ownerId);
+    } catch {
+      throw new CoordinationPersistenceUnavailableError("Unable to reclaim ambiguous idempotency key.");
+    }
+  }
+
+  /**
    * Finalizes an owned idempotency claim with its outcome state and serialized record.
    * Throws CoordinationPersistenceUnavailableError if ownership was lost (matchedCount !== 1).
    */
@@ -994,15 +1109,297 @@ export class CoordinationStore {
   }
 
   /**
+   * Inserts a blood request only if `requestId` does not already exist.
+   * Existing requests (including reviewed/approved/completed ones) are never overwritten.
+   */
+  async insertRequestIfAbsent(
+    record: BloodRequestRecord
+  ): Promise<{ created: boolean; record: BloodRequestRecord }> {
+    const cloned = JSON.parse(JSON.stringify(record));
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
+        await this.ensureCycleIndexes(db);
+        const col = db.collection("blood_requests");
+        const existing = await col.findOne({ requestId: record.requestId });
+        if (existing) {
+          const { _id, ...rest } = existing;
+          const existingRecord = rest as BloodRequestRecord;
+          this.memoryRequests.set(record.requestId, existingRecord);
+          return { created: false, record: JSON.parse(JSON.stringify(existingRecord)) };
+        }
+        try {
+          const result = await col.updateOne(
+            { requestId: record.requestId },
+            { $setOnInsert: cloned },
+            { upsert: true }
+          );
+          this.assertAcknowledged(result);
+          if ((result?.upsertedCount ?? 0) === 1 || result?.upsertedId !== undefined) {
+            this.memoryRequests.set(record.requestId, cloned);
+            return { created: true, record: JSON.parse(JSON.stringify(cloned)) };
+          }
+        } catch (err: any) {
+          if (err?.code !== 11000) throw err;
+        }
+        const winner = await col.findOne({ requestId: record.requestId });
+        if (winner) {
+          const { _id, ...rest } = winner;
+          const winnerRecord = rest as BloodRequestRecord;
+          this.memoryRequests.set(record.requestId, winnerRecord);
+          return { created: false, record: JSON.parse(JSON.stringify(winnerRecord)) };
+        }
+        throw new Error("Failed to insert or read blood request.");
+      } catch (err) {
+        if (err instanceof CoordinationPersistenceUnavailableError) throw err;
+        throw new CoordinationPersistenceUnavailableError("Unable to insert blood request.");
+      }
+    }
+
+    const existing = this.memoryRequests.get(record.requestId);
+    if (existing) {
+      return { created: false, record: JSON.parse(JSON.stringify(existing)) };
+    }
+    this.memoryRequests.set(record.requestId, cloned);
+    return { created: true, record: JSON.parse(JSON.stringify(cloned)) };
+  }
+
+  /**
+   * Test-only helper to seed canonical patient records for cycle draft tests.
+   */
+  public setPatientsForTesting(patients: any[]): void {
+    if (!process.env.NODE_TEST_CONTEXT) {
+      throw new Error("setPatientsForTesting is restricted to automated tests.");
+    }
+    this.cachedPatients.clear();
+    for (const p of patients) {
+      if (p?.patientId) {
+        this.cachedPatients.set(p.patientId, JSON.parse(JSON.stringify(p)));
+      }
+    }
+  }
+
+  /**
+   * Reads the canonical patient record from MongoDB `patients` (or test cache when useMongo is false).
+   */
+  async getPatientRecord(patientId: string): Promise<any | null> {
+    if (!patientId) return null;
+    if (!this.useMongo) {
+      const p = this.cachedPatients.get(patientId);
+      return p ? JSON.parse(JSON.stringify(p)) : null;
+    }
+
+    try {
+      const db = await this.getMongoDb();
+      const doc = await db.collection("patients").findOne({ patientId });
+      if (!doc) return null;
+      const { _id, ...rest } = doc;
+      return rest;
+    } catch (err) {
+      if (err instanceof CoordinationPersistenceUnavailableError) throw err;
+      throw new CoordinationPersistenceUnavailableError("Unable to read patient record from persistent storage.");
+    }
+  }
+
+  /**
+   * Creates a recurring transfusion cycle, enforcing uniqueness on cycleId and
+   * (patientId, organizationId, siteId, hospitalId).
+   */
+  async createCycle(record: TransfusionCycleRecord): Promise<TransfusionCycleRecord> {
+    const cloned = JSON.parse(JSON.stringify(record)) as TransfusionCycleRecord;
+    const scopeFilter = {
+      patientId: record.patientId,
+      organizationId: record.organizationId ?? null,
+      siteId: record.siteId ?? null,
+      hospitalId: record.hospitalId ?? null,
+    };
+
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
+        await this.ensureCycleIndexes(db);
+        const col = db.collection("transfusion_cycles");
+        const existing = await col.findOne({
+          $or: [
+            { cycleId: record.cycleId },
+            {
+              patientId: record.patientId,
+              organizationId: record.organizationId ?? undefined,
+              siteId: record.siteId ?? undefined,
+              hospitalId: record.hospitalId ?? undefined,
+            },
+          ],
+        });
+        if (existing) {
+          throw new Error(
+            existing.cycleId === record.cycleId
+              ? `Transfusion cycle '${record.cycleId}' already exists`
+              : `Transfusion cycle already exists for patient '${record.patientId}' in this organization/site/hospital scope`
+          );
+        }
+        try {
+          const result = await col.insertOne(cloned);
+          this.assertAcknowledged(result);
+        } catch (err: any) {
+          if (err?.code === 11000) {
+            throw new Error(
+              `Transfusion cycle conflict for patient '${record.patientId}' in this organization/site/hospital scope or cycle '${record.cycleId}'`
+            );
+          }
+          throw err;
+        }
+        this.memoryCycles.set(record.cycleId, cloned);
+        return JSON.parse(JSON.stringify(cloned));
+      } catch (err: any) {
+        if (err instanceof CoordinationPersistenceUnavailableError) throw err;
+        if (typeof err?.message === "string" && err.message.includes("Transfusion cycle")) throw err;
+        throw new CoordinationPersistenceUnavailableError("Unable to persist transfusion cycle.");
+      }
+    }
+
+    if (this.memoryCycles.has(record.cycleId)) {
+      throw new Error(`Transfusion cycle '${record.cycleId}' already exists`);
+    }
+    for (const c of this.memoryCycles.values()) {
+      const sameTuple =
+        c.patientId === scopeFilter.patientId &&
+        (c.organizationId ?? null) === scopeFilter.organizationId &&
+        (c.siteId ?? null) === scopeFilter.siteId &&
+        (c.hospitalId ?? null) === scopeFilter.hospitalId;
+      if (sameTuple) {
+        throw new Error(
+          `Transfusion cycle already exists for patient '${record.patientId}' in this organization/site/hospital scope`
+        );
+      }
+    }
+    this.memoryCycles.set(record.cycleId, cloned);
+    return JSON.parse(JSON.stringify(cloned));
+  }
+
+  async getCycle(cycleId: string): Promise<TransfusionCycleRecord | null> {
+    if (!cycleId) return null;
+    if (!this.useMongo) {
+      const c = this.memoryCycles.get(cycleId);
+      return c ? JSON.parse(JSON.stringify(c)) : null;
+    }
+
+    try {
+      const db = await this.getMongoDb();
+      const doc = await db.collection("transfusion_cycles").findOne({ cycleId });
+      if (!doc) return null;
+      const { _id, ...rest } = doc;
+      return rest as TransfusionCycleRecord;
+    } catch (err) {
+      if (err instanceof CoordinationPersistenceUnavailableError) throw err;
+      throw new CoordinationPersistenceUnavailableError("Unable to read transfusion cycle from persistent storage.");
+    }
+  }
+
+  async getCycleByPatientId(patientId: string): Promise<TransfusionCycleRecord | null> {
+    if (!patientId) return null;
+    if (!this.useMongo) {
+      for (const c of this.memoryCycles.values()) {
+        if (c.patientId === patientId) return JSON.parse(JSON.stringify(c));
+      }
+      return null;
+    }
+
+    try {
+      const db = await this.getMongoDb();
+      const doc = await db.collection("transfusion_cycles").findOne({ patientId });
+      if (!doc) return null;
+      const { _id, ...rest } = doc;
+      return rest as TransfusionCycleRecord;
+    } catch (err) {
+      if (err instanceof CoordinationPersistenceUnavailableError) throw err;
+      throw new CoordinationPersistenceUnavailableError("Unable to read patient transfusion cycle from persistent storage.");
+    }
+  }
+
+  async listCycles(
+    filter: { status?: TransfusionCycleStatus; patientId?: string; dueOnOrBefore?: string } = {}
+  ): Promise<TransfusionCycleRecord[]> {
+    let list: TransfusionCycleRecord[];
+    if (!this.useMongo) {
+      list = Array.from(this.memoryCycles.values()).map((c) => JSON.parse(JSON.stringify(c)));
+    } else {
+      try {
+        const db = await this.getMongoDb();
+        const query: Record<string, any> = {};
+        if (filter.status) query.status = filter.status;
+        if (filter.patientId) query.patientId = filter.patientId;
+        if (filter.dueOnOrBefore) query.nextTransfusionDate = { $lte: filter.dueOnOrBefore };
+        const docs = await db.collection("transfusion_cycles").find(query).toArray();
+        list = docs.map(({ _id, ...rest }: any) => rest as TransfusionCycleRecord);
+      } catch (err) {
+        if (err instanceof CoordinationPersistenceUnavailableError) throw err;
+        throw new CoordinationPersistenceUnavailableError("Unable to list transfusion cycles from persistent storage.");
+      }
+    }
+
+    return list.filter((c) => {
+      if (filter.status && c.status !== filter.status) return false;
+      if (filter.patientId && c.patientId !== filter.patientId) return false;
+      if (filter.dueOnOrBefore && c.nextTransfusionDate > filter.dueOnOrBefore) return false;
+      return true;
+    });
+  }
+
+  async compareAndSwapCycle(
+    cycleId: string,
+    expectedUpdatedAt: string,
+    nextRecord: TransfusionCycleRecord
+  ): Promise<boolean> {
+    const cloned = JSON.parse(JSON.stringify(nextRecord));
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
+        const col = db.collection("transfusion_cycles");
+        if (typeof col.findOneAndUpdate === "function") {
+          const res = await col.findOneAndUpdate(
+            { cycleId, updatedAt: expectedUpdatedAt },
+            { $set: cloned },
+            { returnDocument: "after" }
+          );
+          const updatedDoc = res?.value !== undefined ? res.value : res;
+          if (!updatedDoc) return false;
+          this.memoryCycles.set(cycleId, cloned);
+          return true;
+        }
+        const result = await col.updateOne(
+          { cycleId, updatedAt: expectedUpdatedAt },
+          { $set: cloned }
+        );
+        this.assertAcknowledged(result);
+        if ((result?.matchedCount ?? 0) !== 1) return false;
+        this.memoryCycles.set(cycleId, cloned);
+        return true;
+      } catch (err) {
+        if (err instanceof CoordinationPersistenceUnavailableError) throw err;
+        throw new CoordinationPersistenceUnavailableError("Unable to atomically update transfusion cycle.");
+      }
+    }
+
+    const current = this.memoryCycles.get(cycleId);
+    if (!current || current.updatedAt !== expectedUpdatedAt) {
+      return false;
+    }
+    this.memoryCycles.set(cycleId, cloned);
+    return true;
+  }
+
+  /**
    * Resets all internal stores and removes test persistence files.
    */
   public clear(): void {
     this.memoryRequests.clear();
+    this.memoryCycles.clear();
     this.memoryAuditLogs.clear();
     this.memoryIdempotency.clear();
     this.memoryOptOuts.clear();
     this.memoryWebhookDedup.clear();
     this.cachedDonors = null;
+    this.cachedPatients.clear();
     try {
       if (!this.useMongo || process.env.NODE_TEST_CONTEXT) {
         if (fs.existsSync(this.optOutFilePath)) fs.unlinkSync(this.optOutFilePath);
