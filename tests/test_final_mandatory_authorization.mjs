@@ -23,7 +23,12 @@ function request(url, token, method = "GET") {
   return new Request(url, { method, headers: token ? { Authorization: `Bearer ${token}` } : {} });
 }
 function token(userId, role) {
-  return signJWT({ userId, role, email: `${userId}@example.test` });
+  return signJWT({
+    userId,
+    role,
+    email: `${userId}@example.test`,
+    ...(role === "coordinator" ? { orgId: "SYNTH-ORG-AUTH" } : {}),
+  });
 }
 
 before(async () => {
@@ -40,8 +45,8 @@ before(async () => {
     { transfusionId: "SYNTH-HISTORY-B", patientId: ids.patientB, date: "2025-01-02" },
   ]);
   await db.collection("appointments").insertMany([
-    { appointmentId: "SYNTH-APPT-AUTH-A", donorId: ids.donorA, patientId: ids.patientA, status: "pending" },
-    { appointmentId: "SYNTH-APPT-AUTH-B", donorId: ids.donorB, patientId: ids.patientB, status: "pending" },
+    { appointmentId: "SYNTH-APPT-AUTH-A", donorId: ids.donorA, patientId: ids.patientA, organizationId: "SYNTH-ORG-AUTH", status: "pending" },
+    { appointmentId: "SYNTH-APPT-AUTH-B", donorId: ids.donorB, patientId: ids.patientB, organizationId: "SYNTH-ORG-AUTH", status: "pending" },
   ]);
 });
 

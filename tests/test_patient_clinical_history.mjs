@@ -19,7 +19,12 @@ let db;
 const coordinatorId = "SYNTH-COORD-CLINICAL-HISTORY";
 
 function token(userId, role) {
-  return signJWT({ userId, role, email: `${userId}@example.test` });
+  return signJWT({
+    userId,
+    role,
+    email: `${userId}@example.test`,
+    ...(role === "coordinator" ? { orgId: "SYNTH-ORG-HISTORY" } : {}),
+  });
 }
 
 function request(url, sessionToken, method = "GET", body) {
@@ -43,8 +48,8 @@ beforeEach(async () => {
   patientB = `SYNTH-PATIENT-HISTORY-B-${suffix}`;
   db = await getDb();
   await db.collection("patients").insertMany([
-    { patientId: patientA, hemoglobinHistory: [{ hb: 7.4, measurementDate: null, recordedAt: "2026-01-02T00:00:00.000Z", source: "patient_self_reported", verified: false }] },
-    { patientId: patientB, hemoglobinHistory: [] },
+    { patientId: patientA, organizationId: "SYNTH-ORG-HISTORY", hemoglobinHistory: [{ hb: 7.4, measurementDate: null, recordedAt: "2026-01-02T00:00:00.000Z", source: "patient_self_reported", verified: false }] },
+    { patientId: patientB, organizationId: "SYNTH-ORG-HISTORY", hemoglobinHistory: [] },
   ]);
   await db.collection("transfusions").insertMany([
     { transfusionId: `SYNTH-TX-A-${suffix}`, patientId: patientA, date: "2026-01-01T00:00:00.000Z", hemoglobinBefore: 7.2, units: 1, reaction: null },

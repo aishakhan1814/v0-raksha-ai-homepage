@@ -1,5 +1,6 @@
 import { getDb } from "../../../../../lib/mongodb.ts";
 import { authorizeRequest } from "../../../../../lib/auth.ts";
+import { isCoordinatorAuthorizedForRecord, resolveCoordinatorScope } from "../../../../../lib/authorization/ownership.ts";
 
 export async function PUT(
   req: Request,
@@ -10,10 +11,30 @@ export async function PUT(
 
   try {
     const { appointmentId } = await params;
+    const decodedId = decodeURIComponent(appointmentId).trim();
     const db = await getDb();
 
-    const filter: Record<string, string> = { appointmentId };
-    if (auth.user.role === "donor") filter.donorId = auth.user.userId;
+    if (auth.user.role === "coordinator") {
+      const existing = await db.collection("appointments").findOne({ appointmentId: decodedId });
+      if (!existing) {
+        return Response.json(
+          { success: false, error: "Appointment not found" },
+          { status: 404 }
+        );
+      }
+      const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
+      if (!isCoordinatorAuthorizedForRecord(coordinatorScope, existing)) {
+        return Response.json(
+          { success: false, error: "Forbidden" },
+          { status: 403 }
+        );
+      }
+    }
+
+    const filter: Record<string, any> = { appointmentId: decodedId };
+    if (auth.user.role === "donor") {
+      filter.$or = [{ donorId: auth.user.userId }, { donor_id: auth.user.userId }];
+    }
     const result = await db.collection("appointments").updateOne(
       filter,
       {

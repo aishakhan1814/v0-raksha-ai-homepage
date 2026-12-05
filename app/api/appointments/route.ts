@@ -1,5 +1,6 @@
 import { getDb } from "../../../lib/mongodb.ts";
 import { authorizeRequest } from "../../../lib/auth.ts";
+import { isCoordinatorAuthorizedForRecord, resolveCoordinatorScope } from "../../../lib/authorization/ownership.ts";
 import type { Document, WithId } from "mongodb";
 
 export async function GET(req: Request) {
@@ -42,7 +43,12 @@ export async function GET(req: Request) {
     }
 
     const appointments = await db.collection("appointments").find(query).toArray();
-    let cleanAppointments = appointments.map(({ _id, ...rest }: WithId<Document>) => rest);
+    let authorizedAppointments = appointments;
+    if (auth.user.role === "coordinator") {
+      const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
+      authorizedAppointments = appointments.filter((appt: any) => isCoordinatorAuthorizedForRecord(coordinatorScope, appt));
+    }
+    let cleanAppointments = authorizedAppointments.map(({ _id, ...rest }: WithId<Document>) => rest);
 
     return Response.json(cleanAppointments);
 

@@ -1,6 +1,6 @@
-import { NextRequest, NextResponse } from "next/server";
 import { connectToDatabase } from "../../../../../lib/mongodb.ts";
 import { authorizeRequest } from "../../../../../lib/auth.ts";
+import { isCoordinatorAuthorizedForRecord, resolveCoordinatorScope } from "../../../../../lib/authorization/ownership.ts";
 import { rerankMatchesWithRAG } from "../../../../../lib/rag-matcher.ts";
 import type { Document } from "mongodb";
 
@@ -60,7 +60,7 @@ const ABO_COMPAT: Record<string, string[]> = {
 };
 
 export async function GET(
-  req: NextRequest,
+  req: Request,
   { params }: { params: Promise<{ patientId: string }> }
 ) {
   const auth = await authorizeRequest(req, ["patient", "coordinator"]);
@@ -69,7 +69,7 @@ export async function GET(
     const { patientId } = await params;
     const decodedId = decodeURIComponent(patientId).trim();
     if (auth.user.role === "patient" && decodedId !== auth.user.userId) {
-      return NextResponse.json({ success: false, error: "Forbidden" }, { status: 403 });
+      return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
     }
     const { db } = await connectToDatabase();
 
@@ -90,24 +90,33 @@ export async function GET(
     }
 
     if (!patient) {
-      return NextResponse.json({ success: false, error: "Patient not found in MongoDB" }, { status: 404 });
+      return Response.json({ success: false, error: "Patient not found in MongoDB" }, { status: 404 });
+    }
+    if (auth.user.role === "patient" && patient.patientId !== auth.user.userId) {
+      return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
+    }
+    if (auth.user.role === "coordinator") {
+      const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
+      if (!isCoordinatorAuthorizedForRecord(coordinatorScope, patient)) {
+        return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
+      }
     }
 
     const patientBlood = patient.bloodGroup || patient.blood_group;
     const patientCity = patient.city || patient.address?.split(",")?.pop()?.trim() || "";
     if (!patientBlood || !patientCity) {
-      return NextResponse.json({ success: false, error: "Patient blood group and city are required for matching" }, { status: 409 });
+      return Response.json({ success: false, error: "Patient blood group and city are required for matching" }, { status: 409 });
     }
     const patientLat = patient.latitude || 0;
     const patientLon = patient.longitude || 0;
     const diagnosis = patient.diagnosis || null;
     const antibodyHistory = patient.antibodyHistory;
     if (patient.antibodyHistorySource !== "coordinator_recorded" || !Array.isArray(antibodyHistory)) {
-      return NextResponse.json({ success: false, error: "Patient antibody history is not recorded; automated matching is unavailable pending coordinator review" }, { status: 409, headers: { "Cache-Control": "private, no-store, max-age=0, must-revalidate", Vary: "Cookie" } });
+      return Response.json({ success: false, error: "Patient antibody history is not recorded; automated matching is unavailable pending coordinator review" }, { status: 409, headers: { "Cache-Control": "private, no-store, max-age=0, must-revalidate", Vary: "Cookie" } });
     }
 
     const pCoords = getCoords(patientCity, patientLat, patientLon);
-    if (!pCoords) return NextResponse.json({ success: false, error: "Patient location is unavailable for matching" }, { status: 409 });
+    if (!pCoords) return Response.json({ success: false, error: "Patient location is unavailable for matching" }, { status: 409 });
 
     // 2. Fetch all donors from MongoDB
     let donors = await db.collection("donors").find({
@@ -119,7 +128,7 @@ export async function GET(
       ]
     }).toArray();
 
-    if (!donors || donors.length === 0) return NextResponse.json([]);
+    if (!donors || donors.length === 0) return Response.json([]);
 
     // Format donors
     const formattedDonors = donors.flatMap((d: Document) => {
@@ -313,9 +322,9 @@ export async function GET(
       };
     });
 
-    return NextResponse.json(formattedMatches);
+    return Response.json(formattedMatches);
   } catch (err: any) {
     console.error("API patient matches fetch failed:", err);
-    return NextResponse.json({ success: false, error: "Unable to load match candidates" }, { status: 500 });
+    return Response.json({ success: false, error: "Unable to load match candidates" }, { status: 500 });
   }
 }

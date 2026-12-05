@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { authorizeRequest } from "../../../../../lib/auth.ts";
+import { isCoordinatorAuthorizedForRecord, resolveCoordinatorScope } from "../../../../../lib/authorization/ownership.ts";
 import { DatabasePersistenceUnavailableError, getPersistentDb } from "../../../../../lib/mongodb.ts";
 
 type RouteContext = { params: Promise<{ patientId: string }> };
@@ -68,7 +69,7 @@ function safeHemoglobinMeasurement(measurement: any, index: number) {
   };
 }
 
-async function resolvePatientId(request: Request, params: RouteContext["params"]): Promise<{ patientId: string } | { response: Response }> {
+async function resolvePatientId(request: Request, params: RouteContext["params"]): Promise<{ patientId: string; user: any } | { response: Response }> {
   const auth = await authorizeRequest(request, ["patient", "coordinator"]);
   if (auth.errorResponse) return { response: privateJson({ success: false, error: "Authentication required" }, auth.errorResponse.status) };
   const { patientId: pathId } = await params;
@@ -77,7 +78,7 @@ async function resolvePatientId(request: Request, params: RouteContext["params"]
   if (auth.user.role === "patient" && decodedId !== auth.user.userId) {
     return { response: privateJson({ success: false, error: "Forbidden" }, 403) };
   }
-  return { patientId: auth.user.role === "patient" ? auth.user.userId : decodedId };
+  return { patientId: auth.user.role === "patient" ? auth.user.userId : decodedId, user: auth.user };
 }
 
 export async function GET(request: Request, { params }: RouteContext) {
@@ -87,6 +88,12 @@ export async function GET(request: Request, { params }: RouteContext) {
     const db = await getPersistentDb();
     const patient = await db.collection("patients").findOne({ patientId: identity.patientId });
     if (!patient) return privateJson({ success: false, error: "Patient history unavailable" }, 404);
+    if (identity.user.role === "coordinator") {
+      const coordinatorScope = await resolveCoordinatorScope(identity.user, db);
+      if (!isCoordinatorAuthorizedForRecord(coordinatorScope, patient)) {
+        return privateJson({ success: false, error: "Forbidden" }, 403);
+      }
+    }
 
     const transfusions = await db.collection("transfusions").find({
       $or: [{ patientId: identity.patientId }, { patient_id: identity.patientId }],
@@ -137,6 +144,10 @@ export async function POST(request: Request, { params }: RouteContext) {
     const db = await getPersistentDb();
     const patient = await db.collection("patients").findOne({ patientId });
     if (!patient) return privateJson({ success: false, error: "Patient history unavailable" }, 404);
+    const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
+    if (!isCoordinatorAuthorizedForRecord(coordinatorScope, patient)) {
+      return privateJson({ success: false, error: "Forbidden" }, 403);
+    }
 
     const recordedAt = new Date().toISOString();
     const record = {

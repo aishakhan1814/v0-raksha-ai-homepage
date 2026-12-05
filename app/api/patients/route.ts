@@ -1,5 +1,6 @@
 import { connectToDatabase } from "../../../lib/mongodb.ts";
 import { authorizeRequest } from "../../../lib/auth.ts";
+import { isCoordinatorAuthorizedForRecord, resolveCoordinatorScope, sanitizePatientRecord } from "../../../lib/authorization/ownership.ts";
 import type { Document, WithId } from "mongodb";
 
 export async function GET(request: Request) {
@@ -12,40 +13,43 @@ export async function GET(request: Request) {
   try {
     const { db } = await connectToDatabase();
     const url = new URL(request.url);
-    const requestedPatientId = url.searchParams.get("patientId");
+    const requestedPatientId = url.searchParams.get("patientId")?.trim() || null;
 
     let query: any = {};
 
     if (auth.user.role === "patient") {
       // SEC-04 Strict Patient Isolation:
       // A patient may strictly access ONLY their own record.
-      // If a patient attempts to access another patient's ID via query param, reject with 403.
       if (requestedPatientId && requestedPatientId !== auth.user.userId) {
         return Response.json(
           { success: false, error: "Access denied. Patients may only access their own medical records." },
           { status: 403 }
         );
       }
-
-      query = {
-        $or: [
-          { patientId: auth.user.userId },
-          ...(auth.user.email ? [{ email: auth.user.email }] : []),
-          ...(auth.user.phone ? [{ phone: auth.user.phone }] : [])
-        ]
-      };
+      query = { patientId: auth.user.userId };
     } else {
-      // Coordinator: authorized to view registry for clinical bridge coordination
+      // Coordinator: authorized to view registry within their org/site scope
       if (requestedPatientId) {
         query = { patientId: requestedPatientId };
       }
     }
 
     const patients = await db.collection("patients").find(query).toArray();
-    
+
+    let authorizedPatients = patients;
+    if (auth.user.role === "patient") {
+      authorizedPatients = patients.filter((p: any) => p.patientId === auth.user.userId);
+    } else {
+      const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
+      authorizedPatients = patients.filter((p: any) => isCoordinatorAuthorizedForRecord(coordinatorScope, p));
+      if (requestedPatientId && patients.length > 0 && authorizedPatients.length === 0) {
+        return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
+      }
+    }
+
     // Remove MongoDB _id, password hashes, and sensitive internal fields
-    const cleanPatients = patients.map(({ _id, passwordHash, password, ...rest }: WithId<Document>) => rest);
-    
+    const cleanPatients = authorizedPatients.map((p: WithId<Document>) => sanitizePatientRecord(p));
+
     return Response.json(cleanPatients);
   } catch (err: any) {
     console.error("API patients fetch failed:", err);

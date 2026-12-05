@@ -1,5 +1,6 @@
 import { connectToDatabase } from "../../../../lib/mongodb.ts";
 import { authorizeRequest } from "../../../../lib/auth.ts";
+import { isCoordinatorAuthorizedForRecord, resolveCoordinatorScope, sanitizePatientRecord } from "../../../../lib/authorization/ownership.ts";
 
 export async function GET(
   req: Request,
@@ -22,8 +23,14 @@ export async function GET(
       return Response.json({ success: false, error: "Patient not found" }, { status: 404, headers: privateHeaders });
     }
 
-    const { _id, ...cleanPatient } = patient;
-    return Response.json({ success: true, patient: cleanPatient }, { headers: privateHeaders });
+    if (auth.user.role === "coordinator") {
+      const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
+      if (!isCoordinatorAuthorizedForRecord(coordinatorScope, patient)) {
+        return Response.json({ success: false, error: "Forbidden" }, { status: 403, headers: privateHeaders });
+      }
+    }
+
+    return Response.json({ success: true, patient: sanitizePatientRecord(patient) }, { headers: privateHeaders });
   } catch (err: any) {
     return Response.json({ success: false, error: "Patient profile unavailable" }, { status: 500, headers: privateHeaders });
   }
