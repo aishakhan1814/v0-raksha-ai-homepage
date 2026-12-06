@@ -46,21 +46,23 @@ export async function POST(request: Request) {
           ])
         );
 
-    // Determine role: emails ending in @raksha.ai or accountType coordinator
+    // Determine role: emails ending in @raksha.ai or explicit staff/portal accountType
     let role = accountType || "donor";
     if (emailTrim === "admin@raksha.ai" || accountType === "coordinator") {
       role = "coordinator";
+    } else if (accountType === "blood_centre" || accountType === "lab") {
+      role = accountType;
     } else if (emailTrim.endsWith("@raksha.ai")) {
       if (accountType !== "donor" && accountType !== "patient") {
         role = "coordinator";
       }
     }
-    if (!(["patient", "donor", "coordinator"].includes(role))) {
+    if (!(["patient", "donor", "coordinator", "blood_centre", "lab"].includes(role))) {
       return clearAuthCookie(Response.json({ success: false, error: "Unsupported account role" }, { status: 400 }));
     }
-    if (role === "coordinator" && !isEmail) {
+    if ((role === "coordinator" || role === "blood_centre" || role === "lab") && !isEmail) {
       return clearAuthCookie(Response.json(
-        { success: false, error: "Coordinator login requires an email address" },
+        { success: false, error: "Staff login requires an email address" },
         { status: 400 }
       ));
     }
@@ -130,6 +132,33 @@ export async function POST(request: Request) {
       userName = userRecord.name || emailTrim.split("@")[0].toUpperCase();
       userId = userRecord.coordinatorId || "COORD-" + userName;
 
+    } else if (role === "blood_centre" || role === "lab") {
+      // Staff roles must exist in persisted staff_users collection with matching role & passwordHash
+      userRecord = await db.collection("staff_users").findOne({ email: emailTrim, role });
+      if (!userRecord || userRecord.role !== role) {
+        return clearAuthCookie(Response.json(
+          { success: false, error: "Invalid staff credentials" },
+          { status: 401 }
+        ));
+      }
+
+      const isValidStaff = await verifyPassword(password, userRecord.passwordHash);
+      if (!isValidStaff) {
+        return clearAuthCookie(Response.json(
+          { success: false, error: "Invalid staff credentials" },
+          { status: 401 }
+        ));
+      }
+
+      userName = userRecord.name || emailTrim.split("@")[0].toUpperCase();
+      userId = userRecord.staffId || userRecord.userId || userRecord._id?.toString() || "";
+      if (!userId) {
+        return clearAuthCookie(Response.json(
+          { success: false, error: "Invalid staff account configuration" },
+          { status: 401 }
+        ));
+      }
+
     } else if (role === "patient") {
       // Search in patients by email or phone
       const lookupQuery = isEmail ? { email: emailTrim } : { $or: phoneVariants.map((p) => ({ phone: p })) };
@@ -149,7 +178,7 @@ export async function POST(request: Request) {
     }
 
     // Verify password for donors and patients
-    if (role !== "coordinator") {
+    if (role === "patient" || role === "donor") {
       if (!userRecord) {
         return clearAuthCookie(Response.json(
           { success: false, error: "No account found for that email or phone number" },
@@ -200,7 +229,10 @@ export async function POST(request: Request) {
       7 * 24 * 3600 // 7 days
     );
 
-    const emailVerified = role === "coordinator" ? true : Boolean(userRecord?.emailVerified);
+    const emailVerified =
+      role === "coordinator" || role === "blood_centre" || role === "lab"
+        ? true
+        : Boolean(userRecord?.emailVerified);
 
     const response = Response.json({
       success: true,

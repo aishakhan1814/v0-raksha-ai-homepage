@@ -69,6 +69,52 @@ export function isCoordinatorAuthorizedForRecord(
   return isCoordinatorScopeAuthorized(coordinatorScope, extractScope(record));
 }
 
+/**
+ * Resolve organization/site scope for any staff role (`coordinator`, `blood_centre`, `lab`).
+ * Non-staff or invalid roles fail closed with an empty scope.
+ */
+export async function resolveStaffScope(authUser: AuthSession, db?: any): Promise<ResourceScope> {
+  if (!authUser) return { orgId: null, siteId: null };
+
+  if (authUser.role === "coordinator") {
+    return resolveCoordinatorScope(authUser, db);
+  }
+
+  if (authUser.role !== "blood_centre" && authUser.role !== "lab") {
+    return { orgId: null, siteId: null };
+  }
+
+  const sessionScope = extractScope(authUser);
+  if (!authUser.userId || !db || typeof db.collection !== "function") {
+    return sessionScope;
+  }
+
+  try {
+    const staffDoc = await db.collection("staff_users").findOne({
+      $or: [{ staffId: authUser.userId }, { userId: authUser.userId }],
+      role: authUser.role,
+    });
+    if (!staffDoc) return sessionScope;
+    const dbScope = extractScope(staffDoc);
+    return {
+      orgId: dbScope.orgId || sessionScope.orgId,
+      siteId: dbScope.siteId || sessionScope.siteId,
+    };
+  } catch {
+    return sessionScope;
+  }
+}
+
+/**
+ * Strictly enforce organization/site boundaries for staff roles (`coordinator`, `blood_centre`, `lab`).
+ */
+export function isStaffAuthorizedForRecord(
+  staffScope: ResourceScope,
+  record: any
+): boolean {
+  return isCoordinatorScopeAuthorized(staffScope, extractScope(record));
+}
+
 /** Remove internal database and credential fields before returning a patient record. */
 export function sanitizePatientRecord<T extends Record<string, any>>(patient: T): Omit<T, "_id" | "passwordHash" | "password"> {
   const { _id, passwordHash, password, ...clean } = patient;

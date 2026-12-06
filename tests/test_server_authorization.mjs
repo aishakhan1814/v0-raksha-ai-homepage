@@ -6,8 +6,17 @@ import {
   verifyAuth,
   authorizeRequest,
   authorizeCoordinator,
+  authorizeBloodCentre,
+  authorizeLab,
+  authorizeStaff,
+  authorizeScopedStaff,
+  hashPasswordSync,
   JWT_SECRET,
 } from "../lib/auth.ts";
+import { getPersistentDb } from "../lib/mongodb.ts";
+import { POST as signinPost } from "../app/api/auth/signin/route.ts";
+import { GET as authMeGet } from "../app/api/auth/me/route.ts";
+import { POST as donorRegisterPost } from "../app/api/donor/register/route.ts";
 
 test("1. Missing token returns 401 Unauthorized", async () => {
   const req = new Request("http://localhost:3000/api/console/donors");
@@ -153,4 +162,222 @@ test("7. Client-supplied role cannot bypass cryptographic verification", async (
   const auth = await authorizeCoordinator(req);
   assert.ok(auth.errorResponse);
   assert.equal(auth.errorResponse.status, 401);
+});
+
+test("8. Valid blood_centre and lab roles authorize their own guards and are denied coordinator access (403)", async () => {
+  const bloodCentreToken = signJWT(
+    { userId: "BC-001", email: "bc@apollo.test", role: "blood_centre", organizationId: "ORG-APOLLO", siteId: "SITE-HYD" },
+    JWT_SECRET
+  );
+  const labToken = signJWT(
+    { userId: "LAB-001", email: "lab@apollo.test", role: "lab", organizationId: "ORG-APOLLO", siteId: "SITE-HYD" },
+    JWT_SECRET
+  );
+
+  // Blood centre authorized on blood_centre and staff guards
+  const bcReq = new Request("http://localhost:3000/api/blood-centre", {
+    headers: { Authorization: `Bearer ${bloodCentreToken}` },
+  });
+  const bcAuth = await authorizeBloodCentre(bcReq);
+  assert.equal(bcAuth.errorResponse, undefined);
+  assert.equal(bcAuth.user.role, "blood_centre");
+  assert.equal((await authorizeStaff(bcReq)).errorResponse, undefined);
+
+  // Lab authorized on lab and staff guards
+  const labReq = new Request("http://localhost:3000/api/lab", {
+    headers: { Authorization: `Bearer ${labToken}` },
+  });
+  const labAuth = await authorizeLab(labReq);
+  assert.equal(labAuth.errorResponse, undefined);
+  assert.equal(labAuth.user.role, "lab");
+  assert.equal((await authorizeStaff(labReq)).errorResponse, undefined);
+
+  // Cross-role denials (403)
+  assert.equal((await authorizeCoordinator(bcReq)).errorResponse?.status, 403);
+  assert.equal((await authorizeCoordinator(labReq)).errorResponse?.status, 403);
+  assert.equal((await authorizeLab(bcReq)).errorResponse?.status, 403);
+  assert.equal((await authorizeBloodCentre(labReq)).errorResponse?.status, 403);
+
+  // Non-staff roles cannot pass authorizeStaff
+  const patientToken = signJWT({ userId: "PAT-1", role: "patient" }, JWT_SECRET);
+  const patReq = new Request("http://localhost:3000/api/staff", {
+    headers: { Authorization: `Bearer ${patientToken}` },
+  });
+  assert.equal((await authorizeStaff(patReq)).errorResponse?.status, 403);
+});
+
+test("9. Scoped staff authorization enforces organization and site boundaries and fails closed", async () => {
+  const hydRecord = { requestId: "REQ-HYD-1", organizationId: "ORG-APOLLO", siteId: "SITE-HYD" };
+  const blrRecord = { requestId: "REQ-BLR-1", organizationId: "ORG-APOLLO", siteId: "SITE-BLR" };
+  const otherOrgRecord = { requestId: "REQ-OTHER-1", organizationId: "ORG-OTHER", siteId: "SITE-HYD" };
+  const unscopedRecord = { requestId: "REQ-UNSCOPED-1" };
+
+  const bcHydToken = signJWT(
+    { userId: "BC-HYD", role: "blood_centre", organizationId: "ORG-APOLLO", siteId: "SITE-HYD" },
+    JWT_SECRET
+  );
+  const labOrgToken = signJWT(
+    { userId: "LAB-ORG", role: "lab", organizationId: "ORG-APOLLO" },
+    JWT_SECRET
+  );
+  const unscopedLabToken = signJWT({ userId: "LAB-NONE", role: "lab" }, JWT_SECRET);
+
+  const bcReq = new Request("http://localhost:3000/api/test", {
+    headers: { Authorization: `Bearer ${bcHydToken}` },
+  });
+  const labOrgReq = new Request("http://localhost:3000/api/test", {
+    headers: { Authorization: `Bearer ${labOrgToken}` },
+  });
+  const unscopedLabReq = new Request("http://localhost:3000/api/test", {
+    headers: { Authorization: `Bearer ${unscopedLabToken}` },
+  });
+
+  // Same org & site -> allowed
+  assert.equal((await authorizeScopedStaff(bcReq, ["blood_centre"], hydRecord)).errorResponse, undefined);
+  // Cross-site -> denied (403)
+  assert.equal((await authorizeScopedStaff(bcReq, ["blood_centre"], blrRecord)).errorResponse?.status, 403);
+  // Cross-organization -> denied (403)
+  assert.equal((await authorizeScopedStaff(bcReq, ["blood_centre"], otherOrgRecord)).errorResponse?.status, 403);
+  assert.equal((await authorizeScopedStaff(labOrgReq, ["lab"], otherOrgRecord)).errorResponse?.status, 403);
+  // Missing scope on staff or record -> fail closed (403)
+  assert.equal((await authorizeScopedStaff(bcReq, ["blood_centre"], unscopedRecord)).errorResponse?.status, 403);
+  assert.equal((await authorizeScopedStaff(unscopedLabReq, ["lab"], hydRecord)).errorResponse?.status, 403);
+});
+
+test("10. Missing or unsupported roles fail closed during JWT verification and auth", async () => {
+  const unsupportedRoleToken = signJWT({ userId: "evil-1", role: "superuser" }, JWT_SECRET);
+  const missingRoleToken = signJWT({ userId: "evil-2" }, JWT_SECRET);
+
+  assert.throws(() => verifyJWT(unsupportedRoleToken, JWT_SECRET), /invalid_token/);
+  assert.throws(() => verifyJWT(missingRoleToken, JWT_SECRET), /invalid_token/);
+
+  const reqBad = new Request("http://localhost:3000/api/staff", {
+    headers: { Authorization: `Bearer ${unsupportedRoleToken}` },
+  });
+  const authBad = await authorizeRequest(reqBad);
+  assert.equal(authBad.errorResponse?.status, 401);
+});
+
+test("11. Staff signin preserves blood_centre/lab roles & scope, and registration prevents role escalation", async () => {
+  const db = await getPersistentDb();
+  const suffix = Date.now();
+  const bcEmail = `bc.staff.${suffix}@apollo.test`;
+  const labEmail = `lab.staff.${suffix}@apollo.test`;
+  const password = "StrongStaffPassword123!";
+
+  await db.collection("staff_users").insertMany([
+    {
+      staffId: `BC-${suffix}`,
+      email: bcEmail,
+      name: "Apollo Blood Centre",
+      role: "blood_centre",
+      organizationId: "ORG-APOLLO",
+      siteId: "SITE-HYD",
+      passwordHash: hashPasswordSync(password),
+    },
+    {
+      staffId: `LAB-${suffix}`,
+      email: labEmail,
+      name: "Apollo Lab",
+      role: "lab",
+      organizationId: "ORG-APOLLO",
+      siteId: "SITE-HYD",
+      passwordHash: hashPasswordSync(password),
+    },
+  ]);
+
+  // Valid blood_centre signin preserves role and scope in /api/auth/me
+  const bcSigninRes = await signinPost(
+    new Request("http://localhost:3000/api/auth/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier: bcEmail, password, accountType: "blood_centre" }),
+    })
+  );
+  assert.equal(bcSigninRes.status, 200);
+  const bcSigninData = await bcSigninRes.json();
+  assert.equal(bcSigninData.role, "blood_centre");
+  assert.equal(bcSigninData.emailVerified, true);
+
+  const bcCookie = (bcSigninRes.headers.get("set-cookie") || "").split(";")[0];
+  const meRes = await authMeGet(
+    new Request("http://localhost:3000/api/auth/me", { headers: { Cookie: bcCookie } })
+  );
+  assert.equal(meRes.status, 200);
+  const meData = await meRes.json();
+  assert.equal(meData.user.role, "blood_centre");
+  assert.equal(meData.user.organizationId, "ORG-APOLLO");
+  assert.equal(meData.user.siteId, "SITE-HYD");
+
+  // Cannot escalate blood_centre credentials into coordinator or lab
+  const escalateCoordRes = await signinPost(
+    new Request("http://localhost:3000/api/auth/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier: bcEmail, password, accountType: "coordinator" }),
+    })
+  );
+  assert.equal(escalateCoordRes.status, 401);
+
+  const escalateLabRes = await signinPost(
+    new Request("http://localhost:3000/api/auth/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier: bcEmail, password, accountType: "lab" }),
+    })
+  );
+  assert.equal(escalateLabRes.status, 401);
+
+  // Donor registration ignores any client-supplied privileged role
+  const donorRegRes = await donorRegisterPost(
+    new Request("http://localhost:3000/api/donor/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        firstName: "Test",
+        lastName: "Donor",
+        email: `escalate.donor.${suffix}@example.test`,
+        phone: `+9198${String(suffix).slice(-8)}`,
+        password,
+        bloodType: "O+",
+        dob: "1995-05-10",
+        city: "Hyderabad",
+        role: "blood_centre",
+        accountType: "coordinator",
+      }),
+    })
+  );
+  assert.equal(donorRegRes.status, 200);
+  const donorRegData = await donorRegRes.json();
+  assert.ok(donorRegData.donorId);
+  const donorDoc = await db.collection("donors").findOne({ donorId: donorRegData.donorId });
+  assert.equal(donorDoc?.role, undefined);
+
+  // Signing in with the newly registered donor cannot escalate to blood_centre or coordinator
+  const donorAsBcRes = await signinPost(
+    new Request("http://localhost:3000/api/auth/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        identifier: `escalate.donor.${suffix}@example.test`,
+        password,
+        accountType: "blood_centre",
+      }),
+    })
+  );
+  assert.equal(donorAsBcRes.status, 401);
+
+  const donorSigninRes = await signinPost(
+    new Request("http://localhost:3000/api/auth/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        identifier: `escalate.donor.${suffix}@example.test`,
+        password,
+        accountType: "donor",
+      }),
+    })
+  );
+  assert.equal(donorSigninRes.status, 200);
+  assert.equal((await donorSigninRes.json()).role, "donor");
 });

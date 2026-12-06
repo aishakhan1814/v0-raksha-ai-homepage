@@ -1,5 +1,26 @@
 import crypto from "crypto";
 import { getPersistentDb } from "./mongodb.ts";
+import { isStaffAuthorizedForRecord, resolveStaffScope } from "./authorization/ownership.ts";
+
+export type StaffRole = "coordinator" | "blood_centre" | "lab";
+export type UserRole = StaffRole | "donor" | "patient";
+
+export const STAFF_ROLES: readonly StaffRole[] = ["coordinator", "blood_centre", "lab"] as const;
+export const VALID_USER_ROLES: readonly UserRole[] = [
+  "coordinator",
+  "blood_centre",
+  "lab",
+  "donor",
+  "patient",
+] as const;
+
+export function isValidUserRole(role: unknown): role is UserRole {
+  return typeof role === "string" && (VALID_USER_ROLES as readonly string[]).includes(role);
+}
+
+export function isStaffRole(role: unknown): role is StaffRole {
+  return typeof role === "string" && (STAFF_ROLES as readonly string[]).includes(role);
+}
 
 const DEVELOPMENT_JWT_SECRET = "super_secret_rakshaai_jwt_key";
 const configuredJwtSecret = process.env.JWT_SECRET?.trim();
@@ -17,7 +38,7 @@ export interface AuthSession {
   userId: string;
   email: string;
   phone?: string;
-  role: "coordinator" | "donor" | "patient" | string;
+  role: UserRole;
   name?: string;
   organizationId?: string;
   orgId?: string;
@@ -68,7 +89,7 @@ export function verifyJWT(token: string, secret: string = JWT_SECRET): AuthSessi
     throw new Error("expired_token");
   }
 
-  if (!payload.role) {
+  if (!isValidUserRole(payload.role)) {
     throw new Error("invalid_token");
   }
 
@@ -273,6 +294,62 @@ export async function authorizeRequest(
  */
 export async function authorizeCoordinator(req: Request) {
   return authorizeRequest(req, ["coordinator"]);
+}
+
+/**
+ * Specialized guard: strictly enforces blood_centre staff role.
+ */
+export async function authorizeBloodCentre(req: Request) {
+  return authorizeRequest(req, ["blood_centre"]);
+}
+
+/**
+ * Specialized guard: strictly enforces lab staff role.
+ */
+export async function authorizeLab(req: Request) {
+  return authorizeRequest(req, ["lab"]);
+}
+
+/**
+ * Specialized guard: allows one of the specified staff roles (default: any staff role).
+ */
+export async function authorizeStaff(
+  req: Request,
+  allowedStaffRoles: StaffRole[] = [...STAFF_ROLES]
+) {
+  return authorizeRequest(req, allowedStaffRoles);
+}
+
+/**
+ * Enforces both staff role authorization and fail-closed organization/site scope
+ * against a target record.
+ */
+export async function authorizeScopedStaff(
+  req: Request,
+  allowedStaffRoles: StaffRole[],
+  targetRecord: any,
+  db?: any
+): Promise<{ user: AuthSession; errorResponse?: never } | { user?: never; errorResponse: Response }> {
+  const auth = await authorizeRequest(req, allowedStaffRoles);
+  if (auth.errorResponse) {
+    return auth;
+  }
+
+  const scope = await resolveStaffScope(auth.user, db);
+  if (!isStaffAuthorizedForRecord(scope, targetRecord)) {
+    return {
+      errorResponse: Response.json(
+        {
+          success: false,
+          error: "Forbidden: organization or site scope mismatch",
+          code: "forbidden_scope",
+        },
+        { status: 403 }
+      ),
+    };
+  }
+
+  return { user: auth.user };
 }
 
 /**

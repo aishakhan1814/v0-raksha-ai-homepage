@@ -1,4 +1,4 @@
-import { clearAuthCookie, getRequestAuthToken, verifyAuth } from "../../../../lib/auth.ts";
+import { clearAuthCookie, getRequestAuthToken, isStaffRole, verifyAuth } from "../../../../lib/auth.ts";
 import { getDb } from "../../../../lib/mongodb.ts";
 import { resolveUserEmailVerified } from "../../../../lib/email/verification.ts";
 
@@ -6,7 +6,7 @@ export async function GET(request: Request) {
   const auth = await verifyAuth(request);
   let emailVerified = false;
   if (auth.authenticated && auth.user) {
-    if (auth.user.role === "coordinator") {
+    if (isStaffRole(auth.user.role)) {
       emailVerified = true;
     } else {
       try {
@@ -33,6 +33,9 @@ export async function GET(request: Request) {
           role: auth.user.role,
           name: auth.user.name,
           emailVerified,
+          ...(auth.user.organizationId ? { organizationId: auth.user.organizationId } : {}),
+          ...(auth.user.orgId ? { orgId: auth.user.orgId } : {}),
+          ...(auth.user.siteId ? { siteId: auth.user.siteId } : {}),
         },
       })
     : Response.json({ success: false, error: "Not authenticated" }, { status: 401 });
