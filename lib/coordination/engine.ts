@@ -1385,6 +1385,346 @@ export class CoordinationEngine {
   }
 
   /**
+   * C3 Stage 16 & 17: Records lab crossmatch compatibility outcome for a collected unit.
+   * On incompatible result, quarantines the unit and triggers backup promotion/escalation.
+   */
+  async recordCrossmatch(
+    requestId: string,
+    unitId: string,
+    compatible: boolean,
+    actor: ActorContext,
+    options: { notes?: string } = {}
+  ): Promise<BloodRequestRecord> {
+    if (actor.role !== "lab" && actor.role !== "coordinator") {
+      throw new Error(
+        `Unauthorized: Lab or coordinator authorization is required to record crossmatch (role: ${actor.role})`
+      );
+    }
+
+    const cleanUnitId = typeof unitId === "string" ? unitId.trim() : "";
+    if (!cleanUnitId) {
+      throw new Error("Missing required unitId");
+    }
+    if (typeof compatible !== "boolean") {
+      throw new Error("Invalid compatible flag: must be boolean");
+    }
+
+    let donorIdToPromote: string | null = null;
+
+    const updated = await this.withRequestLock(requestId, async () => {
+      const maxAttempts = 5;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const request = await this.store.getRequest(requestId);
+        if (!request) {
+          throw new Error(`Blood request '${requestId}' not found`);
+        }
+
+        const requestScope = resolveScope(request);
+        const actorScope = resolveScope(actor);
+        if (!isScopeAuthorized(actorScope, requestScope)) {
+          throw new Error(
+            `Unauthorized: Staff '${actor.userId}' is not authorized for request '${request.requestId}' organization/site scope`
+          );
+        }
+
+        const allowedStates: RequestStatus[] = [
+          "PARTIALLY_ACCEPTED",
+          "ACCEPTED_FULFILLED",
+          "ESCALATED",
+        ];
+        if (!allowedStates.includes(request.status)) {
+          throw new Error(
+            `Cannot record crossmatch for request '${requestId}' in status '${request.status}'`
+          );
+        }
+
+        const unitIndex = (request.collectedUnits || []).findIndex((u) => u.unitId === cleanUnitId);
+        if (unitIndex < 0) {
+          throw new Error(
+            `Collected unit '${cleanUnitId}' not found on request '${requestId}'. Donation must be recorded before crossmatch.`
+          );
+        }
+        const unit = request.collectedUnits![unitIndex];
+
+        const existingCrossmatch = (request.clinicalEvents || []).find(
+          (ev) => ev.type === "CROSSMATCH" && ev.unitId === cleanUnitId
+        );
+        if (existingCrossmatch) {
+          if (existingCrossmatch.compatible === compatible) {
+            await this.store.saveClinicalEvent(existingCrossmatch);
+            const existingAudit = (request.auditTrail || []).find(
+              (ev) => ev.metadata?.clinicalEventId === existingCrossmatch.clinicalEventId
+            );
+            if (existingAudit) await this.store.saveAuditEvent(existingAudit);
+            if (!compatible) donorIdToPromote = unit.donorId;
+            return request;
+          }
+          throw new Error(
+            `Conflict: Crossmatch outcome '${existingCrossmatch.compatible ? "COMPATIBLE" : "INCOMPATIBLE"}' already recorded for unit '${cleanUnitId}'`
+          );
+        }
+
+        const expectedUpdatedAt = request.updatedAt;
+        const prevMs = Date.parse(expectedUpdatedAt) || 0;
+        const nextTimestamp = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+        const notes = typeof options.notes === "string" && options.notes.trim() ? options.notes.trim() : undefined;
+
+        const clinicalEvent: HospitalClinicalEvent = {
+          clinicalEventId: `CLN-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+          type: "CROSSMATCH",
+          requestId: request.requestId,
+          donorId: unit.donorId,
+          unitId: cleanUnitId,
+          compatible,
+          ...(notes ? { notes } : {}),
+          recordedBy: actor.userId,
+          recordedByRole: actor.role === "lab" ? "lab" : "coordinator",
+          organizationId: request.organizationId || request.orgId,
+          orgId: request.orgId || request.organizationId,
+          siteId: request.siteId,
+          verifiedAt: nextTimestamp,
+        };
+
+        const nextUnits = [...(request.collectedUnits || [])];
+        nextUnits[unitIndex] = {
+          ...unit,
+          status: compatible ? "COMPATIBLE" : "QUARANTINED",
+        };
+
+        const action = compatible ? "CROSSMATCH_COMPATIBLE" : "CROSSMATCH_INCOMPATIBLE";
+        const auditEvent: AuditEvent = {
+          eventId: `EVT-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+          timestamp: nextTimestamp,
+          fromStatus: request.status,
+          toStatus: request.status,
+          action,
+          actorRole: actor.role,
+          actorId: actor.userId,
+          reason:
+            notes ||
+            (compatible
+              ? `Unit '${cleanUnitId}' crossmatch compatible for request '${requestId}'`
+              : `Unit '${cleanUnitId}' crossmatch incompatible and quarantined`),
+          metadata: {
+            requestId: request.requestId,
+            donorId: unit.donorId,
+            unitId: cleanUnitId,
+            compatible,
+            clinicalEventId: clinicalEvent.clinicalEventId,
+          },
+        };
+
+        const nextRecord: BloodRequestRecord = {
+          ...request,
+          collectedUnits: nextUnits,
+          clinicalEvents: [...(request.clinicalEvents || []), clinicalEvent],
+          auditTrail: [...(request.auditTrail || []), auditEvent],
+          updatedAt: nextTimestamp,
+        };
+
+        const swapped = await this.store.compareAndSwapRequest(
+          requestId,
+          expectedUpdatedAt,
+          nextRecord
+        );
+        if (swapped) {
+          await this.store.saveClinicalEvent(clinicalEvent);
+          await this.store.saveAuditEvent(auditEvent);
+          if (!compatible) donorIdToPromote = unit.donorId;
+          return nextRecord;
+        }
+      }
+
+      throw new Error(`Concurrent modification conflict while recording crossmatch for request '${requestId}'`);
+    });
+
+    if (!compatible && donorIdToPromote) {
+      return this.promoteBackupDonor(
+        requestId,
+        donorIdToPromote,
+        {
+          userId: actor.userId,
+          role: "system",
+          organizationId: actor.organizationId,
+          orgId: actor.orgId,
+          siteId: actor.siteId,
+        },
+        "SCREENING_FAILED"
+      );
+    }
+
+    return updated;
+  }
+
+  /**
+   * C3 Stage 18: Authorizes a crossmatch-compatible collected unit for transfusion.
+   */
+  async authorizeUnit(
+    requestId: string,
+    unitId: string,
+    actor: ActorContext,
+    options: { transfusionScheduledAt?: string; notes?: string } = {}
+  ): Promise<BloodRequestRecord> {
+    if (actor.role !== "lab" && actor.role !== "coordinator") {
+      throw new Error(
+        `Unauthorized: Lab or coordinator authorization is required to authorize unit (role: ${actor.role})`
+      );
+    }
+
+    const cleanUnitId = typeof unitId === "string" ? unitId.trim() : "";
+    if (!cleanUnitId) {
+      throw new Error("Missing required unitId");
+    }
+
+    if (options.transfusionScheduledAt !== undefined) {
+      if (
+        typeof options.transfusionScheduledAt !== "string" ||
+        Number.isNaN(Date.parse(options.transfusionScheduledAt))
+      ) {
+        throw new Error("Invalid transfusionScheduledAt: must be a valid ISO-8601 timestamp");
+      }
+    }
+
+    return this.withRequestLock(requestId, async () => {
+      const maxAttempts = 5;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const request = await this.store.getRequest(requestId);
+        if (!request) {
+          throw new Error(`Blood request '${requestId}' not found`);
+        }
+
+        const requestScope = resolveScope(request);
+        const actorScope = resolveScope(actor);
+        if (!isScopeAuthorized(actorScope, requestScope)) {
+          throw new Error(
+            `Unauthorized: Staff '${actor.userId}' is not authorized for request '${request.requestId}' organization/site scope`
+          );
+        }
+
+        const allowedStates: RequestStatus[] = [
+          "PARTIALLY_ACCEPTED",
+          "ACCEPTED_FULFILLED",
+          "ESCALATED",
+        ];
+        if (!allowedStates.includes(request.status)) {
+          throw new Error(
+            `Cannot authorize unit for request '${requestId}' in status '${request.status}'`
+          );
+        }
+
+        const unitIndex = (request.collectedUnits || []).findIndex((u) => u.unitId === cleanUnitId);
+        if (unitIndex < 0) {
+          throw new Error(`Collected unit '${cleanUnitId}' not found on request '${requestId}'`);
+        }
+        const unit = request.collectedUnits![unitIndex];
+
+        const crossmatchEvent = (request.clinicalEvents || []).find(
+          (ev) => ev.type === "CROSSMATCH" && ev.unitId === cleanUnitId
+        );
+        if (!crossmatchEvent || crossmatchEvent.compatible !== true || unit.status === "QUARANTINED") {
+          throw new Error(
+            `Cannot authorize unit '${cleanUnitId}' without a COMPATIBLE crossmatch result`
+          );
+        }
+
+        const existingAuthorizedIds = Array.isArray(request.authorizedUnitIds)
+          ? request.authorizedUnitIds
+          : request.authorizedUnitId
+          ? [request.authorizedUnitId]
+          : [];
+
+        if (unit.status === "AUTHORIZED" || existingAuthorizedIds.includes(cleanUnitId)) {
+          const existingEvent = (request.clinicalEvents || []).find(
+            (ev) => ev.type === "UNIT_AUTHORIZED" && ev.unitId === cleanUnitId
+          );
+          if (existingEvent) await this.store.saveClinicalEvent(existingEvent);
+          const existingAudit = (request.auditTrail || []).find(
+            (ev) => ev.action === "UNIT_AUTHORIZED" && ev.metadata?.unitId === cleanUnitId
+          );
+          if (existingAudit) await this.store.saveAuditEvent(existingAudit);
+          return request;
+        }
+
+        const expectedUpdatedAt = request.updatedAt;
+        const prevMs = Date.parse(expectedUpdatedAt) || 0;
+        const nextTimestamp = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+        const scheduledAt = options.transfusionScheduledAt
+          ? new Date(options.transfusionScheduledAt).toISOString()
+          : undefined;
+        const notes = typeof options.notes === "string" && options.notes.trim() ? options.notes.trim() : undefined;
+
+        const clinicalEvent: HospitalClinicalEvent = {
+          clinicalEventId: `CLN-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+          type: "UNIT_AUTHORIZED",
+          requestId: request.requestId,
+          donorId: unit.donorId,
+          unitId: cleanUnitId,
+          compatible: true,
+          ...(scheduledAt ? { transfusionScheduledAt: scheduledAt } : {}),
+          ...(notes ? { notes } : {}),
+          recordedBy: actor.userId,
+          recordedByRole: actor.role === "lab" ? "lab" : "coordinator",
+          organizationId: request.organizationId || request.orgId,
+          orgId: request.orgId || request.organizationId,
+          siteId: request.siteId,
+          verifiedAt: nextTimestamp,
+        };
+
+        const nextUnits = [...(request.collectedUnits || [])];
+        nextUnits[unitIndex] = {
+          ...unit,
+          status: "AUTHORIZED",
+        };
+
+        const auditEvent: AuditEvent = {
+          eventId: `EVT-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+          timestamp: nextTimestamp,
+          fromStatus: request.status,
+          toStatus: request.status,
+          action: "UNIT_AUTHORIZED",
+          actorRole: actor.role,
+          actorId: actor.userId,
+          reason: notes || `Authorized compatible unit '${cleanUnitId}' for transfusion`,
+          metadata: {
+            requestId: request.requestId,
+            donorId: unit.donorId,
+            unitId: cleanUnitId,
+            clinicalEventId: clinicalEvent.clinicalEventId,
+            ...(scheduledAt ? { transfusionScheduledAt: scheduledAt } : {}),
+          },
+        };
+
+        const nextRecord: BloodRequestRecord = {
+          ...request,
+          collectedUnits: nextUnits,
+          unitAuthorized: true,
+          authorizedUnitId: cleanUnitId,
+          authorizedUnitIds: Array.from(new Set([...existingAuthorizedIds, cleanUnitId])),
+          authorizedBy: actor.userId,
+          authorizedAt: nextTimestamp,
+          ...(scheduledAt ? { transfusionScheduledAt: scheduledAt } : {}),
+          clinicalEvents: [...(request.clinicalEvents || []), clinicalEvent],
+          auditTrail: [...(request.auditTrail || []), auditEvent],
+          updatedAt: nextTimestamp,
+        };
+
+        const swapped = await this.store.compareAndSwapRequest(
+          requestId,
+          expectedUpdatedAt,
+          nextRecord
+        );
+        if (swapped) {
+          await this.store.saveClinicalEvent(clinicalEvent);
+          await this.store.saveAuditEvent(auditEvent);
+          return nextRecord;
+        }
+      }
+
+      throw new Error(`Concurrent modification conflict while authorizing unit for request '${requestId}'`);
+    });
+  }
+
+  /**
    * Assistive ML Ranking Helper (Non-Clinical Soft Signal)
    *
    * IMPORTANT: ML is an assistive retention/responsiveness signal ONLY.
@@ -1927,6 +2267,16 @@ export class CoordinationEngine {
     const completableStates: RequestStatus[] = ["ACCEPTED_FULFILLED", "ESCALATED"];
     if (!completableStates.includes(request.status)) {
       throw new Error(`Cannot complete request in state '${request.status}'. Must be 'ACCEPTED_FULFILLED' or 'ESCALATED'`);
+    }
+
+    const hasClinicalWorkflow =
+      (Array.isArray(request.clinicalEvents) && request.clinicalEvents.length > 0) ||
+      (Array.isArray(request.collectedUnits) && request.collectedUnits.length > 0) ||
+      request.unitAuthorized === false;
+    if (hasClinicalWorkflow && request.unitAuthorized !== true) {
+      throw new Error(
+        `Cannot complete request '${requestId}' before a compatible unit is authorized for transfusion`
+      );
     }
 
     this.validateTransition(request.status, "COMPLETED");

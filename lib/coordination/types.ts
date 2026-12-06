@@ -166,7 +166,7 @@ export interface IdempotencyRecord {
 
 export interface HospitalClinicalEvent {
   clinicalEventId: string;
-  type: "SCREENING" | "DONATION";
+  type: "SCREENING" | "DONATION" | "CROSSMATCH" | "UNIT_AUTHORIZED";
   requestId: string;
   donorId: string;
   outcome?: "PASSED" | "FAILED";
@@ -174,8 +174,11 @@ export interface HospitalClinicalEvent {
   unitId?: string;
   collectedUnits?: number;
   collectedAt?: string;
+  compatible?: boolean;
+  notes?: string;
+  transfusionScheduledAt?: string;
   recordedBy: string;
-  recordedByRole: "coordinator" | "blood_centre";
+  recordedByRole: "coordinator" | "blood_centre" | "lab";
   organizationId?: string;
   orgId?: string;
   siteId?: string;
@@ -190,6 +193,7 @@ export interface CollectedUnitRecord {
   recordedBy: string;
   recordedByRole: "coordinator" | "blood_centre";
   clinicalEventId: string;
+  status?: "COLLECTED" | "COMPATIBLE" | "QUARANTINED" | "AUTHORIZED";
 }
 
 export interface BloodRequestRecord {
@@ -221,6 +225,12 @@ export interface BloodRequestRecord {
   notifications: NotificationRecord[];
   clinicalEvents?: HospitalClinicalEvent[];
   collectedUnits?: CollectedUnitRecord[];
+  unitAuthorized?: boolean;
+  authorizedUnitId?: string;
+  authorizedUnitIds?: string[];
+  authorizedBy?: string;
+  authorizedAt?: string;
+  transfusionScheduledAt?: string;
   inboundResponses?: InboundWebhookRecord[];
   lastResponseAt?: string;
   invalidResponsesCount?: number;
