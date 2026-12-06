@@ -143,6 +143,9 @@ export interface BloodRequestRecord {
   mlPrioritization?: MLPrioritization;
   clinicalMatchingStatus?: { status: "READY" } | { status: "BLOCKED"; reason: "antibody_history_not_recorded" };
   approvedCandidateIds: string[];
+  assignedCoordinatorId?: string;
+  assignedCoordinatorName?: string;
+  assignedAt?: string;
   requiredDonors: number;
   acceptedDonorsCount: number;
   declinedDonorsCount: number;
@@ -380,6 +383,32 @@ export default function CoordinationDashboard() {
       }
     } catch (err: any) {
       setError(err.message || "Network error creating request");
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleClaimRequest = async () => {
+    if (!selectedRequest) return;
+    try {
+      setActionLoading(true);
+      setError(null);
+      const res = await fetch(`/api/coordination/requests/${selectedRequest.requestId}/assign`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        showNotification(`Request ${selectedRequest.requestId} assigned to you.`);
+        await fetchRequestDetails(selectedRequest.requestId);
+        await fetchRequests();
+      } else {
+        setError(data.error || "Failed to claim request");
+      }
+    } catch (err: any) {
+      setError(err.message || "Network error claiming request");
     } finally {
       setActionLoading(false);
     }
@@ -1089,6 +1118,12 @@ export default function CoordinationDashboard() {
                       {selectedRequest.status}
                     </span>
                   </div>
+                  <div>
+                    <span className="text-raksha-muted block">Coordinator Owner</span>
+                    <span className="font-mono text-raksha-white/90 block">
+                      {selectedRequest.assignedCoordinatorName || selectedRequest.assignedCoordinatorId || "Unassigned (Shared Queue)"}
+                    </span>
+                  </div>
                 </div>
 
                 {/* SLA Escalation Alert Banner */}
@@ -1115,6 +1150,20 @@ export default function CoordinationDashboard() {
                 {/* Lifecycle Action Bar */}
                 <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-raksha-wine/10">
                   <div className="flex items-center gap-2">
+                    {/* Claim Request Button (C1 Shared Queue Ownership) */}
+                    {!selectedRequest.assignedCoordinatorId &&
+                      selectedRequest.status !== "COMPLETED" &&
+                      selectedRequest.status !== "CANCELLED" &&
+                      selectedRequest.status !== "COORDINATOR_REJECTED" && (
+                        <button
+                          onClick={handleClaimRequest}
+                          disabled={actionLoading}
+                          className="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 rounded-lg text-xs font-semibold text-amber-200 transition-colors flex items-center gap-1.5"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          Claim Request
+                        </button>
+                      )}
                     {/* Run Matching Button */}
                     {selectedRequest.candidates.length === 0 && selectedRequest.status !== "CANCELLED" && (
                       <button

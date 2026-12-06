@@ -897,6 +897,133 @@ export class CoordinationEngine {
   }
 
   /**
+   * C1: Claims or reassigns a blood request in the shared organization queue to an authorized coordinator.
+   * Uses per-request serialization + optimistic CAS to prevent duplicate/concurrent assignment races.
+   */
+  async assignCoordinator(
+    requestId: string,
+    actor: ActorContext,
+    options: {
+      assigneeCoordinatorId?: string;
+      assigneeCoordinatorName?: string;
+      allowReassign?: boolean;
+      reason?: string;
+    } = {}
+  ): Promise<BloodRequestRecord> {
+    if (actor.role !== "coordinator") {
+      throw new Error(
+        `Unauthorized: Coordinator authorization is required to assign requests (role: ${actor.role})`
+      );
+    }
+
+    const targetCoordinatorId =
+      typeof options.assigneeCoordinatorId === "string" && options.assigneeCoordinatorId.trim()
+        ? options.assigneeCoordinatorId.trim()
+        : actor.userId;
+
+    if (!targetCoordinatorId || !targetCoordinatorId.trim()) {
+      throw new Error("Missing required coordinator identifier for assignment");
+    }
+
+    return this.withRequestLock(requestId, async () => {
+      const maxAttempts = 5;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const request = await this.store.getRequest(requestId);
+        if (!request) {
+          throw new Error(`Blood request '${requestId}' not found`);
+        }
+
+        this.assertCoordinatorRequestScope(request, actor);
+
+        const terminalStatuses: RequestStatus[] = [
+          "COMPLETED",
+          "CANCELLED",
+          "COORDINATOR_REJECTED",
+        ];
+        if (terminalStatuses.includes(request.status)) {
+          throw new Error(
+            `Cannot assign coordinator for request '${requestId}' in terminal status '${request.status}'`
+          );
+        }
+
+        if (request.assignedCoordinatorId === targetCoordinatorId) {
+          // Reconcile the persisted assignment audit event into coordination_audit_logs
+          // in case an earlier attempt succeeded CAS but failed audit-log persistence.
+          const latestAssignEvent = [...(request.auditTrail || [])]
+            .reverse()
+            .find(
+              (ev) =>
+                (ev.action === "COORDINATOR_ASSIGNED" || ev.action === "COORDINATOR_REASSIGNED") &&
+                ev.metadata?.assignedCoordinatorId === targetCoordinatorId
+            );
+          if (latestAssignEvent) {
+            await this.store.saveAuditEvent(latestAssignEvent);
+          }
+          return request;
+        }
+
+        if (
+          request.assignedCoordinatorId &&
+          request.assignedCoordinatorId !== targetCoordinatorId &&
+          !options.allowReassign
+        ) {
+          throw new Error(
+            `Conflict: Request '${requestId}' is already assigned to coordinator '${request.assignedCoordinatorId}'`
+          );
+        }
+
+        const expectedUpdatedAt = request.updatedAt;
+        const prevMs = Date.parse(expectedUpdatedAt) || 0;
+        const nextTimestamp = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+        const isReassignment = Boolean(request.assignedCoordinatorId);
+        const action = isReassignment ? "COORDINATOR_REASSIGNED" : "COORDINATOR_ASSIGNED";
+
+        const event: AuditEvent = {
+          eventId: `EVT-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+          timestamp: nextTimestamp,
+          fromStatus: request.status,
+          toStatus: request.status,
+          action,
+          actorRole: actor.role,
+          actorId: actor.userId,
+          reason:
+            options.reason ||
+            (isReassignment
+              ? `Reassigned request from '${request.assignedCoordinatorId}' to '${targetCoordinatorId}'`
+              : `Assigned request to coordinator '${targetCoordinatorId}'`),
+          metadata: {
+            requestId: request.requestId,
+            previousCoordinatorId: request.assignedCoordinatorId || null,
+            assignedCoordinatorId: targetCoordinatorId,
+          },
+        };
+
+        const nextRecord: BloodRequestRecord = {
+          ...request,
+          assignedCoordinatorId: targetCoordinatorId,
+          assignedCoordinatorName:
+            options.assigneeCoordinatorName?.trim() || targetCoordinatorId,
+          assignedAt: nextTimestamp,
+          auditTrail: [...(request.auditTrail || []), event],
+          updatedAt: nextTimestamp,
+        };
+
+        const swapped = await this.store.compareAndSwapRequest(
+          requestId,
+          expectedUpdatedAt,
+          nextRecord
+        );
+        if (swapped) {
+          await this.store.saveAuditEvent(event);
+          return nextRecord;
+        }
+      }
+
+      throw new Error(`Concurrent modification conflict while assigning coordinator for request '${requestId}'`);
+    });
+  }
+
+  /**
    * Assistive ML Ranking Helper (Non-Clinical Soft Signal)
    *
    * IMPORTANT: ML is an assistive retention/responsiveness signal ONLY.

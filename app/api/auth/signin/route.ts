@@ -129,8 +129,19 @@ export async function POST(request: Request) {
         ));
       }
 
+      const canonicalCoordinatorId =
+        typeof userRecord.coordinatorId === "string" && userRecord.coordinatorId.trim()
+          ? userRecord.coordinatorId.trim()
+          : "";
+      if (!canonicalCoordinatorId) {
+        return clearAuthCookie(Response.json(
+          { success: false, error: "Invalid coordinator account configuration" },
+          { status: 401 }
+        ));
+      }
+
       userName = userRecord.name || emailTrim.split("@")[0].toUpperCase();
-      userId = userRecord.coordinatorId || "COORD-" + userName;
+      userId = canonicalCoordinatorId;
 
     } else if (role === "blood_centre" || role === "lab") {
       // Staff roles must exist in persisted staff_users collection with matching role & passwordHash

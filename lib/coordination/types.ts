@@ -178,6 +178,9 @@ export interface BloodRequestRecord {
     | { status: "APPLIED"; modelVersion: string }
     | { status: "UNAVAILABLE"; reason: string };
   approvedCandidateIds: string[];
+  assignedCoordinatorId?: string;
+  assignedCoordinatorName?: string;
+  assignedAt?: string;
   requiredDonors: number;
   acceptedDonorsCount: number;
   declinedDonorsCount: number;
