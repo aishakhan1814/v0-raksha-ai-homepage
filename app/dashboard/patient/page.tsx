@@ -5,6 +5,10 @@ import { useLanguage, Language } from "@/context/LanguageContext";
 import { endCurrentSession } from "@/lib/client-session";
 import { EmailVerificationBanner } from "@/components/raksha/email-verification-banner";
 import {
+  PatientProgressTimeline,
+  type PatientTimelineRequest,
+} from "@/components/raksha/patient-timeline";
+import {
   XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, Area, AreaChart,
 } from "recharts";
@@ -586,6 +590,9 @@ export default function PatientDashboard() {
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
   const [userEmail, setUserEmail] = useState("");
   const [emailVerified, setEmailVerified] = useState<boolean | null>(null);
+  const [timelineRequests, setTimelineRequests] = useState<PatientTimelineRequest[]>([]);
+  const [timelineState, setTimelineState] = useState<"loading" | "ready" | "empty" | "error">("loading");
+  const [timelineError, setTimelineError] = useState<string | undefined>(undefined);
   const [nextTransfusion, setNextTransfusion] = useState("");
   const countdown = useCountdown(nextTransfusion);
 
@@ -620,6 +627,9 @@ export default function PatientDashboard() {
       setHistory([]);
       setHemoglobinHistory([]);
       setHistoryState("loading");
+      setTimelineRequests([]);
+      setTimelineState("loading");
+      setTimelineError(undefined);
       setNextTransfusion("");
       try {
         let loggedInEmail = null;
@@ -720,6 +730,31 @@ export default function PatientDashboard() {
           if (historyErr?.name === "AbortError" || controller.signal.aborted) return;
           setHistoryState("unavailable");
           console.error("Failed to load transfusion history:", historyErr);
+        }
+
+        // Fetch Patient Longitudinal Progress Timeline (C4)
+        try {
+          const timelineRes = await fetch(`/api/patient/${encodeURIComponent(patientId)}/timeline`, {
+            cache: "no-store",
+            signal: controller.signal,
+          });
+          if (timelineRes.ok) {
+            const timelineData = await timelineRes.json();
+            if (timelineData?.success && Array.isArray(timelineData.requests)) {
+              setTimelineRequests(timelineData.requests);
+              setTimelineState(timelineData.requests.length > 0 ? "ready" : "empty");
+            } else {
+              setTimelineState("error");
+              setTimelineError("Unable to load request timeline.");
+            }
+          } else {
+            setTimelineState("error");
+            setTimelineError("Unable to load request timeline.");
+          }
+        } catch (timelineErr: any) {
+          if (timelineErr?.name === "AbortError" || controller.signal.aborted) return;
+          setTimelineState("error");
+          setTimelineError("Unable to load request timeline.");
         }
 
         // Care memory chat history handled via global ChatWidget
@@ -894,6 +929,13 @@ export default function PatientDashboard() {
             onVerified={refreshVerificationStatus}
           />
           {PANELS[active]}
+          {active === "home" && (
+            <PatientProgressTimeline
+              requests={timelineRequests}
+              state={timelineState}
+              errorMessage={timelineError}
+            />
+          )}
         </div>
       </main>
 
