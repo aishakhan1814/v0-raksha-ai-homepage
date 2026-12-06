@@ -1286,7 +1286,7 @@ export class CoordinationEngine {
   async recordDonorResponse(
     requestId: string,
     donorId: string,
-    response: "ACCEPTED" | "DECLINED" | "OPTED_OUT",
+    response: "ACCEPTED" | "DECLINED" | "DEFERRED" | "OPTED_OUT",
     actor: ActorContext,
     optionsOrNotes?: string | {
       notes?: string;
@@ -1329,9 +1329,10 @@ export class CoordinationEngine {
 
     if (response === "ACCEPTED") {
       request.acceptedDonorsCount++;
-    } else {
+    } else if (response === "DECLINED" || response === "OPTED_OUT") {
       request.declinedDonorsCount++;
     }
+    // DEFERRED does not increment acceptedDonorsCount or declinedDonorsCount.
 
     let nextStatus: RequestStatus = request.status;
 
@@ -1341,7 +1342,14 @@ export class CoordinationEngine {
       nextStatus = "PARTIALLY_ACCEPTED";
     }
 
-    const action = response === "ACCEPTED" ? "DONOR_ACCEPTED" : response === "OPTED_OUT" ? "DONOR_OPTED_OUT" : "DONOR_DECLINED";
+    const action =
+      response === "ACCEPTED"
+        ? "DONOR_ACCEPTED"
+        : response === "OPTED_OUT"
+        ? "DONOR_OPTED_OUT"
+        : response === "DEFERRED"
+        ? "DONOR_DEFERRED"
+        : "DONOR_DECLINED";
 
     if (nextStatus !== request.status) {
       this.validateTransition(request.status, nextStatus);

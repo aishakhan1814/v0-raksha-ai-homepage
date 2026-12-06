@@ -24,6 +24,7 @@ export type DonorResponseStatus =
   | "PENDING"
   | "ACCEPTED"
   | "DECLINED"
+  | "DEFERRED"
   | "TIMED_OUT"
   | "OPTED_OUT";
 
@@ -133,7 +134,7 @@ export interface InboundWebhookRecord {
   providerMessageId: string;
   fromPhoneMasked: string;
   rawMessage: string;
-  normalizedResponse: "ACCEPTED" | "DECLINED" | "HELP" | "OPT_OUT" | "UNKNOWN";
+  normalizedResponse: "ACCEPTED" | "DECLINED" | "DEFER" | "HELP" | "OPT_OUT" | "UNKNOWN";
   donorId?: string;
   status: "PROCESSED" | "IGNORED_DUPLICATE" | "INVALID" | "REJECTED_UNMATCHED";
   error?: string;

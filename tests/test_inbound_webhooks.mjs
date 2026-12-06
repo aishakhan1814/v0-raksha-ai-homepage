@@ -846,3 +846,165 @@ test("20. Persistent Webhook Deduplication: message IDs survive deduplicator reb
 
   dedup2.clear();
 });
+
+test("21. DEFER Normalization: converts deferral variants to DEFER while keeping ambiguous text UNKNOWN", () => {
+  const deferVariants = [
+    "DEFER",
+    "deferred",
+    "later",
+    "busy",
+    "postpone",
+    "reschedule",
+    "not today",
+    "not now",
+    "next week",
+    "another time",
+    "defer REQ-12345"
+  ];
+
+  for (const text of deferVariants) {
+    const res = normalizeInboundResponse(text);
+    assert.equal(res.intent, "DEFER", `Expected '${text}' to normalize to DEFER, got ${res.intent}`);
+    assert.ok(res.confidence >= 0.85);
+  }
+
+  const withId = normalizeInboundResponse("defer REQ-9988");
+  assert.equal(withId.intent, "DEFER");
+  assert.equal(withId.extractedRequestId, "REQ-9988");
+
+  // Ambiguous phrasing remains UNKNOWN
+  const ambiguous = normalizeInboundResponse("Maybe later this week???");
+  assert.equal(ambiguous.intent, "UNKNOWN");
+
+  // Existing ACCEPT / DECLINE unchanged
+  assert.equal(normalizeInboundResponse("YES").intent, "ACCEPTED");
+  assert.equal(normalizeInboundResponse("NO").intent, "DECLINED");
+});
+
+test("22. WebhookProcessor DEFER Handling: records DEFERRED without accepting, scheduling, or fulfilling request", async () => {
+  const { engine, processor, store } = createHarness();
+  const request = await setupActiveOutreachRequest(engine);
+  const smsAdapter = new SmsWebhookAdapter();
+
+  const req = new Request("http://localhost/api/coordination/webhooks/sms", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-mock-signature": "valid-mock-signature",
+      "x-webhook-timestamp": new Date().toISOString()
+    }
+  });
+
+  const result = await processor.processWebhook(
+    smsAdapter,
+    req,
+    JSON.stringify({
+      From: "+919876543210",
+      Body: "not today",
+      MessageSid: `SM-DEFER-${Date.now()}`
+    })
+  );
+
+  assert.equal(result.success, true);
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.intent, "DEFER");
+  assert.equal(result.duplicate, false);
+  assert.equal(result.donorId, "DNR-HYD-001");
+  assert.match(result.replyMessage || "", /will not be scheduled/i);
+
+  const updated = await store.getRequest(request.requestId);
+  assert.equal(updated.status, "AWAITING_RESPONSES");
+  assert.equal(updated.acceptedDonorsCount, 0);
+  assert.equal(updated.declinedDonorsCount, 0);
+  const candidate = updated.candidates.find((c) => c.donorId === "DNR-HYD-001");
+  assert.equal(candidate.responseStatus, "DEFERRED");
+  assert.equal(candidate.responseChannel, "SMS");
+
+  const auditActions = updated.auditTrail.map((a) => a.action);
+  assert.ok(auditActions.includes("DONOR_DEFERRED"));
+  assert.ok(!auditActions.includes("DONOR_ACCEPTED"));
+});
+
+test("23. DEFER Duplicate & Idempotency: duplicate providerMessageId and repeat donor responses are ignored safely", async () => {
+  const { engine, processor, store } = createHarness();
+  const request = await setupActiveOutreachRequest(engine);
+  const smsAdapter = new SmsWebhookAdapter();
+  const msgSid = `SM-DEFER-DUP-${Date.now()}`;
+
+  const makeReq = () =>
+    new Request("http://localhost/api/coordination/webhooks/sms", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-mock-signature": "valid-mock-signature",
+        "x-webhook-timestamp": new Date().toISOString()
+      }
+    });
+
+  const first = await processor.processWebhook(
+    smsAdapter,
+    makeReq(),
+    JSON.stringify({ From: "+919876543210", Body: "defer", MessageSid: msgSid })
+  );
+  assert.equal(first.success, true);
+  assert.equal(first.duplicate, false);
+  assert.equal(first.intent, "DEFER");
+
+  // Same providerMessageId -> deduplicated
+  const dupMsg = await processor.processWebhook(
+    smsAdapter,
+    makeReq(),
+    JSON.stringify({ From: "+919876543210", Body: "defer", MessageSid: msgSid })
+  );
+  assert.equal(dupMsg.success, true);
+  assert.equal(dupMsg.duplicate, true);
+
+  // Different providerMessageId from already-deferred donor (even with YES) -> idempotently ignored
+  const secondMsg = await processor.processWebhook(
+    smsAdapter,
+    makeReq(),
+    JSON.stringify({ From: "+919876543210", Body: "YES", MessageSid: `${msgSid}-2` })
+  );
+  assert.equal(secondMsg.success, true);
+  assert.equal(secondMsg.duplicate, true);
+
+  const updated = await store.getRequest(request.requestId);
+  assert.equal(updated.acceptedDonorsCount, 0);
+  const candidate = updated.candidates.find((c) => c.donorId === "DNR-HYD-001");
+  assert.equal(candidate.responseStatus, "DEFERRED");
+});
+
+test("24. DEFER Security Safeguard: rejects DEFER with explicit request ID from sender without outreach record (403)", async () => {
+  const { engine, processor, store } = createHarness();
+  const request = await setupActiveOutreachRequest(engine);
+  const smsAdapter = new SmsWebhookAdapter();
+
+  const req = new Request("http://localhost/api/coordination/webhooks/sms", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-mock-signature": "valid-mock-signature",
+      "x-webhook-timestamp": new Date().toISOString()
+    }
+  });
+
+  // Unknown/unreached phone attempting to defer an active request by ID
+  const result = await processor.processWebhook(
+    smsAdapter,
+    req,
+    JSON.stringify({
+      From: "+919999900000",
+      Body: `defer ${request.requestId}`,
+      MessageSid: `SM-UNAUTH-DEFER-${Date.now()}`
+    })
+  );
+
+  assert.equal(result.success, false);
+  assert.equal(result.statusCode, 403);
+  assert.equal(result.error, "unverified_outreach");
+  assert.equal(result.intent, "DEFER");
+
+  const unchanged = await store.getRequest(request.requestId);
+  assert.equal(unchanged.acceptedDonorsCount, 0);
+  assert.equal(unchanged.declinedDonorsCount, 0);
+});

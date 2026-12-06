@@ -6,7 +6,7 @@
  */
 
 export type WebhookChannel = "SMS" | "WHATSAPP";
-export type NormalizedIntent = "ACCEPTED" | "DECLINED" | "HELP" | "OPT_OUT" | "UNKNOWN";
+export type NormalizedIntent = "ACCEPTED" | "DECLINED" | "DEFER" | "HELP" | "OPT_OUT" | "UNKNOWN";
 
 export interface InboundMessage {
   provider: string; // e.g. "twilio_sms", "meta_whatsapp", "mock"

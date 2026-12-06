@@ -2,7 +2,7 @@
  * RAKSHAI INBOUND RESPONSE NORMALIZER
  * 
  * Normalizes free-form donor text messages (SMS / WhatsApp) into deterministic
- * clinical intents: ACCEPTED, DECLINED, HELP, or UNKNOWN.
+ * clinical intents: ACCEPTED, DECLINED, DEFER, HELP, OPT_OUT, or UNKNOWN.
  * 
  * Also extracts embedded Request IDs and normalizes donor telephone numbers.
  */
@@ -79,6 +79,27 @@ const OPT_OUT_TOKENS = new Set([
   "optout",
   "opt out",
   "opt-out"
+]);
+
+const DEFER_TOKENS = new Set([
+  "defer",
+  "deferred",
+  "later",
+  "busy",
+  "postpone",
+  "reschedule",
+  "not today",
+  "not now",
+  "next week",
+  "another time",
+  "baad mein"
+]);
+
+const UNAMBIGUOUS_DEFER_WORDS = new Set([
+  "defer",
+  "deferred",
+  "postpone",
+  "reschedule"
 ]);
 
 /**
@@ -195,6 +216,16 @@ export function normalizeInboundResponse(rawMessage?: string): NormalizedRespons
     };
   }
 
+  if (DEFER_TOKENS.has(cleaned)) {
+    return {
+      intent: "DEFER",
+      confidence: 1.0,
+      originalText,
+      cleanedText: cleaned,
+      extractedRequestId
+    };
+  }
+
   // 4. Tokenized word-level matching
   const words = cleaned.split(" ").filter((w) => w.length > 0);
 
@@ -205,6 +236,15 @@ export function normalizeInboundResponse(rawMessage?: string): NormalizedRespons
       return {
         intent: "OPT_OUT",
         confidence: 0.95,
+        originalText,
+        cleanedText: cleaned,
+        extractedRequestId
+      };
+    }
+    if (DEFER_TOKENS.has(first)) {
+      return {
+        intent: "DEFER",
+        confidence: 0.9,
         originalText,
         cleanedText: cleaned,
         extractedRequestId
@@ -253,7 +293,18 @@ export function normalizeInboundResponse(rawMessage?: string): NormalizedRespons
 
   const hasAccept = words.some((w) => ACCEPT_TOKENS.has(w));
   const hasDecline = words.some((w) => DECLINE_TOKENS.has(w));
+  const hasDefer = words.some((w) => UNAMBIGUOUS_DEFER_WORDS.has(w));
   const hasHelp = words.some((w) => HELP_TOKENS.has(w));
+
+  if (hasDefer && !hasAccept && !hasDecline) {
+    return {
+      intent: "DEFER",
+      confidence: 0.85,
+      originalText,
+      cleanedText: cleaned,
+      extractedRequestId
+    };
+  }
 
   if (hasAccept && !hasDecline) {
     return {

@@ -7,7 +7,7 @@
  * - Replay protection & timestamp freshness validation
  * - Message deduplication by providerMessageId
  * - Sliding-window rate limiting
- * - Semantic intent normalization (ACCEPTED, DECLINED, HELP, UNKNOWN)
+ * - Semantic intent normalization (ACCEPTED, DECLINED, DEFER, HELP, OPT_OUT, UNKNOWN)
  * - Deterministic outreach record validation (never trusts unverified IDs)
  * - Integration with CoordinationEngine state machine and audit trail
  * - Zero PII logging
@@ -403,11 +403,18 @@ export class WebhookProcessor {
     targetRequest.inboundResponses.push(webhookLogRecord);
     targetRequest.lastResponseAt = nowIso;
 
+    const engineResponse: "ACCEPTED" | "DECLINED" | "DEFERRED" =
+      normalized.intent === "DEFER"
+        ? "DEFERRED"
+        : normalized.intent === "ACCEPTED"
+        ? "ACCEPTED"
+        : "DECLINED";
+
     // Record response through engine (enforcing state transition rules and audit event)
     const updated = await this.engine.recordDonorResponse(
       targetRequest.requestId,
       targetDonorId,
-      normalized.intent,
+      engineResponse,
       {
         userId: targetDonorId,
         role: "donor"
@@ -425,11 +432,17 @@ export class WebhookProcessor {
     updated.lastResponseAt = nowIso;
     await store.saveRequest(updated);
 
-    const replyText = (
-      `Raksha AI: Thank you! Your response (${normalized.intent}) for Blood Request ` +
-      `${updated.requestId} at ${updated.input.hospital} has been confirmed. ` +
-      `Our care coordinator will contact you with scheduling instructions.`
-    );
+    const replyText =
+      normalized.intent === "DEFER"
+        ? (
+          `Raksha AI: Thank you for letting us know. Your deferral (${normalized.intent}) for Blood Request ` +
+          `${updated.requestId} has been recorded, and you will not be scheduled for this request.`
+        )
+        : (
+          `Raksha AI: Thank you! Your response (${normalized.intent}) for Blood Request ` +
+          `${updated.requestId} at ${updated.input.hospital} has been confirmed. ` +
+          `Our care coordinator will contact you with scheduling instructions.`
+        );
 
     return {
       success: true,
