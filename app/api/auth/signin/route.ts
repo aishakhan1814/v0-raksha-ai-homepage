@@ -225,6 +225,21 @@ export async function POST(request: Request) {
         ? userRecord.siteId.trim()
         : undefined;
 
+    const isDemoAccount = Boolean(userRecord?.isDemo);
+    if (
+      isDemoAccount &&
+      (process.env.NODE_ENV === "production" ||
+        Boolean(process.env.VERCEL) ||
+        process.env.VERCEL_ENV === "production" ||
+        process.env.VERCEL_ENV === "preview" ||
+        process.env.ENABLE_DEMO_MODE !== "true")
+    ) {
+      return clearAuthCookie(Response.json(
+        { success: false, error: "Demo accounts are disabled in this environment" },
+        { status: 403 }
+      ));
+    }
+
     // Generate JWT token with verified role and identity claims
     const token = signJWT(
       {
@@ -234,7 +249,8 @@ export async function POST(request: Request) {
         role: role,
         name: resolvedName,
         ...(resolvedOrganizationId ? { organizationId: resolvedOrganizationId, orgId: resolvedOrganizationId } : {}),
-        ...(resolvedSiteId ? { siteId: resolvedSiteId } : {})
+        ...(resolvedSiteId ? { siteId: resolvedSiteId } : {}),
+        ...(isDemoAccount ? { isDemo: true } : {}),
       },
       JWT_SECRET,
       7 * 24 * 3600 // 7 days
@@ -253,7 +269,17 @@ export async function POST(request: Request) {
       name: resolvedName,
       userId: userId,
       emailVerified,
-      user: { id: userId, userId, email: resolvedEmail, phone: resolvedPhone, role, name: resolvedName, emailVerified }
+      ...(isDemoAccount ? { isDemo: true } : {}),
+      user: {
+        id: userId,
+        userId,
+        email: resolvedEmail,
+        phone: resolvedPhone,
+        role,
+        name: resolvedName,
+        emailVerified,
+        ...(isDemoAccount ? { isDemo: true } : {}),
+      },
     });
 
     return setAuthCookie(response, token);

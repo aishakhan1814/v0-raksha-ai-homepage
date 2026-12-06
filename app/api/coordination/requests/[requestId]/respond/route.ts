@@ -1,4 +1,5 @@
 import { getCoordinationEngine } from "../../../../../../lib/coordination/engine.ts";
+import { getPersistentDb } from "../../../../../../lib/mongodb.ts";
 
 export async function POST(
   req: Request,
@@ -21,6 +22,21 @@ export async function POST(
   }
 
   try {
+    let isDemoDonor = false;
+    if (
+      process.env.NODE_ENV !== "production" &&
+      !process.env.VERCEL &&
+      process.env.VERCEL_ENV !== "production" &&
+      process.env.VERCEL_ENV !== "preview" &&
+      process.env.ENABLE_DEMO_MODE === "true"
+    ) {
+      try {
+        const db = await getPersistentDb();
+        const donorDoc = await db.collection("donors").findOne({ donorId });
+        isDemoDonor = Boolean(donorDoc?.isDemo);
+      } catch {}
+    }
+
     const engine = getCoordinationEngine();
     const updated = await engine.recordDonorResponse(
       requestId,
@@ -28,7 +44,8 @@ export async function POST(
       response,
       {
         userId: donorId,
-        role: "donor"
+        role: "donor",
+        ...(isDemoDonor ? { isDemo: true } : {}),
       },
       {
         notes,

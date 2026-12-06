@@ -23,7 +23,8 @@ export async function POST(
       {
         userId: auth.user.userId,
         role: "coordinator",
-        email: auth.user.email
+        email: auth.user.email,
+        ...(auth.user.isDemo === true ? { isDemo: true } : {}),
       },
       body.notes
     );

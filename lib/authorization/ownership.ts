@@ -3,6 +3,7 @@ import type { AuthSession } from "../auth.ts";
 export interface ResourceScope {
   orgId: string | null;
   siteId: string | null;
+  isDemo?: boolean;
 }
 
 export function extractNonEmptyString(value: unknown): string | null {
@@ -13,6 +14,7 @@ export function extractScope(record: any): ResourceScope {
   return {
     orgId: extractNonEmptyString(record?.organizationId) || extractNonEmptyString(record?.orgId),
     siteId: extractNonEmptyString(record?.siteId),
+    ...(record?.isDemo === true ? { isDemo: true } : {}),
   };
 }
 
@@ -20,6 +22,7 @@ export function isCoordinatorScopeAuthorized(
   coordinator: ResourceScope,
   resource: ResourceScope
 ): boolean {
+  if (Boolean(coordinator.isDemo) !== Boolean(resource.isDemo)) return false;
   if (!coordinator.orgId && !coordinator.siteId) return false;
   if (!resource.orgId && !resource.siteId) return false;
 
@@ -149,11 +152,15 @@ export async function verifyAndResolvePersistedStaffScope(
     if ((sessionEmail || docEmail) && sessionEmail !== docEmail) {
       return { status: 403, error: "Forbidden: coordinator session email does not match coordinator record." };
     }
+    if (Boolean(authUser.isDemo) !== Boolean(doc?.isDemo)) {
+      return { status: 403, error: "Forbidden: demo/production identity mismatch." };
+    }
     const dbScope = extractScope(doc);
     return {
       scope: {
         orgId: dbScope.orgId || sessionScope.orgId,
         siteId: dbScope.siteId || sessionScope.siteId,
+        ...(doc?.isDemo === true ? { isDemo: true } : {}),
       },
     };
   }
@@ -175,11 +182,15 @@ export async function verifyAndResolvePersistedStaffScope(
     if (sessionEmail && docEmail && sessionEmail !== docEmail) {
       return { status: 403, error: "Forbidden: staff session email does not match staff record." };
     }
+    if (Boolean(authUser.isDemo) !== Boolean(doc?.isDemo)) {
+      return { status: 403, error: "Forbidden: demo/production identity mismatch." };
+    }
     const dbScope = extractScope(doc);
     return {
       scope: {
         orgId: dbScope.orgId || sessionScope.orgId,
         siteId: dbScope.siteId || sessionScope.siteId,
+        ...(doc?.isDemo === true ? { isDemo: true } : {}),
       },
     };
   }

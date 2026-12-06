@@ -26,6 +26,8 @@ export interface SanitizedRequestTimeline {
   createdAt: string;
   updatedAt: string;
   transfusionScheduledAt?: string;
+  demoRunId?: string;
+  demoRunStartedAt?: string;
   events: SanitizedTimelineEvent[];
 }
 
@@ -255,7 +257,19 @@ export function buildSanitizedTimelineForRequest(
   const referencedClinicalIds = new Set<string>();
   const events: SanitizedTimelineEvent[] = [];
 
-  for (const ev of request.auditTrail || []) {
+  const demoRunCutoffMs =
+    (request as any).isDemo === true &&
+    typeof (request as any).demoRunStartedAt === "string"
+      ? Date.parse((request as any).demoRunStartedAt)
+      : Number.NaN;
+  const scopedAuditTrail = Number.isFinite(demoRunCutoffMs)
+    ? (request.auditTrail || []).filter((ev) => {
+        const ts = Date.parse(ev?.timestamp);
+        return Number.isFinite(ts) && ts >= demoRunCutoffMs;
+      })
+    : request.auditTrail || [];
+
+  for (const ev of scopedAuditTrail) {
     if (typeof ev?.metadata?.clinicalEventId === "string" && ev.metadata.clinicalEventId) {
       referencedClinicalIds.add(ev.metadata.clinicalEventId);
     }
@@ -293,6 +307,12 @@ export function buildSanitizedTimelineForRequest(
     updatedAt: request.updatedAt,
     ...(request.transfusionScheduledAt
       ? { transfusionScheduledAt: request.transfusionScheduledAt }
+      : {}),
+    ...((request as any).isDemo === true && typeof (request as any).demoRunId === "string"
+      ? { demoRunId: (request as any).demoRunId }
+      : {}),
+    ...((request as any).isDemo === true && typeof (request as any).demoRunStartedAt === "string"
+      ? { demoRunStartedAt: (request as any).demoRunStartedAt }
       : {}),
     events,
   };
@@ -342,6 +362,13 @@ export async function GET(
       return Response.json(
         { success: false, error: "Patient not found" },
         { status: 404, headers: privateHeaders }
+      );
+    }
+
+    if (Boolean(auth.user.isDemo) !== Boolean(patient?.isDemo)) {
+      return Response.json(
+        { success: false, error: "Forbidden" },
+        { status: 403, headers: privateHeaders }
       );
     }
 

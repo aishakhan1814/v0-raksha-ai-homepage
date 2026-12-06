@@ -23,6 +23,10 @@ export async function GET(
       return Response.json({ success: false, error: "Patient not found" }, { status: 404, headers: privateHeaders });
     }
 
+    if (Boolean(auth.user.isDemo) !== Boolean(patient?.isDemo)) {
+      return Response.json({ success: false, error: "Forbidden" }, { status: 403, headers: privateHeaders });
+    }
+
     if (auth.user.role === "coordinator") {
       const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
       if (!isCoordinatorAuthorizedForRecord(coordinatorScope, patient)) {
@@ -60,6 +64,10 @@ export async function DELETE(
     const patient = await db.collection("patients").findOne({ patientId: decodedId });
     if (!patient) {
       return Response.json({ success: false, error: "Patient not found" }, { status: 404, headers: privateHeaders });
+    }
+
+    if (Boolean(auth.user.isDemo) !== Boolean(patient?.isDemo)) {
+      return Response.json({ success: false, error: "Forbidden" }, { status: 403, headers: privateHeaders });
     }
 
     const coordinatorScope = await resolveCoordinatorScope(auth.user, db);

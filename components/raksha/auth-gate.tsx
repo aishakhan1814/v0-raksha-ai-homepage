@@ -4,17 +4,17 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { ShieldAlert, LogOut, LayoutDashboard } from "lucide-react";
 import { clearPrivateClientState, endCurrentSession } from "../../lib/client-session";
+import { isPublicAuthRoute } from "../../lib/demo/route-guard";
 
 interface AuthGateProps {
   children: React.ReactNode;
 }
 
-const PUBLIC_ROUTES = [
-  "/signin",
-  "/register/donor",
-  "/register/patient",
-  "/forgot-password",
-];
+const DEMO_CLIENT_FLAGS = {
+  nodeEnv: process.env.NODE_ENV,
+  nextPublicDemoMode: process.env.NEXT_PUBLIC_DEMO_MODE,
+  nextPublicVercelEnv: process.env.NEXT_PUBLIC_VERCEL_ENV,
+};
 
 function dashboardForRole(role: string): string {
   if (role === "coordinator") return "/console";
@@ -48,7 +48,7 @@ export default function AuthGate({ children }: AuthGateProps) {
         setIsAuthenticated(false);
         setUser(null);
         setLoading(true);
-        if (!nextIdentity && !PUBLIC_ROUTES.includes(pathname)) {
+        if (!nextIdentity && !isPublicAuthRoute(pathname, DEMO_CLIENT_FLAGS)) {
           window.location.replace("/signin");
           return;
         }
@@ -64,7 +64,7 @@ export default function AuthGate({ children }: AuthGateProps) {
       setUser(nextUser);
       setIsAuthenticated(Boolean(nextUser));
       if (!nextUser) clearPrivateClientState();
-      if (!nextUser && !PUBLIC_ROUTES.includes(pathname)) {
+      if (!nextUser && !isPublicAuthRoute(pathname, DEMO_CLIENT_FLAGS)) {
         window.location.replace("/signin");
         return;
       }
@@ -91,7 +91,7 @@ export default function AuthGate({ children }: AuthGateProps) {
       setUser(null);
       setIsAuthenticated(false);
       clearPrivateClientState();
-      if (!PUBLIC_ROUTES.includes(pathname)) window.location.replace("/signin");
+      if (!isPublicAuthRoute(pathname, DEMO_CLIENT_FLAGS)) window.location.replace("/signin");
       else setLoading(false);
     }
   }, [pathname]);
@@ -100,7 +100,7 @@ export default function AuthGate({ children }: AuthGateProps) {
     setLoading(true);
     void checkSession();
     const accountChanged = () => {
-      if (!PUBLIC_ROUTES.includes(pathname)) setLoading(true);
+      if (!isPublicAuthRoute(pathname, DEMO_CLIENT_FLAGS)) setLoading(true);
       void checkSession(true);
     };
     const sessionEnding = () => {
@@ -108,7 +108,7 @@ export default function AuthGate({ children }: AuthGateProps) {
       clearPrivateClientState();
       setUser(null);
       setIsAuthenticated(false);
-      if (!PUBLIC_ROUTES.includes(pathname)) setLoading(true);
+      if (!isPublicAuthRoute(pathname, DEMO_CLIENT_FLAGS)) setLoading(true);
     };
     const storageChanged = (event: StorageEvent) => { if (event.key === "raksha_session_signal") accountChanged(); };
     const onFocus = () => { void checkSession(); };

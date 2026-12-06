@@ -1,5 +1,11 @@
 import { authorizeRequest } from "../../../../lib/auth.ts";
+import {
+  extractScope,
+  isCoordinatorScopeAuthorized,
+  verifyAndResolvePersistedStaffScope,
+} from "../../../../lib/authorization/ownership.ts";
 import { getCoordinationEngine } from "../../../../lib/coordination/engine.ts";
+import { getPersistentDb } from "../../../../lib/mongodb.ts";
 import type { BloodRequestRecord } from "../../../../lib/coordination/types.ts";
 
 function sanitizeRequestForRole(request: BloodRequestRecord, role: string) {
@@ -50,6 +56,8 @@ export async function POST(req: Request) {
       organizationId: _ignoredOrgId,
       orgId: _ignoredShortOrgId,
       siteId: _ignoredSiteId,
+      isDemo: _ignoredIsDemo,
+      demoLabel: _ignoredDemoLabel,
       ...sanitizedBody
     } = body || {};
 
@@ -60,6 +68,7 @@ export async function POST(req: Request) {
       organizationId: auth.user.organizationId,
       orgId: auth.user.orgId,
       siteId: auth.user.siteId,
+      ...(auth.user.isDemo === true ? { isDemo: true } : {}),
     });
 
     return Response.json({
@@ -76,8 +85,8 @@ export async function POST(req: Request) {
 }
 
 export async function GET(req: Request) {
-  // Authorize: Coordinators and Patients can view requests
-  const auth = await authorizeRequest(req, ["coordinator", "patient"]);
+  // Authorize: Coordinators, Blood Centre, Lab, and Patients can view scoped requests
+  const auth = await authorizeRequest(req, ["coordinator", "blood_centre", "lab", "patient"]);
   if (auth.errorResponse) {
     return auth.errorResponse;
   }
@@ -88,10 +97,28 @@ export async function GET(req: Request) {
     const engine = getCoordinationEngine();
     const requests = await engine.getStore().listRequests(statusFilter || undefined);
 
-    // If non-coordinator (e.g. patient), restrict to their own requests
-    const filtered = auth.user.role === "coordinator"
-      ? requests
-      : requests.filter((r) => r.input.patientId === auth.user.userId);
+    const demoScopedRequests = requests.filter(
+      (r) => Boolean((r as any).isDemo) === Boolean(auth.user.isDemo)
+    );
+
+    let filtered: BloodRequestRecord[] = [];
+    if (auth.user.role === "blood_centre" || auth.user.role === "lab") {
+      const db = await getPersistentDb();
+      const staffScopeResult = await verifyAndResolvePersistedStaffScope(auth.user, db);
+      if ("error" in staffScopeResult) {
+        return Response.json(
+          { success: false, error: staffScopeResult.error },
+          { status: staffScopeResult.status }
+        );
+      }
+      filtered = demoScopedRequests.filter((r) =>
+        isCoordinatorScopeAuthorized(staffScopeResult.scope, extractScope(r))
+      );
+    } else if (auth.user.role === "coordinator") {
+      filtered = demoScopedRequests;
+    } else {
+      filtered = demoScopedRequests.filter((r) => r.input.patientId === auth.user.userId);
+    }
 
     const sanitizedRequests = filtered.map((r) => sanitizeRequestForRole(r, auth.user.role));
 

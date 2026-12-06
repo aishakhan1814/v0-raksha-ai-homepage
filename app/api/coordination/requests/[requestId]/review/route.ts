@@ -45,7 +45,8 @@ export async function POST(
         email: auth.user.email,
         organizationId: auth.user.organizationId,
         orgId: auth.user.orgId,
-        siteId: auth.user.siteId
+        siteId: auth.user.siteId,
+        ...(auth.user.isDemo === true ? { isDemo: true } : {}),
       },
       {
         selectedDonorIds,

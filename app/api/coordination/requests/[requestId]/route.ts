@@ -1,11 +1,17 @@
 import { authorizeRequest } from "../../../../../lib/auth.ts";
+import {
+  extractScope,
+  isCoordinatorScopeAuthorized,
+  verifyAndResolvePersistedStaffScope,
+} from "../../../../../lib/authorization/ownership.ts";
 import { getCoordinationEngine } from "../../../../../lib/coordination/engine.ts";
+import { getPersistentDb } from "../../../../../lib/mongodb.ts";
 
 export async function GET(
   req: Request,
   { params }: { params: Promise<{ requestId: string }> }
 ) {
-  const auth = await authorizeRequest(req, ["coordinator", "patient"]);
+  const auth = await authorizeRequest(req, ["coordinator", "blood_centre", "lab", "patient"]);
   if (auth.errorResponse) {
     return auth.errorResponse;
   }
@@ -19,6 +25,30 @@ export async function GET(
       { success: false, error: `Blood request '${requestId}' not found` },
       { status: 404 }
     );
+  }
+
+  if (Boolean((request as any).isDemo) !== Boolean(auth.user.isDemo)) {
+    return Response.json(
+      { success: false, error: "Forbidden: demo/production boundary mismatch" },
+      { status: 403 }
+    );
+  }
+
+  if (auth.user.role === "blood_centre" || auth.user.role === "lab") {
+    const db = await getPersistentDb();
+    const staffScopeResult = await verifyAndResolvePersistedStaffScope(auth.user, db);
+    if ("error" in staffScopeResult) {
+      return Response.json(
+        { success: false, error: staffScopeResult.error },
+        { status: staffScopeResult.status }
+      );
+    }
+    if (!isCoordinatorScopeAuthorized(staffScopeResult.scope, extractScope(request))) {
+      return Response.json(
+        { success: false, error: "Forbidden: staff is outside request organization/site scope" },
+        { status: 403 }
+      );
+    }
   }
 
   // Patients can only view their own requests

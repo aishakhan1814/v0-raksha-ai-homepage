@@ -54,6 +54,7 @@ export interface ActorContext {
   organizationId?: string;
   orgId?: string;
   siteId?: string;
+  isDemo?: boolean;
 }
 
 function extractNonEmptyScopeString(value: unknown): string | null {
@@ -258,6 +259,11 @@ export class CoordinationEngine {
    */
   private assertCoordinatorRequestScope(request: BloodRequestRecord, actor: ActorContext): void {
     if (actor.role !== "coordinator") return;
+    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
+      throw new Error(
+        `Unauthorized: Demo/production boundary mismatch for request '${request.requestId}'`
+      );
+    }
     const requestScope = resolveScope(request);
     const actorScope = resolveScope(actor);
     if (!isScopeAuthorized(actorScope, requestScope)) {
@@ -339,14 +345,19 @@ export class CoordinationEngine {
       organizationId: _ignoredInputOrgId,
       orgId: _ignoredInputShortOrgId,
       siteId: _ignoredInputSiteId,
+      isDemo: _ignoredInputIsDemo,
+      demoLabel: _ignoredInputDemoLabel,
       ...safeInput
-    } = input;
+    } = input as any;
 
     const record: BloodRequestRecord = {
       requestId,
       status: "CREATED",
       ...(actorScope.orgId ? { organizationId: actorScope.orgId, orgId: actorScope.orgId } : {}),
       ...(actorScope.siteId ? { siteId: actorScope.siteId } : {}),
+      ...(actor.isDemo === true
+        ? { isDemo: true, demoLabel: "SIMULATED_ACADEMIC_DEMO" }
+        : {}),
       input: {
         ...safeInput,
         bloodGroup: standardBg,
@@ -610,6 +621,10 @@ export class CoordinationEngine {
     const request = await this.store.getRequest(requestId);
     if (!request) {
       throw new Error(`Blood request '${requestId}' not found`);
+    }
+
+    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
+      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
     }
 
     this.validateTransition(request.status, "MATCHING");
@@ -1060,7 +1075,7 @@ export class CoordinationEngine {
 
         const requestScope = resolveScope(request);
         const actorScope = resolveScope(actor);
-        if (!isScopeAuthorized(actorScope, requestScope)) {
+        if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo) || !isScopeAuthorized(actorScope, requestScope)) {
           throw new Error(
             `Unauthorized: Staff '${actor.userId}' is not authorized for request '${request.requestId}' organization/site scope`
           );
@@ -1246,7 +1261,7 @@ export class CoordinationEngine {
 
         const requestScope = resolveScope(request);
         const actorScope = resolveScope(actor);
-        if (!isScopeAuthorized(actorScope, requestScope)) {
+        if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo) || !isScopeAuthorized(actorScope, requestScope)) {
           throw new Error(
             `Unauthorized: Staff '${actor.userId}' is not authorized for request '${request.requestId}' organization/site scope`
           );
@@ -1421,7 +1436,7 @@ export class CoordinationEngine {
 
         const requestScope = resolveScope(request);
         const actorScope = resolveScope(actor);
-        if (!isScopeAuthorized(actorScope, requestScope)) {
+        if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo) || !isScopeAuthorized(actorScope, requestScope)) {
           throw new Error(
             `Unauthorized: Staff '${actor.userId}' is not authorized for request '${request.requestId}' organization/site scope`
           );
@@ -1595,7 +1610,7 @@ export class CoordinationEngine {
 
         const requestScope = resolveScope(request);
         const actorScope = resolveScope(actor);
-        if (!isScopeAuthorized(actorScope, requestScope)) {
+        if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo) || !isScopeAuthorized(actorScope, requestScope)) {
           throw new Error(
             `Unauthorized: Staff '${actor.userId}' is not authorized for request '${request.requestId}' organization/site scope`
           );
@@ -1809,6 +1824,10 @@ export class CoordinationEngine {
       throw new Error(`Blood request '${requestId}' not found`);
     }
 
+    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
+      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
+    }
+
     // Explicit Authorization Guard: ONLY coordinators can approve outreach
     if (actor.role !== "coordinator") {
       throw new Error(`Unauthorized: Human coordinator authorization is strictly required for candidate review (role: ${actor.role})`);
@@ -1947,6 +1966,10 @@ export class CoordinationEngine {
     const request = await this.store.getRequest(requestId);
     if (!request) {
       throw new Error(`Blood request '${requestId}' not found`);
+    }
+
+    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
+      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
     }
 
     // 1. Idempotency protection: If this exact key was already dispatched, return existing record
@@ -2127,6 +2150,10 @@ export class CoordinationEngine {
       throw new Error(`Blood request '${requestId}' not found`);
     }
 
+    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
+      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
+    }
+
     const validStates: RequestStatus[] = ["AWAITING_RESPONSES", "PARTIALLY_ACCEPTED", "ESCALATED"];
     if (!validStates.includes(request.status)) {
       throw new Error(`Cannot record donor response in status '${request.status}'`);
@@ -2215,6 +2242,10 @@ export class CoordinationEngine {
       throw new Error(`Blood request '${requestId}' not found`);
     }
 
+    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
+      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
+    }
+
     const validStates: RequestStatus[] = ["AWAITING_RESPONSES", "PARTIALLY_ACCEPTED"];
     if (!validStates.includes(request.status)) {
       return request;
@@ -2264,6 +2295,10 @@ export class CoordinationEngine {
       throw new Error(`Blood request '${requestId}' not found`);
     }
 
+    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
+      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
+    }
+
     const completableStates: RequestStatus[] = ["ACCEPTED_FULFILLED", "ESCALATED"];
     if (!completableStates.includes(request.status)) {
       throw new Error(`Cannot complete request in state '${request.status}'. Must be 'ACCEPTED_FULFILLED' or 'ESCALATED'`);
@@ -2299,6 +2334,10 @@ export class CoordinationEngine {
     const request = await this.store.getRequest(requestId);
     if (!request) {
       throw new Error(`Blood request '${requestId}' not found`);
+    }
+
+    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
+      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
     }
 
     if (request.status === "COMPLETED" || request.status === "CANCELLED") {

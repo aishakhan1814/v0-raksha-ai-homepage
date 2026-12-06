@@ -103,6 +103,7 @@ export async function POST(
         organizationId: scope.orgId || undefined,
         orgId: scope.orgId || undefined,
         siteId: scope.siteId || undefined,
+        ...(auth.user.isDemo === true ? { isDemo: true } : {}),
       },
       { transfusionScheduledAt, notes }
     );

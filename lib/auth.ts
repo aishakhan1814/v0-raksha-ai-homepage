@@ -43,6 +43,7 @@ export interface AuthSession {
   organizationId?: string;
   orgId?: string;
   siteId?: string;
+  isDemo?: boolean;
   exp?: number;
   jti?: string;
 }
@@ -93,6 +94,17 @@ export function verifyJWT(token: string, secret: string = JWT_SECRET): AuthSessi
     throw new Error("invalid_token");
   }
 
+  if (
+    payload.isDemo === true &&
+    (process.env.NODE_ENV === "production" ||
+      Boolean(process.env.VERCEL) ||
+      process.env.VERCEL_ENV === "production" ||
+      process.env.VERCEL_ENV === "preview" ||
+      process.env.ENABLE_DEMO_MODE !== "true")
+  ) {
+    throw new Error("invalid_token");
+  }
+
   return {
     userId: payload.userId || payload.sub || "",
     email: payload.email || "",
@@ -108,6 +120,7 @@ export function verifyJWT(token: string, secret: string = JWT_SECRET): AuthSessi
     ...(typeof payload.siteId === "string" && payload.siteId.trim()
       ? { siteId: payload.siteId.trim() }
       : {}),
+    ...(payload.isDemo === true ? { isDemo: true } : {}),
     exp: payload.exp,
     jti: payload.jti,
   };

@@ -145,6 +145,7 @@ export async function POST(
         organizationId: resolvedScope.orgId || undefined,
         orgId: resolvedScope.orgId || undefined,
         siteId: resolvedScope.siteId || undefined,
+        ...(auth.user.isDemo === true ? { isDemo: true } : {}),
       },
       {
         assigneeCoordinatorId: requestedAssigneeId || authUserId,
