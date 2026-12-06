@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useLanguage, Language } from "@/context/LanguageContext";
 import { endCurrentSession } from "@/lib/client-session";
+import { EmailVerificationBanner } from "@/components/raksha/email-verification-banner";
 import {
   XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, Area, AreaChart,
@@ -583,8 +584,26 @@ export default function PatientDashboard() {
   const [hemoglobinHistory, setHemoglobinHistory] = useState<HemoglobinMeasurement[]>([]);
   const [historyState, setHistoryState] = useState<"loading" | "empty" | "records" | "unavailable">("loading");
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
+  const [userEmail, setUserEmail] = useState("");
+  const [emailVerified, setEmailVerified] = useState<boolean | null>(null);
   const [nextTransfusion, setNextTransfusion] = useState("");
   const countdown = useCountdown(nextTransfusion);
+
+  const refreshVerificationStatus = async () => {
+    try {
+      const res = await fetch("/api/auth/me", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.success && data?.user) {
+        if (typeof data.user.email === "string") setUserEmail(data.user.email);
+        if (typeof data.user.emailVerified === "boolean") {
+          setEmailVerified(data.user.emailVerified);
+        }
+      }
+    } catch {
+      // Non-fatal: keep current state if refresh fails transiently
+    }
+  };
 
   const showToast = (message: string, type: "success" | "error" | "info" = "success") => {
     setToast({ message, type });
@@ -617,6 +636,9 @@ export default function PatientDashboard() {
         }
 
         if (!loggedInEmail || loggedInUser?.role !== "patient") { window.location.replace("/signin"); return; }
+
+        setUserEmail(loggedInUser.email || loggedInEmail);
+        setEmailVerified(typeof loggedInUser.emailVerified === "boolean" ? loggedInUser.emailVerified : null);
 
         let foundPatient = null;
         if (loggedInEmail) {
@@ -866,6 +888,11 @@ export default function PatientDashboard() {
       {/* MAIN */}
       <main className="main-scroll" style={{ flex: 1, overflowY: "auto", padding: "36px 32px" }}>
         <div style={{ maxWidth: 860, margin: "0 auto" }}>
+          <EmailVerificationBanner
+            email={userEmail}
+            emailVerified={emailVerified}
+            onVerified={refreshVerificationStatus}
+          />
           {PANELS[active]}
         </div>
       </main>

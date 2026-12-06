@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useLanguage, Language } from "@/context/LanguageContext";
 import { clearPrivateClientState, endCurrentSession } from "@/lib/client-session";
+import { EmailVerificationBanner } from "@/components/raksha/email-verification-banner";
 
 // â”€â”€â”€ TYPES â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 type Panel = "home" | "impact" | "circle" | "badges" | "community";
@@ -379,10 +380,28 @@ function PanelCommunity() {
 export default function DonorDashboard() {
   const loadGeneration = useRef(0);
   const [panel, setPanel] = useState<Panel>("home");
+  const [userEmail, setUserEmail] = useState("");
+  const [emailVerified, setEmailVerified] = useState<boolean | null>(null);
   const [donor, setDonor] = useState<any>({
     ...DEFAULT_DONOR
   });
   const [appointment, setAppointment] = useState<any>(null);
+
+  const refreshVerificationStatus = async () => {
+    try {
+      const res = await fetch("/api/auth/me", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.success && data?.user) {
+        if (typeof data.user.email === "string") setUserEmail(data.user.email);
+        if (typeof data.user.emailVerified === "boolean") {
+          setEmailVerified(data.user.emailVerified);
+        }
+      }
+    } catch {
+      // Non-fatal: keep current state if refresh fails transiently
+    }
+  };
   const [notifications, setNotifications] = useState<any[]>([]);
   const [transfusions, setTransfusions] = useState<any[]>([]);
   const [patient, setPatient] = useState<any>(null);
@@ -419,10 +438,13 @@ export default function DonorDashboard() {
       const generation = ++loadGeneration.current;
       setAppointment(null); setNotifications([]); setTransfusions([]); setPatient(null);
       setDonor(DEFAULT_DONOR);
+      setUserEmail(""); setEmailVerified(null);
       const meRes = await fetch("/api/auth/me", { cache: "no-store" });
       const meData = meRes.ok ? await meRes.json() : null;
       if (!meData?.success || meData.user?.role !== "donor") { clearPrivateClientState(); window.location.replace("/signin"); return; }
-      const loggedInUser = meData.user;      try {
+      const loggedInUser = meData.user;
+      setUserEmail(typeof loggedInUser.email === "string" ? loggedInUser.email : "");
+      setEmailVerified(typeof loggedInUser.emailVerified === "boolean" ? loggedInUser.emailVerified : null);      try {
         // 2. Fetch authenticated donor profile directly via secure session
         const profileRes = await fetch("/api/donor/profile", { cache: "no-store" });
         if (generation !== loadGeneration.current) return;
@@ -530,6 +552,13 @@ export default function DonorDashboard() {
         {/* Main */}
         <main className="main" style={{ marginLeft: 240, flex: 1, minHeight: "100vh", paddingBottom: 60 }}>
           <PHeader sub={HEADERS[panel].sub} title={HEADERS[panel].title} />
+          <div style={{ padding: "0 36px" }}>
+            <EmailVerificationBanner
+              email={userEmail}
+              emailVerified={emailVerified}
+              onVerified={refreshVerificationStatus}
+            />
+          </div>
           {panel === "home"      && <PanelHome donor={donor} appointment={appointment} onConfirmAppointment={confirmAppointment} notifications={notifications} />}
           {panel === "impact"    && <PanelImpact donor={donor} transfusions={transfusions} />}
           {panel === "circle"    && <PanelCircle />}

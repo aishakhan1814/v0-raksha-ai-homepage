@@ -19,6 +19,7 @@ import { POST as verifyEmailPost } from "../app/api/auth/verify-email/route.ts";
 import { POST as resendVerificationPost } from "../app/api/auth/resend-verification/route.ts";
 import { GET as authMeGet } from "../app/api/auth/me/route.ts";
 import { POST as signinPost } from "../app/api/auth/signin/route.ts";
+import { signJWT, JWT_SECRET } from "../lib/auth.ts";
 
 function jsonRequest(url, method, body, cookie) {
   return new Request(url, {
@@ -251,4 +252,132 @@ test("5. Production mode never exposes devCode in verification creation response
   } finally {
     process.env.NODE_ENV = prevEnv;
   }
+});
+
+test("6. Authenticated session cannot verify or resend verification for another user's email (403)", async () => {
+  const db = await getPersistentDb();
+  const suffix = Date.now();
+  const userAEmail = `verif.usera.${suffix}@example.test`;
+  const userBEmail = `verif.userb.${suffix}@example.test`;
+
+  await db.collection("patients").insertMany([
+    {
+      patientId: `PAT-ISO-A-${suffix}`,
+      firstName: "User",
+      lastName: "A",
+      email: userAEmail,
+      emailVerified: false,
+      emailVerifiedAt: null,
+    },
+    {
+      patientId: `PAT-ISO-B-${suffix}`,
+      firstName: "User",
+      lastName: "B",
+      email: userBEmail,
+      emailVerified: false,
+      emailVerifiedAt: null,
+    },
+  ]);
+
+  const tokenA = await signJWT(
+    {
+      userId: `PAT-ISO-A-${suffix}`,
+      role: "patient",
+      email: userAEmail,
+      name: "User A",
+    },
+    JWT_SECRET,
+    3600
+  );
+  const cookieA = `raksha_token=${tokenA}`;
+
+  const createdB = await createAndSendVerification(db, {
+    email: userBEmail,
+    userId: `PAT-ISO-B-${suffix}`,
+    role: "patient",
+  });
+
+  // Cross-user verify attempt must be rejected with 403
+  const crossVerifyRes = await verifyEmailPost(
+    jsonRequest(
+      "http://localhost/api/auth/verify-email",
+      "POST",
+      { email: userBEmail, code: createdB.devCode },
+      cookieA
+    )
+  );
+  assert.equal(crossVerifyRes.status, 403);
+
+  // Cross-user resend attempt must be rejected with 403
+  const crossResendRes = await resendVerificationPost(
+    jsonRequest(
+      "http://localhost/api/auth/resend-verification",
+      "POST",
+      { email: userBEmail },
+      cookieA
+    )
+  );
+  assert.equal(crossResendRes.status, 403);
+
+  // User B must remain unverified
+  const userBDoc = await db.collection("patients").findOne({ email: userBEmail });
+  assert.equal(userBDoc.emailVerified, false);
+});
+
+test("7. Authenticated session can resend and verify its own email without specifying email in body", async () => {
+  const db = await getPersistentDb();
+  const suffix = Date.now();
+  const donorEmail = `verif.self.donor.${suffix}@example.test`;
+
+  await db.collection("donors").insertOne({
+    donorId: `DNR-SELF-${suffix}`,
+    name: "Self Donor",
+    email: donorEmail,
+    emailVerified: false,
+    emailVerifiedAt: null,
+  });
+
+  const token = await signJWT(
+    {
+      userId: `DNR-SELF-${suffix}`,
+      role: "donor",
+      email: donorEmail,
+      name: "Self Donor",
+    },
+    JWT_SECRET,
+    3600
+  );
+  const cookie = `raksha_token=${token}`;
+
+  // Resend omitting email binds to session email
+  const resendRes = await resendVerificationPost(
+    jsonRequest("http://localhost/api/auth/resend-verification", "POST", {}, cookie)
+  );
+  assert.equal(resendRes.status, 200);
+  const resendData = await resendRes.json();
+  assert.equal(resendData.success, true);
+  assert.equal(resendData.email, donorEmail);
+  assert.match(resendData.devCode, /^\d{6}$/);
+
+  // Verify omitting email binds to session email
+  const verifyRes = await verifyEmailPost(
+    jsonRequest(
+      "http://localhost/api/auth/verify-email",
+      "POST",
+      { code: resendData.devCode },
+      cookie
+    )
+  );
+  assert.equal(verifyRes.status, 200);
+  const verifyData = await verifyRes.json();
+  assert.equal(verifyData.success, true);
+  assert.equal(verifyData.emailVerified, true);
+
+  // /api/auth/me reflects updated verification state
+  const meRes = await authMeGet(
+    jsonRequest("http://localhost/api/auth/me", "GET", null, cookie)
+  );
+  assert.equal(meRes.status, 200);
+  const meData = await meRes.json();
+  assert.equal(meData.user.emailVerified, true);
 });

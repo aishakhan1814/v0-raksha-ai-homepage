@@ -14,10 +14,17 @@ export async function POST(request: Request) {
     let email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
     const code = typeof body?.code === "string" ? body.code.trim() : "";
 
-    if (!email) {
-      const auth = await verifyAuth(request);
-      if (auth.authenticated && auth.user?.email) {
-        email = auth.user.email.trim().toLowerCase();
+    const auth = await verifyAuth(request);
+    if (auth.authenticated && auth.user?.email) {
+      const authEmail = auth.user.email.trim().toLowerCase();
+      if (email && email !== authEmail) {
+        return Response.json(
+          { success: false, error: "Forbidden: you may only verify your own account email." },
+          { status: 403 }
+        );
+      }
+      if (!email) {
+        email = authEmail;
       }
     }
 

@@ -12,10 +12,17 @@ export async function POST(request: Request) {
     }
 
     let email = typeof body?.email === "string" ? normalizeEmail(body.email) : "";
-    if (!email) {
-      const auth = await verifyAuth(request);
-      if (auth.authenticated && auth.user?.email) {
-        email = normalizeEmail(auth.user.email);
+    const auth = await verifyAuth(request);
+    if (auth.authenticated && auth.user?.email) {
+      const authEmail = normalizeEmail(auth.user.email);
+      if (email && email !== authEmail) {
+        return Response.json(
+          { success: false, error: "Forbidden: you may only resend verification for your own account email." },
+          { status: 403 }
+        );
+      }
+      if (!email) {
+        email = authEmail;
       }
     }
 
