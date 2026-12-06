@@ -115,6 +115,78 @@ export function isStaffAuthorizedForRecord(
   return isCoordinatorScopeAuthorized(staffScope, extractScope(record));
 }
 
+/**
+ * Strictly verifies a staff user's persisted directory record and resolves their
+ * authoritative organization/site scope. Never swallows database errors.
+ */
+export async function verifyAndResolvePersistedStaffScope(
+  authUser: AuthSession,
+  db: any
+): Promise<{ scope: ResourceScope } | { status: 403; error: string }> {
+  const authUserId = extractNonEmptyString(authUser?.userId);
+  if (!authUserId) {
+    return { status: 403, error: "Forbidden: verifiable staff identity is required." };
+  }
+
+  if (!db || typeof db.collection !== "function") {
+    throw new Error("Authorization directory database handle is unavailable.");
+  }
+
+  const sessionScope = extractScope(authUser);
+  const sessionEmail = extractNonEmptyString(authUser.email)?.toLowerCase() || null;
+
+  if (authUser.role === "coordinator") {
+    const matches = await db.collection("coordinators").find({ coordinatorId: authUserId }).toArray();
+    const exact = matches.filter((doc: any) => doc?.coordinatorId === authUserId);
+    if (exact.length !== 1) {
+      return { status: 403, error: "Forbidden: unique verifiable coordinator record is required." };
+    }
+    const doc = exact[0];
+    if (doc?.role && doc.role !== "coordinator") {
+      return { status: 403, error: "Forbidden: invalid coordinator role binding." };
+    }
+    const docEmail = extractNonEmptyString(doc?.email)?.toLowerCase() || null;
+    if ((sessionEmail || docEmail) && sessionEmail !== docEmail) {
+      return { status: 403, error: "Forbidden: coordinator session email does not match coordinator record." };
+    }
+    const dbScope = extractScope(doc);
+    return {
+      scope: {
+        orgId: dbScope.orgId || sessionScope.orgId,
+        siteId: dbScope.siteId || sessionScope.siteId,
+      },
+    };
+  }
+
+  if (authUser.role === "blood_centre" || authUser.role === "lab") {
+    const matches = await db
+      .collection("staff_users")
+      .find({ $or: [{ staffId: authUserId }, { userId: authUserId }], role: authUser.role })
+      .toArray();
+    const exact = matches.filter(
+      (doc: any) =>
+        (doc?.staffId === authUserId || doc?.userId === authUserId) && doc?.role === authUser.role
+    );
+    if (exact.length !== 1) {
+      return { status: 403, error: "Forbidden: unique verifiable staff record is required." };
+    }
+    const doc = exact[0];
+    const docEmail = extractNonEmptyString(doc?.email)?.toLowerCase() || null;
+    if (sessionEmail && docEmail && sessionEmail !== docEmail) {
+      return { status: 403, error: "Forbidden: staff session email does not match staff record." };
+    }
+    const dbScope = extractScope(doc);
+    return {
+      scope: {
+        orgId: dbScope.orgId || sessionScope.orgId,
+        siteId: dbScope.siteId || sessionScope.siteId,
+      },
+    };
+  }
+
+  return { status: 403, error: "Forbidden: unsupported staff role." };
+}
+
 /** Remove internal database and credential fields before returning a patient record. */
 export function sanitizePatientRecord<T extends Record<string, any>>(patient: T): Omit<T, "_id" | "passwordHash" | "password"> {
   const { _id, passwordHash, password, ...clean } = patient;

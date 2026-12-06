@@ -102,7 +102,7 @@ export interface AuditEvent {
   fromStatus: RequestStatus;
   toStatus: RequestStatus;
   action: string;
-  actorRole: "coordinator" | "patient" | "system" | "donor";
+  actorRole: "coordinator" | "blood_centre" | "lab" | "patient" | "system" | "donor";
   actorId: string;
   reason?: string;
   metadata?: Record<string, any>;
@@ -164,6 +164,34 @@ export interface IdempotencyRecord {
   timestamp?: number;
 }
 
+export interface HospitalClinicalEvent {
+  clinicalEventId: string;
+  type: "SCREENING" | "DONATION";
+  requestId: string;
+  donorId: string;
+  outcome?: "PASSED" | "FAILED";
+  deferralReason?: string;
+  unitId?: string;
+  collectedUnits?: number;
+  collectedAt?: string;
+  recordedBy: string;
+  recordedByRole: "coordinator" | "blood_centre";
+  organizationId?: string;
+  orgId?: string;
+  siteId?: string;
+  verifiedAt: string; // ISO 8601
+}
+
+export interface CollectedUnitRecord {
+  unitId: string;
+  donorId: string;
+  collectedUnits: number;
+  collectedAt: string;
+  recordedBy: string;
+  recordedByRole: "coordinator" | "blood_centre";
+  clinicalEventId: string;
+}
+
 export interface BloodRequestRecord {
   requestId: string;
   status: RequestStatus;
@@ -191,6 +219,8 @@ export interface BloodRequestRecord {
   escalatedAt?: string;
   auditTrail: AuditEvent[];
   notifications: NotificationRecord[];
+  clinicalEvents?: HospitalClinicalEvent[];
+  collectedUnits?: CollectedUnitRecord[];
   inboundResponses?: InboundWebhookRecord[];
   lastResponseAt?: string;
   invalidResponsesCount?: number;

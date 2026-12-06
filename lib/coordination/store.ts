@@ -11,6 +11,7 @@ import path from "path";
 import type {
   BloodRequestRecord,
   AuditEvent,
+  HospitalClinicalEvent,
   RequestStatus,
   DonorOptOutRecord,
   TransfusionCycleRecord,
@@ -72,6 +73,13 @@ export class CoordinationStore {
       this.loadOptOutsFromDisk();
       this.loadDedupFromDisk();
     }
+  }
+
+  public async getAuthorizationDb(): Promise<any> {
+    if (!this.useMongo) {
+      throw new CoordinationPersistenceUnavailableError("MongoDB authorization directory is not active.");
+    }
+    return this.getMongoDb();
   }
 
   private loadOptOutsFromDisk(): void {
@@ -373,6 +381,77 @@ export class CoordinationStore {
     if (existingIndex >= 0) existing[existingIndex] = JSON.parse(JSON.stringify(event));
     else existing.push(JSON.parse(JSON.stringify(event)));
     this.memoryAuditLogs.set(reqId, existing);
+  }
+
+  /**
+   * Persists an append-only hospital clinical event (screening / donation) to MongoDB.
+   * Keyed idempotently by clinicalEventId.
+   */
+  async saveClinicalEvent(event: HospitalClinicalEvent): Promise<void> {
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
+        const result = await db.collection("hospital_clinical_events").updateOne(
+          { clinicalEventId: event.clinicalEventId },
+          { $set: event },
+          { upsert: true }
+        );
+        this.assertAcknowledged(result);
+      } catch {
+        throw new CoordinationPersistenceUnavailableError("Unable to persist hospital clinical event.");
+      }
+    }
+  }
+
+  /**
+   * Checks whether a unitId has already been recorded on another blood request.
+   */
+  async isUnitIdUsedElsewhere(unitId: string, currentRequestId: string): Promise<boolean> {
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
+        const existing = await db.collection("hospital_clinical_events").findOne({
+          type: "DONATION",
+          unitId,
+        });
+        if (existing && existing.requestId !== currentRequestId) {
+          return true;
+        }
+      } catch {
+        throw new CoordinationPersistenceUnavailableError("Unable to verify unitId uniqueness.");
+      }
+    }
+    const allRequests = await this.listRequests();
+    return allRequests.some(
+      (r) =>
+        r.requestId !== currentRequestId &&
+        (r.collectedUnits || []).some((u) => u.unitId === unitId)
+    );
+  }
+
+  /**
+   * Updates a donor's lastDonated timestamp after verified blood collection.
+   */
+  async updateDonorLastDonated(donorId: string, collectedAt: string): Promise<void> {
+    if (this.useMongo) {
+      try {
+        const db = await this.getMongoDb();
+        const result = await db.collection("donors").updateOne(
+          { $or: [{ donorId }, { donor_id: donorId }] },
+          { $set: { lastDonated: collectedAt } }
+        );
+        this.assertAcknowledged(result);
+      } catch {
+        throw new CoordinationPersistenceUnavailableError("Unable to update donor lastDonated timestamp.");
+      }
+    }
+    if (this.cachedDonors && this.cachedDonors.length > 0) {
+      for (const d of this.cachedDonors) {
+        if ((d.donorId || d.donor_id) === donorId) {
+          d.lastDonated = collectedAt;
+        }
+      }
+    }
   }
 
   /**

@@ -18,6 +18,8 @@ import type {
   CandidateTerminalReason,
   BloodRequestRecord,
   AuditEvent,
+  HospitalClinicalEvent,
+  CollectedUnitRecord,
   UrgencyLevel
 } from "./types.ts";
 import {
@@ -47,7 +49,7 @@ const ML_MATCH_TIMEOUT_MS = 5000;
 
 export interface ActorContext {
   userId: string;
-  role: "coordinator" | "patient" | "system" | "donor";
+  role: "coordinator" | "blood_centre" | "lab" | "patient" | "system" | "donor";
   email?: string;
   organizationId?: string;
   orgId?: string;
@@ -1020,6 +1022,365 @@ export class CoordinationEngine {
       }
 
       throw new Error(`Concurrent modification conflict while assigning coordinator for request '${requestId}'`);
+    });
+  }
+
+  /**
+   * C2 Stage 13 & 14: Records blood-centre pre-donation screening outcome (PASSED / FAILED)
+   * for an ACCEPTED donor. On FAILED, automatically activates backup donor promotion.
+   */
+  async recordScreeningOutcome(
+    requestId: string,
+    donorId: string,
+    outcome: "PASSED" | "FAILED",
+    actor: ActorContext,
+    options: { deferralReason?: string } = {}
+  ): Promise<BloodRequestRecord> {
+    if (actor.role !== "blood_centre" && actor.role !== "coordinator") {
+      throw new Error(
+        `Unauthorized: Blood-centre or coordinator authorization is required to record screening (role: ${actor.role})`
+      );
+    }
+
+    if (!donorId || !donorId.trim()) {
+      throw new Error("Missing required donorId");
+    }
+
+    if (outcome !== "PASSED" && outcome !== "FAILED") {
+      throw new Error(`Invalid screening outcome '${outcome}'. Must be PASSED or FAILED`);
+    }
+
+    const updated = await this.withRequestLock(requestId, async () => {
+      const maxAttempts = 5;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const request = await this.store.getRequest(requestId);
+        if (!request) {
+          throw new Error(`Blood request '${requestId}' not found`);
+        }
+
+        const requestScope = resolveScope(request);
+        const actorScope = resolveScope(actor);
+        if (!isScopeAuthorized(actorScope, requestScope)) {
+          throw new Error(
+            `Unauthorized: Staff '${actor.userId}' is not authorized for request '${request.requestId}' organization/site scope`
+          );
+        }
+
+        const allowedStates: RequestStatus[] = [
+          "AWAITING_RESPONSES",
+          "PARTIALLY_ACCEPTED",
+          "ACCEPTED_FULFILLED",
+          "ESCALATED",
+        ];
+        if (!allowedStates.includes(request.status)) {
+          throw new Error(
+            `Cannot record screening outcome for request '${requestId}' in status '${request.status}'`
+          );
+        }
+
+        const candidate = request.candidates.find((c) => c.donorId === donorId);
+        if (!candidate) {
+          throw new Error(`Donor '${donorId}' is not a candidate for request '${requestId}'`);
+        }
+        if (candidate.responseStatus !== "ACCEPTED") {
+          throw new Error(
+            `Cannot screen donor '${donorId}' with responseStatus '${candidate.responseStatus}'; donor must have ACCEPTED`
+          );
+        }
+
+        const existingScreening = (request.clinicalEvents || []).find(
+          (ev) => ev.type === "SCREENING" && ev.donorId === donorId
+        );
+        if (existingScreening) {
+          if (existingScreening.outcome === outcome) {
+            await this.store.saveClinicalEvent(existingScreening);
+            const existingAudit = (request.auditTrail || []).find(
+              (ev) => ev.metadata?.clinicalEventId === existingScreening.clinicalEventId
+            );
+            if (existingAudit) {
+              await this.store.saveAuditEvent(existingAudit);
+            }
+            return request;
+          }
+          throw new Error(
+            `Conflict: Screening outcome '${existingScreening.outcome}' already recorded for donor '${donorId}'`
+          );
+        }
+
+        const expectedUpdatedAt = request.updatedAt;
+        const prevMs = Date.parse(expectedUpdatedAt) || 0;
+        const nextTimestamp = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+
+        const clinicalEvent: HospitalClinicalEvent = {
+          clinicalEventId: `CLN-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+          type: "SCREENING",
+          requestId: request.requestId,
+          donorId,
+          outcome,
+          ...(outcome === "FAILED" && options.deferralReason
+            ? { deferralReason: options.deferralReason.trim() }
+            : {}),
+          recordedBy: actor.userId,
+          recordedByRole: actor.role === "blood_centre" ? "blood_centre" : "coordinator",
+          organizationId: request.organizationId || request.orgId,
+          orgId: request.orgId || request.organizationId,
+          siteId: request.siteId,
+          verifiedAt: nextTimestamp,
+        };
+
+        const action = outcome === "PASSED" ? "SCREENING_PASSED" : "SCREENING_FAILED";
+        const auditEvent: AuditEvent = {
+          eventId: `EVT-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+          timestamp: nextTimestamp,
+          fromStatus: request.status,
+          toStatus: request.status,
+          action,
+          actorRole: actor.role,
+          actorId: actor.userId,
+          reason:
+            outcome === "FAILED"
+              ? options.deferralReason?.trim() || `Pre-donation screening failed for donor '${donorId}'`
+              : `Pre-donation screening passed for donor '${donorId}'`,
+          metadata: {
+            requestId: request.requestId,
+            donorId,
+            clinicalEventId: clinicalEvent.clinicalEventId,
+            outcome,
+          },
+        };
+
+        const nextRecord: BloodRequestRecord = {
+          ...request,
+          clinicalEvents: [...(request.clinicalEvents || []), clinicalEvent],
+          auditTrail: [...(request.auditTrail || []), auditEvent],
+          updatedAt: nextTimestamp,
+        };
+
+        const swapped = await this.store.compareAndSwapRequest(
+          requestId,
+          expectedUpdatedAt,
+          nextRecord
+        );
+        if (swapped) {
+          await this.store.saveClinicalEvent(clinicalEvent);
+          await this.store.saveAuditEvent(auditEvent);
+          return nextRecord;
+        }
+      }
+
+      throw new Error(`Concurrent modification conflict while recording screening for request '${requestId}'`);
+    });
+
+    if (outcome === "FAILED") {
+      return this.promoteBackupDonor(
+        requestId,
+        donorId,
+        {
+          userId: actor.userId,
+          role: "system",
+          organizationId: actor.organizationId,
+          orgId: actor.orgId,
+          siteId: actor.siteId,
+        },
+        "SCREENING_FAILED"
+      );
+    }
+
+    return updated;
+  }
+
+  /**
+   * C2 Stage 15: Records verified blood donation & collected unit ID after screening PASSED,
+   * and updates the donor's lastDonated timestamp.
+   */
+  async recordDonation(
+    requestId: string,
+    donorId: string,
+    unitId: string,
+    actor: ActorContext,
+    options: { collectedUnits?: number; collectedAt?: string } = {}
+  ): Promise<BloodRequestRecord> {
+    if (actor.role !== "blood_centre" && actor.role !== "coordinator") {
+      throw new Error(
+        `Unauthorized: Blood-centre or coordinator authorization is required to record donation (role: ${actor.role})`
+      );
+    }
+
+    const cleanUnitId = typeof unitId === "string" ? unitId.trim() : "";
+    if (!donorId || !donorId.trim()) {
+      throw new Error("Missing required donorId");
+    }
+    if (!cleanUnitId) {
+      throw new Error("Missing required unitId");
+    }
+
+    if (options.collectedUnits !== undefined) {
+      if (
+        typeof options.collectedUnits !== "number" ||
+        !Number.isInteger(options.collectedUnits) ||
+        options.collectedUnits < 1 ||
+        options.collectedUnits > 10
+      ) {
+        throw new Error("Invalid collectedUnits: must be an integer between 1 and 10");
+      }
+    }
+    if (options.collectedAt !== undefined) {
+      const parsedMs = Date.parse(options.collectedAt);
+      if (typeof options.collectedAt !== "string" || Number.isNaN(parsedMs)) {
+        throw new Error("Invalid collectedAt: must be a valid ISO-8601 timestamp");
+      }
+      if (parsedMs > Date.now() + 5 * 60 * 1000) {
+        throw new Error("Invalid collectedAt: timestamp cannot be in the future");
+      }
+    }
+
+    const collectedUnitsCount = options.collectedUnits ?? 1;
+
+    return this.withRequestLock(requestId, async () => {
+      const maxAttempts = 5;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const request = await this.store.getRequest(requestId);
+        if (!request) {
+          throw new Error(`Blood request '${requestId}' not found`);
+        }
+
+        const requestScope = resolveScope(request);
+        const actorScope = resolveScope(actor);
+        if (!isScopeAuthorized(actorScope, requestScope)) {
+          throw new Error(
+            `Unauthorized: Staff '${actor.userId}' is not authorized for request '${request.requestId}' organization/site scope`
+          );
+        }
+
+        const allowedStates: RequestStatus[] = [
+          "PARTIALLY_ACCEPTED",
+          "ACCEPTED_FULFILLED",
+          "ESCALATED",
+        ];
+        if (!allowedStates.includes(request.status)) {
+          throw new Error(
+            `Cannot record donation for request '${requestId}' in status '${request.status}'`
+          );
+        }
+
+        const candidate = request.candidates.find((c) => c.donorId === donorId);
+        if (!candidate) {
+          throw new Error(`Donor '${donorId}' is not a candidate for request '${requestId}'`);
+        }
+        if (candidate.responseStatus !== "ACCEPTED") {
+          throw new Error(
+            `Cannot record donation for donor '${donorId}' with responseStatus '${candidate.responseStatus}'`
+          );
+        }
+
+        const passedScreening = (request.clinicalEvents || []).find(
+          (ev) => ev.type === "SCREENING" && ev.donorId === donorId && ev.outcome === "PASSED"
+        );
+        if (!passedScreening) {
+          throw new Error(
+            `Cannot record donation for donor '${donorId}' before pre-donation screening has PASSED`
+          );
+        }
+
+        const existingUnit = (request.collectedUnits || []).find((u) => u.unitId === cleanUnitId);
+        if (existingUnit) {
+          if (existingUnit.donorId === donorId) {
+            const existingEvent = (request.clinicalEvents || []).find(
+              (ev) => ev.clinicalEventId === existingUnit.clinicalEventId
+            );
+            if (existingEvent) await this.store.saveClinicalEvent(existingEvent);
+            await this.store.updateDonorLastDonated(donorId, existingUnit.collectedAt);
+            const existingAudit = (request.auditTrail || []).find(
+              (ev) => ev.metadata?.clinicalEventId === existingUnit.clinicalEventId
+            );
+            if (existingAudit) await this.store.saveAuditEvent(existingAudit);
+            return request;
+          }
+          throw new Error(
+            `Conflict: Unit ID '${cleanUnitId}' is already recorded for another donor '${existingUnit.donorId}'`
+          );
+        }
+
+        if (await this.store.isUnitIdUsedElsewhere(cleanUnitId, requestId)) {
+          throw new Error(
+            `Conflict: Unit ID '${cleanUnitId}' is already recorded on another blood request`
+          );
+        }
+
+        const expectedUpdatedAt = request.updatedAt;
+        const prevMs = Date.parse(expectedUpdatedAt) || 0;
+        const nextTimestamp = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
+        const collectedAt =
+          typeof options.collectedAt === "string" && !Number.isNaN(Date.parse(options.collectedAt))
+            ? new Date(options.collectedAt).toISOString()
+            : nextTimestamp;
+
+        const clinicalEvent: HospitalClinicalEvent = {
+          clinicalEventId: `CLN-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+          type: "DONATION",
+          requestId: request.requestId,
+          donorId,
+          unitId: cleanUnitId,
+          collectedUnits: collectedUnitsCount,
+          collectedAt,
+          recordedBy: actor.userId,
+          recordedByRole: actor.role === "blood_centre" ? "blood_centre" : "coordinator",
+          organizationId: request.organizationId || request.orgId,
+          orgId: request.orgId || request.organizationId,
+          siteId: request.siteId,
+          verifiedAt: nextTimestamp,
+        };
+
+        const unitRecord: CollectedUnitRecord = {
+          unitId: cleanUnitId,
+          donorId,
+          collectedUnits: collectedUnitsCount,
+          collectedAt,
+          recordedBy: actor.userId,
+          recordedByRole: actor.role === "blood_centre" ? "blood_centre" : "coordinator",
+          clinicalEventId: clinicalEvent.clinicalEventId,
+        };
+
+        const auditEvent: AuditEvent = {
+          eventId: `EVT-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+          timestamp: nextTimestamp,
+          fromStatus: request.status,
+          toStatus: request.status,
+          action: "DONATION_RECORDED",
+          actorRole: actor.role,
+          actorId: actor.userId,
+          reason: `Donation recorded for donor '${donorId}' (unit '${cleanUnitId}', ${collectedUnitsCount} unit(s))`,
+          metadata: {
+            requestId: request.requestId,
+            donorId,
+            unitId: cleanUnitId,
+            collectedUnits: collectedUnitsCount,
+            clinicalEventId: clinicalEvent.clinicalEventId,
+          },
+        };
+
+        const nextRecord: BloodRequestRecord = {
+          ...request,
+          clinicalEvents: [...(request.clinicalEvents || []), clinicalEvent],
+          collectedUnits: [...(request.collectedUnits || []), unitRecord],
+          auditTrail: [...(request.auditTrail || []), auditEvent],
+          updatedAt: nextTimestamp,
+        };
+
+        const swapped = await this.store.compareAndSwapRequest(
+          requestId,
+          expectedUpdatedAt,
+          nextRecord
+        );
+        if (swapped) {
+          await this.store.saveClinicalEvent(clinicalEvent);
+          await this.store.updateDonorLastDonated(donorId, collectedAt);
+          await this.store.saveAuditEvent(auditEvent);
+          return nextRecord;
+        }
+      }
+
+      throw new Error(`Concurrent modification conflict while recording donation for request '${requestId}'`);
     });
   }
 
