@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { signJWT, JWT_SECRET } from "../lib/auth.ts";
 import { getPersistentDb } from "../lib/mongodb.ts";
 import { POST } from "../app/api/rag/query/route.ts";
+import { formatGenerationModeLabel } from "../lib/rag-ui.ts";
 
 const SYNTHETIC_API_KEY = "test-rag-synthetic-key";
 
@@ -343,4 +346,27 @@ test("8. Upstream FastAPI timeout returns 504 Gateway Timeout", async () => {
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("9. GuidelinesAssistant generation_mode UI labels map accurately without hardcoded Bedrock badge", () => {
+  assert.equal(
+    formatGenerationModeLabel({ status: "ANSWERED_GROUNDED", generation_mode: "LOCAL_GROUNDED_SYNTHESIS" }),
+    "Grounded Excerpt"
+  );
+  assert.equal(
+    formatGenerationModeLabel({ status: "ANSWERED_GROUNDED", generation_mode: "AWS_BEDROCK_GENERATION" }),
+    "AWS Bedrock"
+  );
+  assert.equal(
+    formatGenerationModeLabel({ status: "ABSTAINED_NO_CONTEXT", generation_mode: "ABSTAINED" }),
+    "No Supporting Evidence"
+  );
+  assert.equal(formatGenerationModeLabel(null), "BM25 Grounded");
+
+  const componentSrc = fs.readFileSync(
+    path.join(process.cwd(), "components/raksha/console/guidelines-assistant.tsx"),
+    "utf8"
+  );
+  assert.equal(componentSrc.includes("AWS Bedrock Grounded"), false);
+  assert.equal(componentSrc.includes("formatGenerationModeLabel"), true);
 });

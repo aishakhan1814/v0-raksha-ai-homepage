@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useState } from "react";
-import { BookOpen, Search, AlertTriangle, ShieldCheck, FileText, ChevronRight, Sparkles, HelpCircle } from "lucide-react";
+import { BookOpen, Search, AlertTriangle, ShieldCheck, FileText, Sparkles, HelpCircle } from "lucide-react";
+import { formatGenerationModeLabel } from "../../../lib/rag-ui";
 
 interface Citation {
   document_title: string;
@@ -83,7 +84,7 @@ export default function ClinicalGuidelinesAssistant() {
           <BookOpen className="w-5 h-5 text-raksha-teal" />
           <h2 className="text-base font-semibold text-raksha-white">Clinical Guidelines Decision Support (RAG)</h2>
           <span className="text-[10px] bg-raksha-teal/20 text-raksha-teal px-2 py-0.5 rounded font-mono">
-            AWS Bedrock Grounded
+            {formatGenerationModeLabel(result)}
           </span>
         </div>
         <span className="text-xs text-raksha-muted">Official NBTC / DGHS / AABB Standards</span>
@@ -169,13 +170,9 @@ export default function ClinicalGuidelinesAssistant() {
               )}
             </span>
 
-            {result.status === "ANSWERED_GROUNDED" && (
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-raksha-teal/10 text-raksha-teal border border-raksha-teal/30">
-                {result.generation_mode === "AWS_BEDROCK_GENERATION"
-                  ? `AWS Bedrock (${result.bedrock_metadata?.model_id || "LLM"})`
-                  : "BM25 Grounded (AWS Bedrock Fallback)"}
-              </span>
-            )}
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-raksha-teal/10 text-raksha-teal border border-raksha-teal/30">
+              {formatGenerationModeLabel(result)}
+            </span>
           </div>
 
           {/* Answer Body */}
