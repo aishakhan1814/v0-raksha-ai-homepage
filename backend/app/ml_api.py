@@ -10,9 +10,12 @@ from fastapi import FastAPI
 from .main import (
     DonorStatusPredictionRequest,
     DonorStatusPredictionResponse,
+    RagQueryRequest,
+    RagQueryResponse,
     health_check,
     model_info,
     predict_donor_status,
+    query_clinical_guidelines_rag,
 )
 
 app = FastAPI(
@@ -28,4 +31,10 @@ app.add_api_route(
     predict_donor_status,
     methods=["POST"],
     response_model=DonorStatusPredictionResponse,
+)
+app.add_api_route(
+    "/rag/query",
+    query_clinical_guidelines_rag,
+    methods=["POST"],
+    response_model=RagQueryResponse,
 )

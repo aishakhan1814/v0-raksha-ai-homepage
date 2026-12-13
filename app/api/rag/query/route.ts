@@ -1,4 +1,6 @@
 import { authorizeCoordinator } from "../../../../lib/auth.ts";
+import { verifyAndResolvePersistedStaffScope } from "../../../../lib/authorization/ownership.ts";
+import { getPersistentDb } from "../../../../lib/mongodb.ts";
 
 export async function POST(request: Request) {
   // 1. Strictly authenticate requesting user as coordinator
@@ -7,7 +9,7 @@ export async function POST(request: Request) {
     return auth.errorResponse;
   }
 
-  // 2. Parse request payload
+  // 2. Parse request payload (never trust client-supplied org/site/demo scope)
   let body: any = {};
   try {
     body = await request.json();
@@ -18,7 +20,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const { query, top_k = 3, min_score_threshold = 0.25 } = body;
+  const { query, top_k = 3, min_score_threshold = 0.25 } = body || {};
   if (!query || typeof query !== "string" || !query.trim()) {
     return Response.json(
       { success: false, error: "Query parameter is required and cannot be empty." },
@@ -26,7 +28,46 @@ export async function POST(request: Request) {
     );
   }
 
-  // 3. Forward to secure backend RAG service
+  // 3. Verify and resolve persisted coordinator organization/site scope (fail closed)
+  let verifiedOrgId: string | null = null;
+  let verifiedSiteId: string | null = null;
+  let verifiedIsDemo = Boolean(auth.user.isDemo);
+  try {
+    const db = await getPersistentDb();
+    const scopeResult = await verifyAndResolvePersistedStaffScope(auth.user, db, {
+      requirePersistedScope: true,
+    });
+    if ("error" in scopeResult) {
+      return Response.json(
+        { success: false, error: scopeResult.error },
+        { status: scopeResult.status }
+      );
+    }
+    verifiedOrgId = scopeResult.scope.orgId;
+    verifiedSiteId = scopeResult.scope.siteId;
+    verifiedIsDemo = Boolean(auth.user.isDemo || scopeResult.scope.isDemo);
+  } catch {
+    return Response.json(
+      {
+        success: false,
+        error: "Coordinator scope verification unavailable.",
+        status: "SERVICE_UNAVAILABLE",
+      },
+      { status: 503 }
+    );
+  }
+
+  if (!verifiedOrgId) {
+    return Response.json(
+      {
+        success: false,
+        error: "Forbidden: verified organization scope is required for RAG queries.",
+      },
+      { status: 403 }
+    );
+  }
+
+  // 4. Check server-to-server backend API key configuration
   const backendUrl = process.env.RAKSHAI_BACKEND_URL || "http://127.0.0.1:8000";
   const apiKey = process.env.RAKSHAI_ML_API_KEY;
 
@@ -55,6 +96,9 @@ export async function POST(request: Request) {
         query: query.trim(),
         top_k: Number(top_k),
         min_score_threshold: Number(min_score_threshold),
+        organization_id: verifiedOrgId,
+        site_id: verifiedSiteId,
+        is_demo: verifiedIsDemo,
       }),
       signal: controller.signal,
     });

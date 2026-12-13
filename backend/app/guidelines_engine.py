@@ -61,6 +61,15 @@ class ClinicalGuidelinesEngine:
             pub_date = doc.get("publication_date", "")
             eff_date = doc.get("effective_date", "")
             category = doc.get("category", "")
+            raw_visibility = str(doc.get("visibility", "")).strip().lower()
+            visibility = raw_visibility if raw_visibility in {"shared_guideline", "org_policy"} else "unknown"
+            raw_status = str(doc.get("status", "")).strip().lower()
+            doc_status = raw_status if raw_status else "unknown"
+            doc_org_id = str(
+                doc.get("organization_id") or doc.get("organizationId") or doc.get("orgId") or ""
+            ).strip() or None
+            doc_site_id = str(doc.get("site_id") or doc.get("siteId") or "").strip() or None
+            doc_is_demo = bool(doc.get("is_demo") is True or doc.get("isDemo") is True)
 
             for sec in doc.get("sections", []):
                 sec_id = sec.get("section_id", "")
@@ -87,6 +96,11 @@ class ClinicalGuidelinesEngine:
                     "publication_date": pub_date,
                     "effective_date": eff_date,
                     "category": category,
+                    "visibility": visibility,
+                    "status": doc_status,
+                    "organization_id": doc_org_id,
+                    "site_id": doc_site_id,
+                    "is_demo": doc_is_demo,
                     "section_id": sec_id,
                     "section_title": sec_title,
                     "page": page,
@@ -101,7 +115,58 @@ class ClinicalGuidelinesEngine:
         words = re.findall(r'\b[a-zA-Z0-9_\-]+\b', text.lower())
         return [w for w in words if w not in STOPWORDS and len(w) > 2]
 
-    def _compute_relevance_score(self, query_tokens: List[str], chunk: Dict[str, Any]) -> float:
+    def is_chunk_authorized(
+        self,
+        chunk: Dict[str, Any],
+        organization_id: Optional[str] = None,
+        site_id: Optional[str] = None,
+        is_demo: bool = False,
+    ) -> bool:
+        """
+        Pre-retrieval fail-closed authorization check executed BEFORE BM25 scoring.
+        - Only status == 'active' chunks are eligible (superseded/archived/inactive excluded).
+        - visibility == 'shared_guideline' chunks are available across organizations only when
+          explicitly classified as shared and active (and not demo-only in real queries).
+        - visibility == 'org_policy' chunks strictly require:
+            * matching demo/real boundary (chunk.is_demo == is_demo)
+            * non-empty matching organization_id
+            * matching site_id when the chunk is site-specific
+        - Missing or unknown visibility/scope metadata fails closed.
+        """
+        if str(chunk.get("status", "")).strip().lower() != "active":
+            return False
+
+        visibility = str(chunk.get("visibility", "")).strip().lower()
+        chunk_is_demo = bool(chunk.get("is_demo") is True)
+
+        if visibility == "shared_guideline":
+            if chunk_is_demo and not is_demo:
+                return False
+            return True
+
+        if visibility == "org_policy":
+            if chunk_is_demo != bool(is_demo):
+                return False
+            chunk_org = str(chunk.get("organization_id") or "").strip()
+            caller_org = str(organization_id or "").strip()
+            if not chunk_org or not caller_org or chunk_org != caller_org:
+                return False
+            chunk_site = str(chunk.get("site_id") or "").strip()
+            if chunk_site:
+                caller_site = str(site_id or "").strip()
+                if not caller_site or chunk_site != caller_site:
+                    return False
+            return True
+
+        return False
+
+    def _compute_relevance_score(
+        self,
+        query_tokens: List[str],
+        chunk: Dict[str, Any],
+        corpus_doc_freq: Optional[Dict[str, int]] = None,
+        corpus_size: Optional[int] = None,
+    ) -> float:
         """
         BM25-style scoring with strict Query Token Coverage guard.
         Prevents abstention failures on out-of-domain questions with generic common words.
@@ -121,11 +186,12 @@ class ClinicalGuidelinesEngine:
         if len(matched) < 2 and coverage < 0.40:
             return 0.0
 
-        n_docs = len(self.chunks)
+        n_docs = corpus_size if corpus_size is not None else len(self.chunks)
+        doc_freq = corpus_doc_freq if corpus_doc_freq is not None else self.doc_freq
         raw_score = 0.0
 
         for qt in matched:
-            df = self.doc_freq.get(qt, 1)
+            df = doc_freq.get(qt, 1)
             idf = math.log((n_docs - df + 0.5) / (df + 0.5) + 1.0)
             tf = chunk_tokens.count(qt)
             tf_norm = (tf * 2.2) / (tf + 1.2)
@@ -142,15 +208,45 @@ class ClinicalGuidelinesEngine:
         normalized = raw_score / (raw_score + 5.0)
         return min(1.0, max(0.0, normalized))
 
-    def retrieve(self, query: str, top_k: int = 3, min_score_threshold: float = 0.25) -> List[Dict[str, Any]]:
-        """Retrieves top-k relevant chunks exceeding the score threshold."""
+    def retrieve(
+        self,
+        query: str,
+        top_k: int = 3,
+        min_score_threshold: float = 0.25,
+        organization_id: Optional[str] = None,
+        site_id: Optional[str] = None,
+        is_demo: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Filters authorized chunks BEFORE BM25 scoring, then returns top-k exceeding threshold."""
         query_tokens = self._tokenize(query)
         if not query_tokens:
             return []
 
+        authorized_chunks = [
+            ch for ch in self.chunks
+            if self.is_chunk_authorized(
+                ch,
+                organization_id=organization_id,
+                site_id=site_id,
+                is_demo=is_demo,
+            )
+        ]
+        if not authorized_chunks:
+            return []
+
+        scoped_doc_freq: Dict[str, int] = {}
+        for ch in authorized_chunks:
+            for t in set(ch["tokenized"]):
+                scoped_doc_freq[t] = scoped_doc_freq.get(t, 0) + 1
+
         scored_chunks = []
-        for ch in self.chunks:
-            score = self._compute_relevance_score(query_tokens, ch)
+        for ch in authorized_chunks:
+            score = self._compute_relevance_score(
+                query_tokens,
+                ch,
+                corpus_doc_freq=scoped_doc_freq,
+                corpus_size=len(authorized_chunks),
+            )
             if score >= min_score_threshold:
                 scored_chunks.append({
                     "chunk_id": ch["chunk_id"],
@@ -159,6 +255,7 @@ class ClinicalGuidelinesEngine:
                     "issuing_organization": ch["issuing_organization"],
                     "version": ch["version"],
                     "publication_date": ch["publication_date"],
+                    "visibility": ch.get("visibility", "unknown"),
                     "section_id": ch["section_id"],
                     "section_title": ch["section_title"],
                     "page": ch["page"],
@@ -340,7 +437,10 @@ class ClinicalGuidelinesEngine:
         top_k: int = 3,
         min_score_threshold: float = 0.25,
         model_id: Optional[str] = None,
-        region_name: Optional[str] = None
+        region_name: Optional[str] = None,
+        organization_id: Optional[str] = None,
+        site_id: Optional[str] = None,
+        is_demo: bool = False,
     ) -> Dict[str, Any]:
         """
         Executes end-to-end RAG query:
@@ -372,7 +472,14 @@ class ClinicalGuidelinesEngine:
                 "disclaimer": CLINICAL_SAFETY_DISCLAIMER
             }
 
-        retrieved = self.retrieve(query_text, top_k=top_k, min_score_threshold=min_score_threshold)
+        retrieved = self.retrieve(
+            query_text,
+            top_k=top_k,
+            min_score_threshold=min_score_threshold,
+            organization_id=organization_id,
+            site_id=site_id,
+            is_demo=is_demo,
+        )
         retrieval_latency_ms = (time.perf_counter() - query_start) * 1000
 
         # Abstention if no chunks meet relevance threshold

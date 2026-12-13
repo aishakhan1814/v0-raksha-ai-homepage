@@ -124,7 +124,8 @@ export function isStaffAuthorizedForRecord(
  */
 export async function verifyAndResolvePersistedStaffScope(
   authUser: AuthSession,
-  db: any
+  db: any,
+  options: { requirePersistedScope?: boolean } = {}
 ): Promise<{ scope: ResourceScope } | { status: 403; error: string }> {
   const authUserId = extractNonEmptyString(authUser?.userId);
   if (!authUserId) {
@@ -156,6 +157,33 @@ export async function verifyAndResolvePersistedStaffScope(
       return { status: 403, error: "Forbidden: demo/production identity mismatch." };
     }
     const dbScope = extractScope(doc);
+    if (options.requirePersistedScope) {
+      if (!dbScope.orgId) {
+        return {
+          status: 403,
+          error: "Forbidden: persisted organization scope is required on coordinator record.",
+        };
+      }
+      if (sessionScope.orgId && sessionScope.orgId !== dbScope.orgId) {
+        return {
+          status: 403,
+          error: "Forbidden: coordinator session organization does not match persisted record.",
+        };
+      }
+      if (sessionScope.siteId && (!dbScope.siteId || sessionScope.siteId !== dbScope.siteId)) {
+        return {
+          status: 403,
+          error: "Forbidden: coordinator session site does not match persisted record.",
+        };
+      }
+      return {
+        scope: {
+          orgId: dbScope.orgId,
+          siteId: dbScope.siteId,
+          ...(doc?.isDemo === true ? { isDemo: true } : {}),
+        },
+      };
+    }
     return {
       scope: {
         orgId: dbScope.orgId || sessionScope.orgId,
@@ -186,6 +214,33 @@ export async function verifyAndResolvePersistedStaffScope(
       return { status: 403, error: "Forbidden: demo/production identity mismatch." };
     }
     const dbScope = extractScope(doc);
+    if (options.requirePersistedScope) {
+      if (!dbScope.orgId) {
+        return {
+          status: 403,
+          error: "Forbidden: persisted organization scope is required on coordinator record.",
+        };
+      }
+      if (sessionScope.orgId && sessionScope.orgId !== dbScope.orgId) {
+        return {
+          status: 403,
+          error: "Forbidden: coordinator session organization does not match persisted record.",
+        };
+      }
+      if (sessionScope.siteId && (!dbScope.siteId || sessionScope.siteId !== dbScope.siteId)) {
+        return {
+          status: 403,
+          error: "Forbidden: coordinator session site does not match persisted record.",
+        };
+      }
+      return {
+        scope: {
+          orgId: dbScope.orgId,
+          siteId: dbScope.siteId,
+          ...(doc?.isDemo === true ? { isDemo: true } : {}),
+        },
+      };
+    }
     return {
       scope: {
         orgId: dbScope.orgId || sessionScope.orgId,

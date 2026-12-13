@@ -25,19 +25,26 @@ def rag_query_handler(event, context):
             body = {}
             headers = {}
 
-        # 2. Authentication check: Verify coordinator authorization or internal API key
+        # 2. Authentication check: Fail closed if RAKSHAI_ML_API_KEY is unconfigured or invalid
         expected_api_key = os.environ.get("RAKSHAI_ML_API_KEY", "")
-        req_api_key = headers.get("x-api-key") or headers.get("X-API-Key") or body.get("api_key")
+        if not expected_api_key:
+            return {
+                "statusCode": 503,
+                "headers": {
+                    "Content-Type": "application/json",
+                },
+                "body": json.dumps({
+                    "success": False,
+                    "error": "RAG service authentication is not configured on the server."
+                })
+            }
 
-        # In production, require API key or coordinator JWT claim
-        if expected_api_key and req_api_key != expected_api_key:
+        req_api_key = headers.get("x-api-key") or headers.get("X-API-Key") or body.get("api_key")
+        if not req_api_key or req_api_key != expected_api_key:
             return {
                 "statusCode": 401,
                 "headers": {
                     "Content-Type": "application/json",
-                    "Access-Control-Allow-Origin": "*",
-                    "Access-Control-Allow-Methods": "POST, OPTIONS",
-                    "Access-Control-Allow-Headers": "Content-Type, X-API-Key, Authorization"
                 },
                 "body": json.dumps({
                     "success": False,

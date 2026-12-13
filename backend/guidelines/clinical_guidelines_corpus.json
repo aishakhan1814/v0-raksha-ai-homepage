@@ -7,6 +7,9 @@
     "publication_date": "2022-04-15",
     "effective_date": "2022-05-01",
     "category": "Blood Bank Operations & Donor Criteria",
+    "visibility": "shared_guideline",
+    "status": "active",
+    "is_demo": false,
     "sections": [
       {
         "section_id": "SEC-4.2",
@@ -74,6 +77,9 @@
     "publication_date": "2021-08-10",
     "effective_date": "2021-09-01",
     "category": "Thalassemia Care Protocol",
+    "visibility": "shared_guideline",
+    "status": "active",
+    "is_demo": false,
     "sections": [
       {
         "section_id": "SEC-2.1",
@@ -144,6 +150,9 @@
     "publication_date": "2020-03-01",
     "effective_date": "2020-04-01",
     "category": "Immunohematology Reference",
+    "visibility": "shared_guideline",
+    "status": "active",
+    "is_demo": false,
     "sections": [
       {
         "section_id": "SEC-14.3",

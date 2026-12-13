@@ -240,6 +240,9 @@ class RagQueryRequest(BaseModel):
     query: str
     top_k: Optional[int] = 3
     min_score_threshold: Optional[float] = 0.25
+    organization_id: Optional[str] = None
+    site_id: Optional[str] = None
+    is_demo: Optional[bool] = False
 
 class CitationItem(BaseModel):
     document_title: str
@@ -273,15 +276,30 @@ async def query_clinical_guidelines_rag(
     applies minimum relevance thresholds, synthesizes answers with strict
     document/section/page citations, and abstains when context is insufficient.
     """
+    org_id = (req.organization_id or "").strip()
+    if not org_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Verified organization scope is required for RAG queries.",
+        )
+    site_id = (req.site_id or "").strip() or None
     try:
+        from .guidelines_engine import get_guidelines_engine
+    except ImportError:
         from guidelines_engine import get_guidelines_engine
+    try:
         engine = get_guidelines_engine()
         result = engine.query(
             query_text=req.query,
             top_k=req.top_k or 3,
-            min_score_threshold=req.min_score_threshold if req.min_score_threshold is not None else 0.25
+            min_score_threshold=req.min_score_threshold if req.min_score_threshold is not None else 0.25,
+            organization_id=org_id,
+            site_id=site_id,
+            is_demo=bool(req.is_demo),
         )
         return result
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"RAG query execution failed: {str(exc)}")
 
