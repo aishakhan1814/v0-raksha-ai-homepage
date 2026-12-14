@@ -216,36 +216,47 @@ class ClinicalGuidelinesEngine:
         organization_id: Optional[str] = None,
         site_id: Optional[str] = None,
         is_demo: bool = False,
+        chunks_override: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """Filters authorized chunks BEFORE BM25 scoring, then returns top-k exceeding threshold."""
         query_tokens = self._tokenize(query)
         if not query_tokens:
             return []
 
-        authorized_chunks = [
-            ch for ch in self.chunks
+        raw_candidates = chunks_override if chunks_override is not None else self.chunks
+        candidate_chunks: List[Dict[str, Any]] = []
+        for ch in raw_candidates:
+            if not ch.get("tokenized"):
+                raw_text = (
+                    f"{ch.get('document_title', '')} "
+                    f"{ch.get('section_title', '')} "
+                    f"{ch.get('content', '')} "
+                    f"{' '.join(ch.get('keywords') or [])}"
+                )
+                ch = {**ch, "tokenized": self._tokenize(raw_text)}
             if self.is_chunk_authorized(
                 ch,
                 organization_id=organization_id,
                 site_id=site_id,
                 is_demo=is_demo,
-            )
-        ]
-        if not authorized_chunks:
+            ):
+                candidate_chunks.append(ch)
+
+        if not candidate_chunks:
             return []
 
         scoped_doc_freq: Dict[str, int] = {}
-        for ch in authorized_chunks:
+        for ch in candidate_chunks:
             for t in set(ch["tokenized"]):
                 scoped_doc_freq[t] = scoped_doc_freq.get(t, 0) + 1
 
         scored_chunks = []
-        for ch in authorized_chunks:
+        for ch in candidate_chunks:
             score = self._compute_relevance_score(
                 query_tokens,
                 ch,
                 corpus_doc_freq=scoped_doc_freq,
-                corpus_size=len(authorized_chunks),
+                corpus_size=len(candidate_chunks),
             )
             if score >= min_score_threshold:
                 scored_chunks.append({
@@ -254,11 +265,11 @@ class ClinicalGuidelinesEngine:
                     "document_title": ch["document_title"],
                     "issuing_organization": ch["issuing_organization"],
                     "version": ch["version"],
-                    "publication_date": ch["publication_date"],
+                    "publication_date": ch.get("publication_date", ""),
                     "visibility": ch.get("visibility", "unknown"),
                     "section_id": ch["section_id"],
                     "section_title": ch["section_title"],
-                    "page": ch["page"],
+                    "page": ch.get("page", 1),
                     "content": ch["content"],
                     "relevance_score": round(score, 4)
                 })
@@ -441,6 +452,7 @@ class ClinicalGuidelinesEngine:
         organization_id: Optional[str] = None,
         site_id: Optional[str] = None,
         is_demo: bool = False,
+        chunks_override: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Executes end-to-end RAG query:
@@ -479,6 +491,7 @@ class ClinicalGuidelinesEngine:
             organization_id=organization_id,
             site_id=site_id,
             is_demo=is_demo,
+            chunks_override=chunks_override,
         )
         retrieval_latency_ms = (time.perf_counter() - query_start) * 1000
 

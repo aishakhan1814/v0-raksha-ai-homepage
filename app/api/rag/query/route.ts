@@ -1,6 +1,7 @@
 import { authorizeCoordinator } from "../../../../lib/auth.ts";
 import { verifyAndResolvePersistedStaffScope } from "../../../../lib/authorization/ownership.ts";
 import { getPersistentDb } from "../../../../lib/mongodb.ts";
+import { queryAuthorizedRagChunks } from "../../../../lib/rag/knowledge-base.ts";
 
 export async function POST(request: Request) {
   // 1. Strictly authenticate requesting user as coordinator
@@ -28,10 +29,12 @@ export async function POST(request: Request) {
     );
   }
 
-  // 3. Verify and resolve persisted coordinator organization/site scope (fail closed)
+  // 3. Verify and resolve persisted coordinator organization/site scope,
+  //    then retrieve ONLY authorized active chunks from MongoDB (fail closed).
   let verifiedOrgId: string | null = null;
   let verifiedSiteId: string | null = null;
   let verifiedIsDemo = Boolean(auth.user.isDemo);
+  let authorizedChunks: any[] = [];
   try {
     const db = await getPersistentDb();
     const scopeResult = await verifyAndResolvePersistedStaffScope(auth.user, db, {
@@ -46,24 +49,28 @@ export async function POST(request: Request) {
     verifiedOrgId = scopeResult.scope.orgId;
     verifiedSiteId = scopeResult.scope.siteId;
     verifiedIsDemo = Boolean(auth.user.isDemo || scopeResult.scope.isDemo);
+    if (!verifiedOrgId) {
+      return Response.json(
+        {
+          success: false,
+          error: "Forbidden: verified organization scope is required for RAG queries.",
+        },
+        { status: 403 }
+      );
+    }
+    authorizedChunks = await queryAuthorizedRagChunks(db, {
+      organizationId: verifiedOrgId,
+      siteId: verifiedSiteId,
+      isDemo: verifiedIsDemo,
+    });
   } catch {
     return Response.json(
       {
         success: false,
-        error: "Coordinator scope verification unavailable.",
+        error: "Persistent RAG knowledge base unavailable; retrieval failed closed.",
         status: "SERVICE_UNAVAILABLE",
       },
       { status: 503 }
-    );
-  }
-
-  if (!verifiedOrgId) {
-    return Response.json(
-      {
-        success: false,
-        error: "Forbidden: verified organization scope is required for RAG queries.",
-      },
-      { status: 403 }
     );
   }
 
@@ -99,6 +106,8 @@ export async function POST(request: Request) {
         organization_id: verifiedOrgId,
         site_id: verifiedSiteId,
         is_demo: verifiedIsDemo,
+        use_authorized_chunks: true,
+        authorized_chunks: authorizedChunks,
       }),
       signal: controller.signal,
     });

@@ -332,6 +332,66 @@ class TestRagStage1Security(unittest.TestCase):
         self.assertIn('"/predict/donor-status"', source)
         self.assertIsNotNone(tree)
 
+    def test_chunks_override_preserves_pre_bm25_authorization_and_citations(self):
+        override_chunks = [
+            {
+                "chunk_id": "DEMO-1",
+                "document_id": "DEMO-DOC",
+                "document_title": "Demo SOP",
+                "issuing_organization": "ORG-DEMO-LOCAL",
+                "version": "1.0",
+                "publication_date": "2026-12-13",
+                "visibility": "org_policy",
+                "status": "active",
+                "organization_id": "ORG-DEMO-LOCAL",
+                "site_id": "SITE-DEMO-01",
+                "is_demo": True,
+                "section_id": "S1",
+                "section_title": "Demo Escalation",
+                "page": 1,
+                "content": "Synthetic demo escalation token demokboverride triggers backup promotion.",
+                "keywords": ["demokboverride", "escalation"],
+            },
+            {
+                "chunk_id": "OTHER-ORG-1",
+                "document_id": "OTHER-ORG",
+                "document_title": "Other Org",
+                "issuing_organization": "ORG-OTHER",
+                "version": "1.0",
+                "publication_date": "2026-12-13",
+                "visibility": "org_policy",
+                "status": "active",
+                "organization_id": "ORG-OTHER",
+                "site_id": "SITE-1",
+                "is_demo": False,
+                "section_id": "S1",
+                "section_title": "Other Org Escalation",
+                "page": 1,
+                "content": "Other org escalation token demokboverride must be filtered out from demo.",
+                "keywords": ["demokboverride", "escalation"],
+            },
+        ]
+        demo_res = self.engine.query(
+            "demokboverride escalation",
+            organization_id="ORG-DEMO-LOCAL",
+            site_id="SITE-DEMO-01",
+            is_demo=True,
+            chunks_override=override_chunks,
+        )
+        self.assertEqual(demo_res["status"], "ANSWERED_GROUNDED")
+        self.assertEqual(len(demo_res["citations"]), 1)
+        self.assertEqual(demo_res["citations"][0]["document_title"], "Demo SOP")
+
+        real_res = self.engine.query(
+            "demokboverride escalation",
+            organization_id="ORG-OTHER",
+            site_id="SITE-1",
+            is_demo=False,
+            chunks_override=override_chunks,
+        )
+        self.assertEqual(real_res["status"], "ANSWERED_GROUNDED")
+        self.assertEqual(real_res["citations"][0]["document_title"], "Other Org")
+
 
 if __name__ == "__main__":
     unittest.main()

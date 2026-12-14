@@ -10,9 +10,10 @@ import { DemandPanel } from "@/components/raksha/console/demand-panel";
 import { EmergencyPanel } from "@/components/raksha/console/emergency-panel";
 import SLAEnforcement from "@/components/raksha/console/sla-page";
 import ClinicalGuidelinesAssistant from "@/components/raksha/console/guidelines-assistant";
+import KnowledgeBaseManager from "@/components/raksha/console/knowledge-base-manager";
 import CoordinationDashboard from "@/components/raksha/console/coordination-dashboard";
 
-type Tab = "overview" | "coordination" | "directory" | "bridges" | "emergency" | "inactivity" | "demand" | "sla" | "guidelines";
+type Tab = "overview" | "coordination" | "directory" | "bridges" | "emergency" | "inactivity" | "demand" | "sla" | "guidelines" | "knowledge-base";
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -24,6 +25,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: "demand", label: "Demand Map" },
   { id: "sla", label: "SLA Enforcement" },
   { id: "guidelines", label: "Clinical Guidelines (RAG)" },
+  { id: "knowledge-base", label: "Knowledge Base" },
 ];
 
 function Logo() {
@@ -247,6 +249,9 @@ export default function ConsolePage() {
         )}
         {tab === "guidelines" && (
           <ClinicalGuidelinesAssistant />
+        )}
+        {tab === "knowledge-base" && (
+          <KnowledgeBaseManager />
         )}
       </main>
     </div>

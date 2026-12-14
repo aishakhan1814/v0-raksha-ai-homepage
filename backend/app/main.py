@@ -243,6 +243,8 @@ class RagQueryRequest(BaseModel):
     organization_id: Optional[str] = None
     site_id: Optional[str] = None
     is_demo: Optional[bool] = False
+    use_authorized_chunks: Optional[bool] = False
+    authorized_chunks: Optional[List[Dict[str, Any]]] = None
 
 class CitationItem(BaseModel):
     document_title: str
@@ -296,6 +298,7 @@ async def query_clinical_guidelines_rag(
             organization_id=org_id,
             site_id=site_id,
             is_demo=bool(req.is_demo),
+            chunks_override=(req.authorized_chunks or []) if req.use_authorized_chunks else None,
         )
         return result
     except HTTPException:
