@@ -392,6 +392,23 @@ class TestRagStage1Security(unittest.TestCase):
         self.assertEqual(real_res["status"], "ANSWERED_GROUNDED")
         self.assertEqual(real_res["citations"][0]["document_title"], "Other Org")
 
+    def test_out_of_scope_generic_vocabulary_overlap_abstains(self):
+        out_of_scope_queries = [
+            "What is the exact hospital parking validation policy for blood donors in Bangalore?",
+            "How many days of paid leave do phlebotomy nurses receive per year?",
+            "What is the Wi-Fi WPA3 password for the blood bank laboratory intranet?",
+            "Which accounting software exports quarterly GST tax invoices for blood units?",
+        ]
+        for query in out_of_scope_queries:
+            res = self.engine.query(
+                query,
+                organization_id="ORG-DEMO-LOCAL",
+                site_id="SITE-DEMO-01",
+                is_demo=True,
+            )
+            self.assertEqual(res["status"], "ABSTAINED_NO_CONTEXT", f"Should abstain for: {query}")
+            self.assertEqual(res["citations"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

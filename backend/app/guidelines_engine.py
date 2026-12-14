@@ -168,26 +168,49 @@ class ClinicalGuidelinesEngine:
         corpus_size: Optional[int] = None,
     ) -> float:
         """
-        BM25-style scoring with strict Query Token Coverage guard.
-        Prevents abstention failures on out-of-domain questions with generic common words.
+        BM25-style scoring with Query-Evidence Sufficiency Guard.
+        Requires both proportional token coverage and IDF-weighted topic coverage
+        so generic domain vocabulary overlap (e.g., 'blood', 'donor', 'laboratory')
+        cannot bypass abstention on out-of-scope questions.
         """
         if not query_tokens:
             return 0.0
 
+        unique_query_tokens = list(dict.fromkeys(query_tokens))
         chunk_tokens = chunk["tokenized"]
         chunk_token_set = set(chunk_tokens)
         title_tokens = set(self._tokenize(chunk["section_title"] + " " + chunk["document_title"]))
         keyword_tokens = set(self._tokenize(" ".join(chunk["keywords"])))
 
-        matched = [qt for qt in query_tokens if qt in chunk_token_set]
-        coverage = len(matched) / len(query_tokens)
-
-        # Robustness Guard: Must match at least 2 distinct tokens OR >= 40% of query content words
-        if len(matched) < 2 and coverage < 0.40:
+        matched = [qt for qt in unique_query_tokens if qt in chunk_token_set]
+        if not matched:
             return 0.0
 
         n_docs = corpus_size if corpus_size is not None else len(self.chunks)
         doc_freq = corpus_doc_freq if corpus_doc_freq is not None else self.doc_freq
+
+        coverage = len(matched) / len(unique_query_tokens)
+        total_query_idf = sum(
+            math.log((n_docs - doc_freq.get(qt, 0) + 0.5) / (doc_freq.get(qt, 0) + 0.5) + 1.0)
+            for qt in unique_query_tokens
+        )
+        matched_query_idf = sum(
+            math.log((n_docs - doc_freq.get(qt, 0) + 0.5) / (doc_freq.get(qt, 0) + 0.5) + 1.0)
+            for qt in matched
+        )
+        idf_coverage = (matched_query_idf / total_query_idf) if total_query_idf > 0 else 0.0
+
+        # Query-Evidence Sufficiency Guard:
+        # - Short queries (<= 3 content tokens): require >= 40% token coverage and >= 35% IDF coverage.
+        # - Longer queries (>= 4 content tokens): require >= 2 matched tokens, >= 36% token coverage,
+        #   and either >= 25% IDF-weighted coverage or >= 42% proportional token coverage.
+        if len(unique_query_tokens) <= 3:
+            if coverage < 0.40 or idf_coverage < 0.35:
+                return 0.0
+        else:
+            if len(matched) < 2 or coverage < 0.36 or (idf_coverage < 0.25 and coverage < 0.42):
+                return 0.0
+
         raw_score = 0.0
 
         for qt in matched:
