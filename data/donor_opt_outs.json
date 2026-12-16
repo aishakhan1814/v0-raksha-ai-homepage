@@ -1,0 +1,10 @@
+[
+  {
+    "donorId": "DNR-HYD-001",
+    "phoneNormalized": "+919876543210",
+    "phoneMasked": "+91 98*** **210",
+    "optedOutAt": "2026-11-26T04:55:23.599Z",
+    "channel": "SMS",
+    "reason": "Donor sent STOP"
+  }
+]
