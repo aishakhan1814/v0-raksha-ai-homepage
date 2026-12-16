@@ -90,7 +90,31 @@ export async function POST(req: Request) {
       }, { status: 409 });
     }
 
+    const rawBodyAbSource = typeof body?.antibodyHistorySource === "string"
+      ? body.antibodyHistorySource.trim().toLowerCase()
+      : "";
+    if (
+      auth.user.role !== "coordinator" &&
+      (rawBodyAbSource === "coordinator_recorded" || rawBodyAbSource === "clinician_verified")
+    ) {
+      return Response.json(
+        { success: false, error: "Forbidden: caller cannot assert verified antibody provenance in SOS payload" },
+        { status: 403 }
+      );
+    }
+
     // 4. Create CRITICAL Blood Request via Coordination Engine
+    const persistedAbStatus = typeof patient.antibodyHistoryStatus === "string"
+      ? patient.antibodyHistoryStatus.trim().toLowerCase()
+      : "";
+    const hasCoordinatorRecordedAntibodies =
+      persistedAbStatus !== "not_recorded" &&
+      persistedAbStatus !== "unknown" &&
+      persistedAbStatus !== "unresolved" &&
+      Array.isArray(patient.antibodyHistory) &&
+      (patient.antibodyHistorySource === "coordinator_recorded" ||
+        patient.antibodyHistorySource === "clinician_verified");
+
     const requestInput: BloodRequestInput = {
       patientId,
       patientName: patientName || "Emergency Patient",
@@ -100,9 +124,9 @@ export async function POST(req: Request) {
       urgency: "CRITICAL",
       hospital: hospital || "Emergency Care Unit",
       diagnosis: patient.diagnosis || diagnosis || "Thalassemia Major (Emergency)",
-      antibodyHistory: Array.isArray(patient.antibodyHistory || patient.complication)
-        ? (patient.antibodyHistory || patient.complication)
-        : []
+      ...(hasCoordinatorRecordedAntibodies ? { antibodyHistory: patient.antibodyHistory } : {}),
+      antibodyHistoryStatus: hasCoordinatorRecordedAntibodies ? "recorded" : "not_recorded",
+      antibodyHistorySource: hasCoordinatorRecordedAntibodies ? patient.antibodyHistorySource : "not_recorded",
     };
 
     const actor: ActorContext = {

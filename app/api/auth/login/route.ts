@@ -1,4 +1,4 @@
-import { getDb } from "../../../../lib/mongodb.ts";
+import { getPersistentDb } from "../../../../lib/mongodb.ts";
 import { verifyPassword, signJWT, JWT_SECRET, clearAuthCookie, setAuthCookie, getSessionCookieToken, revokeSessionToken } from "../../../../lib/auth.ts";
 
 export async function POST(request: Request) {
@@ -17,7 +17,7 @@ export async function POST(request: Request) {
     }
 
     const trimmedPhone = phone.trim();
-    const db = await getDb();
+    const db = await getPersistentDb();
     
     // Find donor by phone number
     const donor = await db.collection("donors").findOne({

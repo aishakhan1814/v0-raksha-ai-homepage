@@ -1051,6 +1051,7 @@ interface FormData {
   firstName: string; lastName: string; phone: string; email: string; password: string;
   age: string; gender: string; bloodType: string; state: string; city: string;
   // Step 2
+  donationHistoryType: "" | "FIRST_TIME" | "PREVIOUS_DONOR";
   lastDonated: string; donationCount: string; weight: string;
   hasConditions: string; conditions: string;
   availability: string[]; preferredTime: string; maxDistance: string;
@@ -1171,16 +1172,48 @@ function Step2({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
         <p className="step-subtitle">Help us ensure you're eligible and understand when you can donate.</p>
       </div>
 
-      <div className="field-row">
-        <div className="field-group">
-          <label className="field-label">Last Donation Date</label>
-          <input className="field-input" type="date" value={data.lastDonated} onChange={e => onChange("lastDonated", e.target.value)} style={{ colorScheme: "dark" }} />
+      <div className="field-group">
+        <label className="field-label">Have you donated blood before? <span className="req">*</span></label>
+        <div className="radio-group">
+          {[
+            { value: "FIRST_TIME", label: "No, first-time donor" },
+            { value: "PREVIOUS_DONOR", label: "Yes, I have donated before" },
+          ].map(opt => (
+            <div className="radio-pill" key={opt.value}>
+              <input
+                type="radio"
+                id={`dht-${opt.value}`}
+                name="donationHistoryType"
+                value={opt.value}
+                checked={data.donationHistoryType === opt.value}
+                onChange={() => {
+                  onChange("donationHistoryType", opt.value);
+                  if (opt.value === "FIRST_TIME") {
+                    onChange("lastDonated", "");
+                    onChange("donationCount", "0");
+                  }
+                }}
+              />
+              <label htmlFor={`dht-${opt.value}`}><span className="radio-dot" />{opt.label}</label>
+            </div>
+          ))}
         </div>
-        <div className="field-group">
-          <label className="field-label">Total Donations</label>
-          <input className="field-input" type="number" min="0" placeholder="0" value={data.donationCount} onChange={e => onChange("donationCount", e.target.value)} />
-        </div>
+        {errors.donationHistoryType && <span className="field-error">{errors.donationHistoryType}</span>}
       </div>
+
+      {data.donationHistoryType === "PREVIOUS_DONOR" && (
+        <div className="field-row">
+          <div className="field-group">
+            <label className="field-label">Last Donation Date <span className="req">*</span></label>
+            <input className={`field-input ${errors.lastDonated ? "error" : ""}`} type="date" value={data.lastDonated} onChange={e => onChange("lastDonated", e.target.value)} style={{ colorScheme: "dark" }} />
+            {errors.lastDonated && <span className="field-error">{errors.lastDonated}</span>}
+          </div>
+          <div className="field-group">
+            <label className="field-label">Total Donations</label>
+            <input className="field-input" type="number" min="1" placeholder="1" value={data.donationCount} onChange={e => onChange("donationCount", e.target.value)} />
+          </div>
+        </div>
+      )}
 
       <div className="field-group">
         <label className="field-label">Weight (kg) <span className="req">*</span></label>
@@ -1301,7 +1334,7 @@ export default function DonorRegisterPage() {
   const [form, setForm] = useState<FormData>({
     firstName: "", lastName: "", phone: "", email: "", password: "",
     age: "", gender: "", bloodType: "", state: "", city: "",
-    lastDonated: "", donationCount: "", weight: "",
+    donationHistoryType: "", lastDonated: "", donationCount: "", weight: "",
     hasConditions: "", conditions: "",
     availability: [], preferredTime: "", maxDistance: "",
     consentShare: false, consentNotify: false, consentData: false, consentAge: false,
@@ -1332,6 +1365,14 @@ export default function DonorRegisterPage() {
 
   const validate2 = (): boolean => {
     const errs: Errors = {};
+    if (!form.donationHistoryType) {
+      errs.donationHistoryType = "Please specify whether you have donated blood before";
+    } else if (form.donationHistoryType === "PREVIOUS_DONOR") {
+      const parsedLast = Date.parse(form.lastDonated);
+      if (!form.lastDonated || !Number.isFinite(parsedLast) || parsedLast > Date.now()) {
+        errs.lastDonated = "Please enter a valid past last-donation date";
+      }
+    }
     const w = parseFloat(form.weight);
     if (!form.weight || isNaN(w) || w < 45) errs.weight = "Minimum weight to donate is 45kg";
     if (!form.hasConditions) errs.hasConditions = "Please answer this question";

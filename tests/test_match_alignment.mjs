@@ -241,7 +241,7 @@ test("2. Consent fail-closed (missing, null, false rejected; true allowed) and o
     rawKeyword: "STOP",
   });
 
-  const res = await postMatch({ blood_group: "O+", city: "Hyderabad" }, coordToken);
+  const res = await postMatch({ blood_group: "O+", city: "Hyderabad", antibodyHistoryStatus: "negative" }, coordToken);
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.deepEqual(
@@ -263,7 +263,7 @@ test("3. Organization and site isolation prevents cross-scope and unscoped donor
     { donorId: `D-UNSC-${suffix}`, firstName: "Unscoped", lastName: "D", bloodGroup: "O+", city: "Hyderabad", hasConditions: "no", lastDonated: oldDate, consentNotify: true },
   ]);
 
-  const res = await postMatch({ blood_group: "O+", city: "Hyderabad" }, coordToken);
+  const res = await postMatch({ blood_group: "O+", city: "Hyderabad", antibodyHistoryStatus: "negative" }, coordToken);
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.deepEqual(
@@ -279,11 +279,19 @@ test("4. Missing or invalid clinical data and missing auth/scope fail closed", a
   const suffix = Date.now();
   const coordToken = await seedCoordinator(db, `invalid-${suffix}`, "ORG-INV", "SITE-INV");
 
-  assert.equal((await postMatch({ city: "Hyderabad" }, coordToken)).status, 400);
-  assert.equal((await postMatch({ blood_group: "XYZ", city: "Hyderabad" }, coordToken)).status, 400);
-  assert.equal((await postMatch({ blood_group: "O+" }, coordToken)).status, 400);
+  assert.equal((await postMatch({ city: "Hyderabad", antibodyHistoryStatus: "negative" }, coordToken)).status, 400);
+  assert.equal((await postMatch({ blood_group: "XYZ", city: "Hyderabad", antibodyHistoryStatus: "negative" }, coordToken)).status, 400);
+  assert.equal((await postMatch({ blood_group: "O+", antibodyHistoryStatus: "negative" }, coordToken)).status, 400);
   assert.equal(
-    (await postMatch({ blood_group: "O+", city: "UnknownCityNowhere" }, coordToken)).status,
+    (await postMatch({ blood_group: "O+", city: "UnknownCityNowhere", antibodyHistoryStatus: "negative" }, coordToken)).status,
+    409
+  );
+  assert.equal(
+    (await postMatch({ blood_group: "O+", city: "Hyderabad" }, coordToken)).status,
+    409
+  );
+  assert.equal(
+    (await postMatch({ blood_group: "O+", city: "Hyderabad", antibody_history: [] }, coordToken)).status,
     409
   );
   assert.equal(
@@ -458,7 +466,7 @@ test("7. External ML response cannot downgrade canonical risk, inject arbitrary 
     );
 
   try {
-    const res = await postMatch({ blood_group: "O+", city: "Hyderabad" }, coordToken);
+    const res = await postMatch({ blood_group: "O+", city: "Hyderabad", antibodyHistoryStatus: "negative" }, coordToken);
     assert.equal(res.status, 200);
     const data = await res.json();
 
@@ -468,7 +476,8 @@ test("7. External ML response cannot downgrade canonical risk, inject arbitrary 
     assert.equal(match.donor_id, eligibleId);
     assert.equal(match.donor_name, "Canonical Donor");
     assert.equal(match.alloimmunization_risk, "Moderate"); // Canonical risk preserved, NOT downgraded to Low!
-    assert.equal(match.composite_score, 91);
+    assert.equal(match.composite_score, 100); // Canonical proximity priority P = 100*(1 - 0/100) preserved!
+    assert.equal(match.external_ml_score, 91); // External ML score kept strictly informational
     assert.equal(match.donor_phone, undefined);
     assert.equal(match.donor_email, undefined);
     assert.equal(match.injected_field, undefined);
@@ -572,19 +581,21 @@ test("9. RAG is strictly reorder-only: cannot modify score/risk/activity/identit
   // Compute expected canonical scores directly from CoordinationEngine
   const { eligibleEntries } = await engine.evaluateClinicalCandidates(
     await db.collection("donors").find({ orgId: "ORG-RAG" }).toArray(),
-    { patientBlood: "A+", patientCity: "Hyderabad", antibodyHistory: ["Kell"] }
+    { patientBlood: "A+", patientCity: "Hyderabad", antibodyHistory: ["Kell"], antibodyHistoryStatus: "recorded" }
   );
   const expectedById = new Map(eligibleEntries.map((e) => [e.candidate.donorId, e.candidate]));
+  const expectedOrder = eligibleEntries.map((e) => e.candidate.donorId);
 
   // Even though rerankMatchesWithRAG local backup adjusts composite_score by -10, sets alloimmunization_risk to Moderate,
-  // and injects matchScore + scoreBreakdown, POST /api/match must treat RAG as reorder-only and preserve canonical values.
-  const res = await postMatch({ blood_group: "A+", city: "Hyderabad", antibody_history: ["Kell"] }, coordToken);
+  // and injects matchScore + scoreBreakdown, POST /api/match preserves canonical proximity ordering, scores, and risk,
+  // while keeping explanatory notes separate.
+  const res = await postMatch({ blood_group: "A+", city: "Hyderabad", antibody_history: ["Kell"], antibodyHistoryStatus: "recorded" }, coordToken);
   assert.equal(res.status, 200);
   const data = await res.json();
 
   assert.equal(data.top_matches.length, 2);
   const returnedIds = data.top_matches.map((m) => m.donor_id);
-  assert.equal(new Set(returnedIds).size, 2); // No duplicates, no dropped candidates
+  assert.deepEqual(returnedIds, expectedOrder); // Deterministic proximity order & tie-break preserved!
 
   for (const m of data.top_matches) {
     const expected = expectedById.get(m.donor_id);
@@ -592,9 +603,9 @@ test("9. RAG is strictly reorder-only: cannot modify score/risk/activity/identit
     assert.equal(m.donor_name, expected.donorName);
     assert.equal(m.composite_score, expected.compositeScore); // RAG -10 adjustment NOT applied
     assert.equal(m.alloimmunization_risk, "Low"); // RAG Moderate override NOT applied
-    assert.equal(m.activity_label, "Active");
     assert.equal(m.matchScore, undefined);
     assert.equal(m.scoreBreakdown, undefined);
+    assert.ok(typeof m.rag_explanation === "string" && m.rag_explanation.length > 0);
     assert.equal(m.donor_phone, undefined);
     assert.equal(m.donor_email, undefined);
   }
@@ -649,24 +660,16 @@ test("10. Explicit antibody mapping normalizes supported aliases and fails close
     );
   }
 
-  // Unknown, malformed, ambiguous lowercase Rh, or unsupported generic system names fail closed
+  // Malformed, empty, non-string, or ambiguous lowercase Rh inputs fail validation (400 / reject)
   for (const badAb of [
     "UnknownAntibody",
     "",
     123,
     "anti-e",
     "anti-c",
-    "Duffy",
-    "Anti-Duffy",
-    "Kidd",
-    "Anti-Kidd",
-    "MNS",
-    "Anti-MNS",
-    "Lewis",
-    "Anti-Lewis",
   ]) {
     const badRes = await postMatch({ blood_group: "A+", city: "Hyderabad", antibody_history: [badAb] }, coordToken);
-    assert.equal(badRes.status, 400, `Expected 400 for unsupported antibody: ${String(badAb)}`);
+    assert.equal(badRes.status, 400, `Expected 400 for malformed antibody: ${String(badAb)}`);
 
     await assert.rejects(() =>
       engine.evaluateClinicalCandidates([], {
@@ -675,5 +678,36 @@ test("10. Explicit antibody mapping normalizes supported aliases and fails close
         antibodyHistory: [badAb],
       })
     );
+  }
+
+  // Valid clinical but unsupported antibody specificities fail closed to REVIEW (409 / UNRESOLVED_PATIENT_ANTIBODY_HISTORY)
+  for (const unsupportedAb of [
+    "Anti-Fya",
+    "Duffy",
+    "Anti-Duffy",
+    "Anti-Jka",
+    "Kidd",
+    "Anti-Kidd",
+    "MNS",
+    "Anti-MNS",
+    "Lewis",
+    "Anti-Lewis",
+  ]) {
+    const revRes = await postMatch({ blood_group: "A+", city: "Hyderabad", antibody_history: [unsupportedAb] }, coordToken);
+    assert.equal(revRes.status, 409, `Expected 409 REVIEW for valid unsupported antibody: ${unsupportedAb}`);
+    const revData = await revRes.json();
+    assert.equal(revData.clinicalMatchingStatus?.status, "REVIEW");
+    assert.equal(revData.clinicalMatchingStatus?.reason, "unresolved_patient_antibody_history");
+    assert.equal(revData.reviewReason, "UNRESOLVED_PATIENT_ANTIBODY_HISTORY");
+
+    const engineRev = await engine.evaluateClinicalCandidates([], {
+      patientBlood: "A+",
+      patientCity: "Hyderabad",
+      antibodyHistory: [unsupportedAb],
+    });
+    assert.equal(engineRev.reviewRequired, true);
+    assert.equal(engineRev.reviewReason, "UNRESOLVED_PATIENT_ANTIBODY_HISTORY");
+    assert.deepEqual(engineRev.eligibleEntries, []);
+    assert.deepEqual(engineRev.unsupportedAntibodies, [unsupportedAb]);
   }
 });

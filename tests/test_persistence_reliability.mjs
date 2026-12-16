@@ -152,7 +152,7 @@ test("donor registration returns unavailable instead of success when production 
     const response = await POST(new Request('http://localhost/api/donor/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ firstName: 'Synthetic', lastName: 'Donor', phone: '+919000000002', bloodType: 'B+', city: 'Hyderabad', password: 'SyntheticPass2026!' })
+      body: JSON.stringify({ firstName: 'Synthetic', lastName: 'Donor', phone: '+919000000002', bloodType: 'B+', city: 'Hyderabad', password: 'SyntheticPass2026!', hasConditions: 'no', donationHistoryType: 'FIRST_TIME' })
     }));
     assert.equal(response.status, 503);
     const body = await response.json();

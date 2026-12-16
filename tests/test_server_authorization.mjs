@@ -342,6 +342,8 @@ test("11. Staff signin preserves blood_centre/lab roles & scope, and registratio
         bloodType: "O+",
         dob: "1995-05-10",
         city: "Hyderabad",
+        hasConditions: "no",
+        donationHistoryType: "FIRST_TIME",
         role: "blood_centre",
         accountType: "coordinator",
       }),

@@ -15,6 +15,8 @@ import type {
   RequestStatus,
   BloodRequestInput,
   DonorCandidate,
+  DonorReviewCandidate,
+  ReviewReasonCode,
   CandidateTerminalReason,
   BloodRequestRecord,
   AuditEvent,
@@ -33,18 +35,29 @@ import { maskPhoneNumber } from "./notifications/interface.ts";
 import { buildDonorStatusFeatures, predictDonorStatus } from "../ml/donor-status.ts";
 
 /**
- * Controlled weight for the assistive ML donor-status signal in ranking.
- * Clinical compatibility (ABO, minor antigens, eligibility, opt-out, 90-day
- * interval, and proximity) is enforced as a hard filter BEFORE ML is invoked.
- *
- * Ranking formula:
- *   mlDonorStatusScore = prediction.probabilities.active * 100  (0..100)
- *   finalScore = Math.round(clinicalScore + (mlDonorStatusScore * ML_RANKING_WEIGHT))
- *
- * When ML is unavailable, times out, or donor features are incomplete,
- * finalScore falls back to clinicalScore with zero impact on match availability.
+ * Configurable minimum whole-blood donation interval in days (default: 90).
+ * This is an operational configuration parameter, NOT a universally approved
+ * medical threshold; blood-bank medical officers confirm final donor eligibility.
  */
-export const ML_RANKING_WEIGHT = 0.15;
+export const DEFAULT_MIN_DONATION_INTERVAL_DAYS = 90;
+
+export function resolveMinDonationIntervalDays(override?: number): number {
+  if (typeof override === "number" && Number.isFinite(override) && override > 0) {
+    return Math.floor(override);
+  }
+  const envVal = Number(process.env.MIN_DONATION_INTERVAL_DAYS);
+  if (Number.isFinite(envVal) && envVal > 0) {
+    return Math.floor(envVal);
+  }
+  return DEFAULT_MIN_DONATION_INTERVAL_DAYS;
+}
+
+/**
+ * Operational distance-based ranking separates deterministic eligibility and
+ * distance priority from experimental XGBoost donor-activity predictions.
+ * ML_RANKING_WEIGHT is 0 so ML never overrides eligibility or operational ranking.
+ */
+export const ML_RANKING_WEIGHT = 0;
 const ML_MATCH_TIMEOUT_MS = 5000;
 
 export interface ActorContext {
@@ -134,13 +147,56 @@ export interface ClinicalMatchInput {
   patientLatitude?: number;
   patientLongitude?: number;
   antibodyHistory?: string[];
-  antibodyHistoryStatus?: "recorded" | "not_recorded";
+  antibodyHistoryStatus?: "recorded" | "negative" | "none" | "not_recorded" | "unknown" | "unresolved";
+  antibodyHistorySource?: "coordinator_recorded" | "clinician_verified" | "patient_self_reported" | "not_recorded" | "unknown";
   maxDistanceKm?: number;
+  minDonationIntervalDays?: number;
+}
+
+const UNRESOLVED_ANTIBODY_STATUSES = new Set(["not_recorded", "unknown", "unresolved"]);
+const DOCUMENTED_NEGATIVE_ANTIBODY_STATUSES = new Set(["recorded", "negative", "none"]);
+const VERIFIED_ANTIBODY_SOURCES = new Set(["coordinator_recorded", "clinician_verified"]);
+const UNTRUSTED_ANTIBODY_SOURCES = new Set(["patient_self_reported", "not_recorded", "unknown"]);
+
+/**
+ * Strictly parses donation dates and rejects calendar rollover (e.g. 2026-02-31)
+ * or malformed timestamps. Date-only YYYY-MM-DD strings are interpreted in UTC.
+ */
+export function parseDonationDateStrict(value: unknown): Date | null {
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value : null;
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (dateOnlyMatch) {
+    const year = Number(dateOnlyMatch[1]);
+    const month = Number(dateOnlyMatch[2]);
+    const day = Number(dateOnlyMatch[3]);
+    const utcDate = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+    if (
+      utcDate.getUTCFullYear() !== year ||
+      utcDate.getUTCMonth() + 1 !== month ||
+      utcDate.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return utcDate;
+  }
+
+  const parsed = new Date(trimmed);
+  return Number.isFinite(parsed.getTime()) ? parsed : null;
 }
 
 export interface ClinicalEvaluationResult {
   patientCoords: { lat: number; lon: number };
   eligibleEntries: Array<{ candidate: DonorCandidate; donor: any }>;
+  reviewEntries: DonorReviewCandidate[];
+  reviewRequired?: boolean;
+  reviewReason?: ReviewReasonCode;
+  unsupportedAntibodies?: string[];
   excluded: {
     opted_out: number;
     consent_blocked: number;
@@ -150,6 +206,7 @@ export interface ClinicalEvaluationResult {
     distance: number;
     antigen_fail: number;
     incomplete: number;
+    review: number;
   };
 }
 
@@ -160,6 +217,11 @@ export interface AntibodyPhenotypeRule {
   forbiddenLower: string[];
 }
 
+/**
+ * VALIDATION REQUIRED: Antibody-to-antigen specificity mappings below are
+ * operational rules pending formal transfusion-medicine validation before
+ * clinical deployment. Do not treat software rules as clinical clearance.
+ */
 export const SUPPORTED_ANTIBODY_RULES: Record<string, AntibodyPhenotypeRule> = {
   // Kell system (case-insensitive aliases normalized to K)
   "kell": { canonicalName: "Anti-K", requiredNegative: "K-", forbiddenExact: ["K+", "K"], forbiddenLower: ["kell", "anti-k", "k+", "k"] },
@@ -195,6 +257,77 @@ export function resolveAntibodyPhenotypeRule(rawAb: unknown): AntibodyPhenotypeR
   return null;
 }
 
+const VALID_UNSUPPORTED_SYSTEM_AND_ANTIGEN_NAMES = new Set([
+  "duffy", "anti-duffy", "fya", "fyb", "fy3", "anti-fya", "anti-fyb",
+  "kidd", "anti-kidd", "jka", "jkb", "jk3", "anti-jka", "anti-jkb",
+  "mns", "anti-mns", "anti-m", "anti-n", "anti-s", "anti-u",
+  "lewis", "anti-lewis", "lea", "leb", "anti-lea", "anti-leb",
+  "lutheran", "anti-lutheran", "lua", "lub", "anti-lua", "anti-lub",
+  "p1", "anti-p1", "dia", "dib", "diego", "anti-dia", "anti-dib",
+  "doa", "dob", "dombrock", "anti-doa", "anti-dob",
+  "cw", "anti-cw", "k", "cellano", "anti-kpa", "anti-kpb", "anti-jsa", "anti-jsb", "vel", "anti-vel",
+]);
+
+export type AntibodyClassification =
+  | { kind: "SUPPORTED"; rule: AntibodyPhenotypeRule }
+  | { kind: "UNSUPPORTED_VALID"; specificity: string }
+  | { kind: "MALFORMED"; reason: string };
+
+/**
+ * Classifies patient antibody input into:
+ * - SUPPORTED: known and mapped in SUPPORTED_ANTIBODY_RULES (evaluated against donor phenotype)
+ * - UNSUPPORTED_VALID: valid clinical antibody specificity lacking automated rules (triggers REVIEW, never assumed safe)
+ * - MALFORMED: non-string, empty, ambiguous lowercase Rh (anti-c / anti-e), or malformed payload (validation error)
+ */
+export function classifyAntibodyInput(rawAb: unknown): AntibodyClassification {
+  const rule = resolveAntibodyPhenotypeRule(rawAb);
+  if (rule) {
+    return { kind: "SUPPORTED", rule };
+  }
+  if (typeof rawAb !== "string") {
+    return { kind: "MALFORMED", reason: "Non-string antibody entry" };
+  }
+  const trimmed = rawAb.trim();
+  if (!trimmed) {
+    return { kind: "MALFORMED", reason: "Empty antibody entry" };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "anti-c" || lower === "anti-e" || lower === "unknownantibody") {
+    return { kind: "MALFORMED", reason: `Ambiguous or malformed antibody specificity '${trimmed}'` };
+  }
+  if (trimmed === "k") {
+    // Cellano lowercase k (not in SUPPORTED_ANTIBODY_RULES; K was caught above by exact-case)
+    return { kind: "UNSUPPORTED_VALID", specificity: trimmed };
+  }
+  if (
+    VALID_UNSUPPORTED_SYSTEM_AND_ANTIGEN_NAMES.has(lower) ||
+    /^Anti-[A-Z][A-Za-z0-9]{0,5}$/.test(trimmed)
+  ) {
+    return { kind: "UNSUPPORTED_VALID", specificity: trimmed };
+  }
+  return { kind: "MALFORMED", reason: `Malformed antibody specificity '${trimmed}'` };
+}
+
+function parseValidCoordinates(
+  latitude?: number,
+  longitude?: number
+): { lat: number; lon: number } | null {
+  if (
+    typeof latitude === "number" &&
+    typeof longitude === "number" &&
+    Number.isFinite(latitude) &&
+    Number.isFinite(longitude) &&
+    latitude >= -90 &&
+    latitude <= 90 &&
+    longitude >= -180 &&
+    longitude <= 180 &&
+    (latitude !== 0 || longitude !== 0)
+  ) {
+    return { lat: latitude, lon: longitude };
+  }
+  return null;
+}
+
 export function resolveMatchCoordinates(
   city?: string,
   latitude?: number,
@@ -204,14 +337,25 @@ export function resolveMatchCoordinates(
   if (CITY_COORDS[normalizedCity]) {
     return CITY_COORDS[normalizedCity];
   }
-  if (
-    typeof latitude === "number" &&
-    typeof longitude === "number" &&
-    Number.isFinite(latitude) &&
-    Number.isFinite(longitude) &&
-    (latitude !== 0 || longitude !== 0)
-  ) {
-    return { lat: latitude, lon: longitude };
+  return parseValidCoordinates(latitude, longitude);
+}
+
+/**
+ * Resolves patient/request coordinates preferring explicit valid lat/lon over city lookup,
+ * falling back to CITY_COORDS when explicit coordinates are missing or invalid.
+ */
+export function resolvePatientMatchCoordinates(
+  city?: string,
+  latitude?: number,
+  longitude?: number
+): { lat: number; lon: number } | null {
+  const explicitCoords = parseValidCoordinates(latitude, longitude);
+  if (explicitCoords) {
+    return explicitCoords;
+  }
+  const normalizedCity = typeof city === "string" ? city.toLowerCase().trim() : "";
+  if (CITY_COORDS[normalizedCity]) {
+    return CITY_COORDS[normalizedCity];
   }
   return null;
 }
@@ -414,22 +558,37 @@ export class CoordinationEngine {
       throw new Error("Invalid or unsupported patient blood group.");
     }
 
-    const pCoords = resolveMatchCoordinates(input.patientCity, input.patientLatitude, input.patientLongitude);
+    const pCoords = resolvePatientMatchCoordinates(input.patientCity, input.patientLatitude, input.patientLongitude);
     if (!pCoords) {
       throw new Error("Patient location is unavailable; matching cannot estimate a distance.");
     }
 
-    const antibodyHistory = Array.isArray(input.antibodyHistory) ? input.antibodyHistory : [];
+    if (input.antibodyHistory !== undefined && !Array.isArray(input.antibodyHistory)) {
+      throw new Error("Invalid antibodyHistory format: must be an array.");
+    }
+    const hasExplicitAbArray = Array.isArray(input.antibodyHistory);
+    const antibodyHistory = hasExplicitAbArray ? input.antibodyHistory! : [];
     const resolvedAntibodyRules: AntibodyPhenotypeRule[] = [];
+    const unsupportedAntibodies: string[] = [];
     for (const rawAb of antibodyHistory) {
-      const rule = resolveAntibodyPhenotypeRule(rawAb);
-      if (!rule) {
-        throw new Error(`Unsupported, unknown, or malformed antibody in antibodyHistory: ${String(rawAb)}`);
+      const classified = classifyAntibodyInput(rawAb);
+      if (classified.kind === "MALFORMED") {
+        throw new Error(`Malformed antibody in antibodyHistory: ${classified.reason}`);
       }
-      resolvedAntibodyRules.push(rule);
+      if (classified.kind === "UNSUPPORTED_VALID") {
+        unsupportedAntibodies.push(classified.specificity);
+      } else {
+        resolvedAntibodyRules.push(classified.rule);
+      }
     }
 
-    const maxDistanceKm = input.maxDistanceKm || 100;
+    if (input.maxDistanceKm !== undefined) {
+      if (typeof input.maxDistanceKm !== "number" || !Number.isFinite(input.maxDistanceKm) || input.maxDistanceKm <= 0) {
+        throw new Error("Invalid permitted search radius: maxDistanceKm must be a positive finite number.");
+      }
+    }
+    const maxDistanceKm = input.maxDistanceKm ?? 100;
+    const minIntervalDays = resolveMinDonationIntervalDays(input.minDonationIntervalDays);
     const refDate = new Date();
 
     const excluded = {
@@ -441,21 +600,46 @@ export class CoordinationEngine {
       distance: 0,
       antigen_fail: 0,
       incomplete: 0,
+      review: 0,
     };
 
     const eligibleEntries: Array<{ candidate: DonorCandidate; donor: any }> = [];
+    const reviewEntries: DonorReviewCandidate[] = [];
 
-    if (input.antibodyHistoryStatus === "not_recorded") {
-      return { patientCoords: pCoords, eligibleEntries, excluded };
+    const normalizedAbStatus = typeof input.antibodyHistoryStatus === "string"
+      ? input.antibodyHistoryStatus.trim().toLowerCase()
+      : "";
+    const normalizedAbSource = typeof input.antibodyHistorySource === "string"
+      ? input.antibodyHistorySource.trim().toLowerCase()
+      : "";
+
+    const isUnresolvedStatus = UNRESOLVED_ANTIBODY_STATUSES.has(normalizedAbStatus);
+    const isUntrustedSource = UNTRUSTED_ANTIBODY_SOURCES.has(normalizedAbSource);
+    const isNegativeOrMissingWithoutExplicitProof =
+      (!hasExplicitAbArray || antibodyHistory.length === 0) &&
+      !DOCUMENTED_NEGATIVE_ANTIBODY_STATUSES.has(normalizedAbStatus) &&
+      !VERIFIED_ANTIBODY_SOURCES.has(normalizedAbSource);
+
+    if (isUnresolvedStatus || isUntrustedSource || isNegativeOrMissingWithoutExplicitProof || unsupportedAntibodies.length > 0) {
+      return {
+        patientCoords: pCoords,
+        eligibleEntries,
+        reviewEntries,
+        reviewRequired: true,
+        reviewReason: "UNRESOLVED_PATIENT_ANTIBODY_HISTORY",
+        ...(unsupportedAntibodies.length > 0 ? { unsupportedAntibodies } : {}),
+        excluded,
+      };
     }
 
     for (const d of donors) {
       const donorId = d.donorId || d.donor_id;
-      if (!donorId) {
+      if (typeof donorId !== "string" || !donorId.trim()) {
         excluded.incomplete += 1;
         continue;
       }
-      const donorBlood = (d.bloodType || d.bloodGroup || d.blood_group || "").trim().toUpperCase();
+      const rawDonorBlood = d.bloodType ?? d.bloodGroup ?? d.blood_group;
+      const donorBlood = typeof rawDonorBlood === "string" ? rawDonorBlood.trim().toUpperCase() : "";
       if (!donorBlood || !ABO_COMPATIBILITY_TABLE[donorBlood]) {
         excluded.incomplete += 1;
         continue;
@@ -470,19 +654,7 @@ export class CoordinationEngine {
         continue;
       }
 
-      // 0. Hard Filter: Donor Opt-Out & Explicit Consent Status
-      const donorPhone = d.phone || d.mobile || d.phoneNumber || "";
-      const isOptedOut = await this.store.isDonorOptedOut(donorId, donorPhone);
-      if (isOptedOut) {
-        excluded.opted_out += 1;
-        continue;
-      }
-      if (d.consentNotify !== true) {
-        excluded.consent_blocked += 1;
-        continue;
-      }
-
-      // 1. Hard Filter: Major ABO & RhD Compatibility
+      // Gate 1: Hard Filter — Major ABO & RhD Red-Cell Compatibility
       const compatibleBloods = ABO_COMPATIBILITY_TABLE[donorBlood] || [];
       const isAboCompatible = compatibleBloods.includes(patientBlood);
       if (!isAboCompatible) {
@@ -490,98 +662,193 @@ export class CoordinationEngine {
         continue;
       }
 
-      // 2. Hard Filter: Medical Eligibility (self-reported conditions & persisted deferral)
-      const conditionStatus = d.hasConditions ?? d.has_conditions;
-      if (!(conditionStatus === "no" || conditionStatus === false)) {
-        excluded.conditions += 1;
-        continue;
-      }
-      const persistedEligibility = d.eligibilityStatus ?? d.eligibility_status;
-      if (typeof persistedEligibility === "string" && persistedEligibility.trim().toLowerCase() === "not eligible") {
-        excluded.conditions += 1;
-        continue;
-      }
-
-      // 3. Proximity Distance
+      // Gate 6 Hard Proximity Radius Pre-Check (d > R -> EXCLUDE, never enter review/shortlist)
       const dist = haversineDistance(pCoords.lat, pCoords.lon, donorCoords.lat, donorCoords.lon);
-      if (dist > maxDistanceKm) {
+      if (!Number.isFinite(dist) || dist < 0 || dist > maxDistanceKm) {
         excluded.distance += 1;
         continue;
       }
 
-      // 4. Activity Interval (90-day minimum for whole blood)
-      const lastDonationValue = d.lastDonated || d.last_donation_date || d.last_donated;
-      if (!lastDonationValue) {
-        excluded.inactive += 1;
+      // Gate 5 Hard Opt-Out & Denied Consent Exclusions
+      const donorPhone = d.phone || d.mobile || d.phoneNumber || "";
+      const isOptedOut = await this.store.isDonorOptedOut(donorId, donorPhone);
+      if (isOptedOut) {
+        excluded.opted_out += 1;
         continue;
       }
-      const lastDate = new Date(lastDonationValue);
-      if (!Number.isFinite(lastDate.getTime()) || lastDate.getTime() > refDate.getTime()) {
-        excluded.inactive += 1;
-        continue;
-      }
-      const daysSinceLast = Math.floor((refDate.getTime() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
-      const activityStatus = daysSinceLast >= 90 ? "ACTIVE" : "INACTIVE";
-      if (activityStatus === "INACTIVE") {
-        excluded.inactive += 1;
+      if (d.consentNotify === false) {
+        excluded.consent_blocked += 1;
         continue;
       }
 
-      // 5. Hard Filter: Minor Antigen Matching (Alloimmunization Risk)
-      // Established schema stores negative/positive antigen markers in extendedAntigens (e.g. ["K-", "C+", "E-"]).
-      // Missing, null, empty, malformed, or ambiguous phenotype data fails closed when antibodies are recorded.
+      const donorName = `${d.firstName || ""} ${d.lastName || ""}`.trim() || d.donor_name || "Anonymous Donor";
+      const rawPhone = d.phone || d.mobile || "";
+      const reviewReasons: ReviewReasonCode[] = [];
+      const reviewDetails: string[] = [];
+
+      // Gate 5 Unknown/Missing Consent -> Review required; do not contact
+      if (d.consentNotify !== true) {
+        reviewReasons.push("UNKNOWN_DONOR_CONSENT");
+        reviewDetails.push("Donor notification consent is missing or unknown.");
+      }
+
+      // Gate 2A: Minor Antigen Matching (when patient has known antibody specificities)
       let isAntigenCompatible = true;
       let alloimmunizationRisk: "LOW" | "MODERATE" | "HIGH" = "LOW";
       const extendedAntigens = d.extendedAntigens ?? d.extended_antigens;
 
       if (resolvedAntibodyRules.length > 0) {
         if (!Array.isArray(extendedAntigens) || extendedAntigens.length === 0) {
-          excluded.antigen_fail += 1;
-          continue;
-        }
-        const normalizedAntigens = extendedAntigens
-          .map((item: unknown) => (typeof item === "string" ? item.trim() : ""))
-          .filter(Boolean);
-        if (normalizedAntigens.length !== extendedAntigens.length) {
-          excluded.antigen_fail += 1;
-          continue;
-        }
+          reviewReasons.push("UNKNOWN_DONOR_ANTIGENS");
+          reviewDetails.push("Donor extended antigen phenotype is missing or unknown for recorded patient antibodies.");
+        } else {
+          const normalizedAntigens = extendedAntigens
+            .map((item: unknown) => (typeof item === "string" ? item.trim() : ""))
+            .filter(Boolean);
+          if (normalizedAntigens.length !== extendedAntigens.length) {
+            reviewReasons.push("UNKNOWN_DONOR_ANTIGENS");
+            reviewDetails.push("Donor extended antigen phenotype contains malformed entries.");
+          } else {
+            const antigenSet = new Set(normalizedAntigens);
+            const antigenLowerSet = new Set(normalizedAntigens.map((a) => a.toLowerCase()));
 
-        const antigenSet = new Set(normalizedAntigens);
-        const antigenLowerSet = new Set(normalizedAntigens.map((a) => a.toLowerCase()));
+            let hasConfirmedConflict = false;
+            let hasMissingVerifiedNegative = false;
+            for (const rule of resolvedAntibodyRules) {
+              const hasConflict =
+                rule.forbiddenExact.some((f) => antigenSet.has(f)) ||
+                rule.forbiddenLower.some((f) => antigenLowerSet.has(f));
+              if (hasConflict) {
+                hasConfirmedConflict = true;
+                break;
+              }
+              if (!antigenSet.has(rule.requiredNegative)) {
+                hasMissingVerifiedNegative = true;
+              }
+            }
 
-        let hasAntigenFailure = false;
-        for (const rule of resolvedAntibodyRules) {
-          const hasConflict =
-            rule.forbiddenExact.some((f) => antigenSet.has(f)) ||
-            rule.forbiddenLower.some((f) => antigenLowerSet.has(f));
-
-          const hasVerifiedNegative = antigenSet.has(rule.requiredNegative);
-
-          // Reject if positive/conflicting, missing verified negative, or ambiguous (both negative and positive)
-          if (hasConflict || !hasVerifiedNegative) {
-            hasAntigenFailure = true;
-            break;
+            if (hasConfirmedConflict) {
+              isAntigenCompatible = false;
+              alloimmunizationRisk = "HIGH";
+              excluded.antigen_fail += 1;
+              continue; // Confirmed antigen conflict: EXCLUDE
+            }
+            if (hasMissingVerifiedNegative) {
+              reviewReasons.push("UNKNOWN_DONOR_ANTIGENS");
+              reviewDetails.push("Donor lacks verified negative antigen markers for one or more patient antibodies.");
+            }
           }
-        }
-
-        if (hasAntigenFailure) {
-          isAntigenCompatible = false;
-          alloimmunizationRisk = "HIGH";
-          excluded.antigen_fail += 1;
-          continue; // Hard clinical filter: never pass incompatible or unverified donors
         }
       }
 
-      // 6. Deterministic Clinical Composite Score (0 - 100)
-      // 40% ABO match, 30% Distance, 20% Activity Recency, 10% Antigen Safety
-      const distanceScore = Math.max(0, 100 - dist);
-      const antigenScore = alloimmunizationRisk === "LOW" ? 100 : alloimmunizationRisk === "MODERATE" ? 60 : 20;
-      const activityScore = Math.min(100, Math.floor(daysSinceLast / 3));
-      const clinicalScore = Math.round(0.4 * 100 + 0.3 * distanceScore + 0.2 * activityScore + 0.1 * antigenScore);
+      // Gate 3: Preliminary Donor Eligibility (Exclude explicit ineligibility; missing/pending -> REVIEW)
+      const persistedEligibility = d.eligibilityStatus ?? d.eligibility_status;
+      const normalizedPersistedEligibility =
+        typeof persistedEligibility === "string" ? persistedEligibility.trim().toLowerCase() : "";
+      if (
+        normalizedPersistedEligibility === "not eligible" ||
+        normalizedPersistedEligibility === "ineligible" ||
+        normalizedPersistedEligibility === "deferred"
+      ) {
+        excluded.conditions += 1;
+        continue;
+      }
 
-      const donorName = `${d.firstName || ""} ${d.lastName || ""}`.trim() || d.donor_name || "Anonymous Donor";
-      const rawPhone = d.phone || d.mobile || "";
+      const conditionStatus = d.hasConditions ?? d.has_conditions;
+      const normalizedCondition = typeof conditionStatus === "string" ? conditionStatus.trim().toLowerCase() : conditionStatus;
+      if (normalizedCondition === "yes" || normalizedCondition === true) {
+        excluded.conditions += 1;
+        continue;
+      }
+      if (!(normalizedCondition === "no" || normalizedCondition === false)) {
+        reviewReasons.push("MISSING_PRELIMINARY_ELIGIBILITY");
+        reviewDetails.push("Donor preliminary screening status (hasConditions) is missing or unknown.");
+      } else if (
+        normalizedPersistedEligibility &&
+        normalizedPersistedEligibility !== "eligible"
+      ) {
+        reviewReasons.push("MISSING_PRELIMINARY_ELIGIBILITY");
+        reviewDetails.push(`Donor preliminary eligibility status '${persistedEligibility}' requires review.`);
+      }
+
+      // Gate 4: Explicit Donation History & Configurable Interval Check
+      const rawHistoryType = d.donationHistoryType ?? d.donation_history_type;
+      const normalizedHistoryType = typeof rawHistoryType === "string" ? rawHistoryType.trim().toUpperCase() : "";
+      const lastDonationValue = d.lastDonated || d.last_donation_date || d.last_donated;
+      let daysSinceLast: number | null = null;
+      let activityStatus: "ACTIVE" | "INACTIVE" | "FIRST_TIME" | "REVIEW" = "ACTIVE";
+
+      if (normalizedHistoryType === "FIRST_TIME") {
+        if (lastDonationValue) {
+          reviewReasons.push("INCONSISTENT_DONATION_HISTORY");
+          reviewDetails.push("First-time donor record unexpectedly contains a previous donation date.");
+        } else {
+          activityStatus = "FIRST_TIME";
+          daysSinceLast = null;
+        }
+      } else if (normalizedHistoryType === "PREVIOUS_DONOR") {
+        if (!lastDonationValue) {
+          reviewReasons.push("MISSING_DONATION_HISTORY");
+          reviewDetails.push("Previous donor is missing a last donation date.");
+        } else {
+          const lastDate = parseDonationDateStrict(lastDonationValue);
+          if (!lastDate || lastDate.getTime() > refDate.getTime()) {
+            reviewReasons.push("INVALID_DONATION_HISTORY");
+            reviewDetails.push("Previous donor has an invalid or future last donation date.");
+          } else {
+            daysSinceLast = Math.floor((refDate.getTime() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
+            if (daysSinceLast < minIntervalDays) {
+              excluded.inactive += 1;
+              continue;
+            }
+            activityStatus = "ACTIVE";
+          }
+        }
+      } else if (normalizedHistoryType) {
+        reviewReasons.push("INVALID_DONATION_HISTORY");
+        reviewDetails.push(`Unrecognized donationHistoryType '${rawHistoryType}'.`);
+      } else {
+        // Never infer FIRST_TIME merely because lastDonated is empty.
+        if (!lastDonationValue) {
+          reviewReasons.push("MISSING_DONATION_HISTORY");
+          reviewDetails.push("Donor donation history is not recorded.");
+        } else {
+          const lastDate = parseDonationDateStrict(lastDonationValue);
+          if (!lastDate || lastDate.getTime() > refDate.getTime()) {
+            reviewReasons.push("INVALID_DONATION_HISTORY");
+            reviewDetails.push("Donor has an invalid or future last donation date.");
+          } else {
+            daysSinceLast = Math.floor((refDate.getTime() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
+            if (daysSinceLast < minIntervalDays) {
+              excluded.inactive += 1;
+              continue;
+            }
+            activityStatus = "ACTIVE";
+          }
+        }
+      }
+
+      if (reviewReasons.length > 0) {
+        excluded.review += 1;
+        reviewEntries.push({
+          donorId,
+          donorName,
+          bloodGroup: donorBlood,
+          city: d.city || "Location unavailable",
+          distanceKm: dist,
+          eligibilityDecision: "REVIEW",
+          reviewReasons,
+          reviewDetails,
+          daysSinceLastDonation: daysSinceLast,
+        });
+        continue;
+      }
+
+      // Part C: Operational Distance-Based Ranking (P = 100 * (1 - d / R), clamped 0..100)
+      const rawPriority = 100 * (1 - dist / maxDistanceKm);
+      const operationalPriorityScore = Math.round(Math.max(0, Math.min(100, rawPriority)));
+      const preliminaryEligibilitySource: "clinician_verified" | "self_reported_only" =
+        normalizedPersistedEligibility === "eligible" ? "clinician_verified" : "self_reported_only";
 
       eligibleEntries.push({
         donor: d,
@@ -594,8 +861,12 @@ export class CoordinationEngine {
           isAboCompatible,
           isAntigenCompatible,
           alloimmunizationRisk,
-          compositeScore: clinicalScore,
-          clinicalScore,
+          eligibilityDecision: "PASS",
+          preliminaryEligibilitySource,
+          requiresClinicalScreening: true,
+          compositeScore: operationalPriorityScore,
+          operationalPriorityScore,
+          searchRadiusKm: maxDistanceKm,
           mlAssistiveApplied: false,
           daysSinceLastDonation: daysSinceLast,
           activityStatus,
@@ -606,7 +877,14 @@ export class CoordinationEngine {
       });
     }
 
-    return { patientCoords: pCoords, eligibleEntries, excluded };
+    eligibleEntries.sort(
+      (a, b) =>
+        (b.candidate.compositeScore - a.candidate.compositeScore) ||
+        (a.candidate.distanceKm - b.candidate.distanceKm) ||
+        a.candidate.donorId.localeCompare(b.candidate.donorId)
+    );
+
+    return { patientCoords: pCoords, eligibleEntries, reviewEntries, excluded };
   }
 
   /**
@@ -630,26 +908,50 @@ export class CoordinationEngine {
     this.validateTransition(request.status, "MATCHING");
     await this.recordAuditEvent(request, "MATCHING", "MATCHING_STARTED", actor);
 
-    const donors = await this.store.getDonors();
+    const allDonors = await this.store.getDonors();
+    const isDemoRequest = Boolean(actor.isDemo) || Boolean((request as any).isDemo);
+    const requestScope = resolveScope(request);
+    const actorScope = resolveScope(actor);
+    const effectiveOrgId = requestScope.orgId ?? actorScope.orgId;
+    const effectiveSiteId = requestScope.siteId ?? actorScope.siteId;
+
+    const donors = allDonors.filter((d: any) => {
+      const donorIsDemo = Boolean(d?.isDemo);
+      if (isDemoRequest) {
+        if (!donorIsDemo) return false;
+        const donorScope = resolveScope(d);
+        if (effectiveOrgId && donorScope.orgId !== effectiveOrgId) return false;
+        if (effectiveSiteId && donorScope.siteId !== effectiveSiteId) return false;
+        return true;
+      }
+      if (donorIsDemo) return false;
+      if (effectiveOrgId || effectiveSiteId) {
+        const donorScope = resolveScope(d);
+        if (effectiveOrgId && donorScope.orgId && donorScope.orgId !== effectiveOrgId) return false;
+        if (effectiveSiteId && donorScope.siteId && donorScope.siteId !== effectiveSiteId) return false;
+      }
+      return true;
+    });
+
     const rawPrimary = options.maxPrimary ?? options.maxCandidates ?? 5;
     const maxPrimary = Number.isFinite(rawPrimary) && rawPrimary >= 0 ? Math.floor(rawPrimary) : 5;
     const rawBackup = options.maxBackup ?? 10;
     const maxBackup = Number.isFinite(rawBackup) && rawBackup >= 0 ? Math.floor(rawBackup) : 10;
 
-    const { eligibleEntries } = await this.evaluateClinicalCandidates(donors, {
+    const evalResult = await this.evaluateClinicalCandidates(donors, {
       patientBlood: request.input.bloodGroup,
       patientCity: request.input.city,
       patientLatitude: request.input.latitude,
       patientLongitude: request.input.longitude,
-      antibodyHistory: request.input.antibodyHistory || [],
+      antibodyHistory: request.input.antibodyHistory,
       antibodyHistoryStatus: request.input.antibodyHistoryStatus,
-      maxDistanceKm: options.maxDistanceKm || 100,
+      antibodyHistorySource: request.input.antibodyHistorySource,
+      maxDistanceKm: options.maxDistanceKm !== undefined ? options.maxDistanceKm : 100,
     });
+    const { eligibleEntries, reviewEntries } = evalResult;
 
-    // 7. Assistive ML Ranking (invoked ONLY after all clinical hard filters pass).
-    // Formula: finalScore = Math.round(clinicalScore + (mlDonorStatusScore * ML_RANKING_WEIGHT))
-    // where mlDonorStatusScore = probabilities.active * 100 (0..100) and ML_RANKING_WEIGHT = 0.15.
-    // Gracefully degrades to pure clinicalScore if ML is unconfigured, times out, or errors.
+    // 7. Experimental Donor Activity Prediction (invoked ONLY after all clinical hard filters pass).
+    // Displayed separately; never overrides eligibility and never modifies operational ranking.
     const candidates = await this.applyAssistiveMlRanking(eligibleEntries);
 
     candidates.sort((a, b) =>
@@ -674,8 +976,13 @@ export class CoordinationEngine {
       ...c,
       tier: "BACKUP" as const,
     }));
-    request.clinicalMatchingStatus = request.input.antibodyHistoryStatus === "not_recorded"
-      ? { status: "BLOCKED", reason: "antibody_history_not_recorded" }
+    request.reviewCandidates = reviewEntries;
+    request.clinicalMatchingStatus = evalResult.reviewRequired
+      ? {
+          status: "REVIEW",
+          reason: "unresolved_patient_antibody_history",
+          ...(evalResult.unsupportedAntibodies?.length ? { unsupportedAntibodies: evalResult.unsupportedAntibodies } : {}),
+        }
       : { status: "READY" };
 
     this.validateTransition(request.status, "PENDING_COORDINATOR_REVIEW");
@@ -811,8 +1118,9 @@ export class CoordinationEngine {
             patientCity: request.input.city,
             patientLatitude: request.input.latitude,
             patientLongitude: request.input.longitude,
-            antibodyHistory: request.input.antibodyHistory || [],
+            antibodyHistory: request.input.antibodyHistory,
             antibodyHistoryStatus: request.input.antibodyHistoryStatus,
+            antibodyHistorySource: request.input.antibodyHistorySource,
             maxDistanceKm: Number.MAX_SAFE_INTEGER,
           });
           if (eligibleEntries.length === 0) {
@@ -1785,18 +2093,15 @@ export class CoordinationEngine {
             return candidate;
           }
 
-          const clinicalScore = candidate.clinicalScore ?? candidate.compositeScore;
           const mlDonorStatusScore = Number((result.prediction.probabilities.active * 100).toFixed(2));
-          const finalScore = Math.round(clinicalScore + mlDonorStatusScore * ML_RANKING_WEIGHT);
 
           return {
             ...candidate,
-            clinicalScore,
             mlDonorStatusScore,
             mlActiveProbability: result.prediction.probabilities.active,
+            mlStatusLabel: result.prediction.status_label,
             mlModelVersion: result.prediction.model_version,
             mlAssistiveApplied: true,
-            compositeScore: finalScore,
           };
         } catch (err) {
           console.warn(

@@ -87,6 +87,24 @@ export function selectMongoDatabase(client: { db: (name: string) => any }, optio
   return db;
 }
 
+const TRANSIENT_MONGO_CONNECTION_ERRORS = new Set([
+  "MongoNetworkError",
+  "MongoNetworkTimeoutError",
+  "MongoServerSelectionError",
+  "MongoTopologyClosedError",
+  "MongoNotConnectedError",
+  "MongoWaitQueueTimeoutError",
+]);
+
+function logSanitizedMongoError(context: string, error: any) {
+  if (error instanceof DatabasePersistenceUnavailableError || error instanceof DatabaseConfigurationError) return;
+  console.error(
+    `[Database] ${context}:`,
+    error?.name || "Error",
+    error?.code ?? ""
+  );
+}
+
 function wrapMongoOperations(target: any): any {
   if (!target || typeof target !== "object") return target;
   return new Proxy(target, {
@@ -102,7 +120,12 @@ function wrapMongoOperations(target: any): any {
                 if (resolved?.acknowledged === false) throw new DatabasePersistenceUnavailableError();
                 return resolved;
               })
-              .catch(() => {
+              .catch((error: any) => {
+                if (TRANSIENT_MONGO_CONNECTION_ERRORS.has(error?.name)) {
+                  clientPromise = null;
+                  databasePersistenceMode = "unavailable";
+                }
+                logSanitizedMongoError(`MongoDB operation failed (${String(property)})`, error);
                 throw new DatabasePersistenceUnavailableError();
               });
           }
@@ -110,7 +133,8 @@ function wrapMongoOperations(target: any): any {
             return wrapMongoOperations(result);
           }
           return result;
-        } catch {
+        } catch (error: any) {
+          logSanitizedMongoError(`MongoDB synchronous call failed (${String(property)})`, error);
           throw new DatabasePersistenceUnavailableError();
         }
       };
@@ -225,20 +249,28 @@ function getMemoryDb() {
   return memoryDbInstance;
 }
 
-const configuredUri = process.env.MONGODB_URI?.trim();
-const uri = configuredUri || "mongodb://127.0.0.1:27017/raksha";
 let clientPromise: Promise<any> | null = null;
 
+function getConfiguredUri(): string | undefined {
+  const raw = process.env.MONGODB_URI?.trim();
+  return raw ? raw : undefined;
+}
+
 async function initClient() {
+  const configuredUri = getConfiguredUri();
+  const uri = configuredUri || "mongodb://127.0.0.1:27017/raksha";
+
   if (process.env.NODE_ENV === "production" && !configuredUri) {
+    clientPromise = null;
     databasePersistenceMode = "unavailable";
+    console.error("[Database] MONGODB_URI is not configured in production.");
     throw new DatabasePersistenceUnavailableError();
   }
   try {
     const mongoModule = await import("mongodb");
     const clientOptions = uri.includes("serverSelectionTimeoutMS=")
       ? undefined
-      : { serverSelectionTimeoutMS: 8000, connectTimeoutMS: 8000 };
+      : { serverSelectionTimeoutMS: 8000, connectTimeoutMS: 8000, socketTimeoutMS: 15000 };
     const client = new mongoModule.MongoClient(uri, clientOptions);
     const connection = await client.connect();
     isInMemory = false;
@@ -251,7 +283,7 @@ async function initClient() {
       console.error(
         "[Database] MongoDB connection failed:",
         error?.name || "Error",
-        error?.code || ""
+        error?.code ?? ""
       );
       throw new DatabasePersistenceUnavailableError();
     }
@@ -304,7 +336,7 @@ export async function getDb() {
     const client = await getClientPromise();
     if (client && typeof client.db === "function") {
       const db = selectMongoDatabase(client, {
-        uri: configuredUri,
+        uri: getConfiguredUri(),
         databaseName: process.env.MONGODB_DB_NAME
       });
       db.isInMemory = isInMemory;
@@ -316,6 +348,7 @@ export async function getDb() {
     }
   } catch (error) {
     if (error instanceof DatabasePersistenceUnavailableError || error instanceof DatabaseConfigurationError) throw error;
+    logSanitizedMongoError("getDb failed", error);
     throw new DatabasePersistenceUnavailableError();
   }
   throw new DatabasePersistenceUnavailableError();

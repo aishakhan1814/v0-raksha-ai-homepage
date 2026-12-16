@@ -94,6 +94,8 @@ async function setupDonatedRequest(engine, unitId = "UNIT-C3-1001") {
       organizationId: "ORG-APOLLO",
       orgId: "ORG-APOLLO",
       siteId: "SITE-HYD",
+      antibodyHistoryStatus: "recorded",
+      antibodyHistory: [],
     },
     coordActor
   );

@@ -291,6 +291,8 @@ test("B2.1.4 Concurrent draft attempts create at most one draft and existing rev
       bloodGroup: "B+",
       city: "Hyderabad",
       hospital: "Apollo Hospitals Jubilee Hills",
+      antibodyHistoryStatus: "recorded",
+      antibodyHistory: [],
     },
     COORD_ACTOR,
     nextReqId

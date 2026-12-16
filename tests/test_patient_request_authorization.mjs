@@ -189,6 +189,7 @@ test("SOS requires a patient or coordinator session and uses the stored patient 
     hospital: "SOS Hospital",
     diagnosis: "Synthetic emergency test",
     antibodyHistory: ["Kell"],
+    antibodyHistorySource: "coordinator_recorded",
   });
   const patientToken = await signJWT({ userId: patientId, role: "patient" }, JWT_SECRET);
   const otherPatientToken = await signJWT({ userId: `${patientId}-OTHER`, role: "patient" }, JWT_SECRET);

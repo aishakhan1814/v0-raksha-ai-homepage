@@ -1,35 +1,105 @@
 import { getPersistentDb } from "../../../lib/mongodb.ts";
 import { rerankMatchesWithRAG } from "../../../lib/rag-matcher.ts";
 import { authorizeRequest } from "../../../lib/auth.ts";
-import { getCoordinationEngine, resolveAntibodyPhenotypeRule, resolveMatchCoordinates } from "../../../lib/coordination/engine.ts";
+import { getCoordinationEngine, classifyAntibodyInput, resolveMatchCoordinates, resolvePatientMatchCoordinates } from "../../../lib/coordination/engine.ts";
 import { ABO_COMPATIBILITY_TABLE } from "../../../lib/coordination/types.ts";
 
-function reorderWithRagIdsOnly<T extends { donor_id: string }>(
+/**
+ * RAG may only inspect already-eligible canonical candidate IDs to attach
+ * informational explanations. It must never inject, drop, or reorder
+ * canonical candidates, nor override operational proximity score or risk.
+ */
+function enrichCanonicalWithRagNotesOnly<T extends { donor_id: string }>(
   ragOutput: unknown,
   canonicalCandidates: T[]
-): T[] {
-  const byId = new Map(canonicalCandidates.map((c) => [c.donor_id, c]));
-  const seen = new Set<string>();
-  const reordered: T[] = [];
+): Array<T & { rag_explanation?: string }> {
+  const canonicalIds = new Set(canonicalCandidates.map((c) => c.donor_id));
+  const notesById = new Map<string, string>();
 
   if (Array.isArray(ragOutput)) {
     for (const item of ragOutput) {
       const id = typeof item?.donor_id === "string" ? item.donor_id : "";
-      if (!id || seen.has(id) || !byId.has(id)) continue;
-      seen.add(id);
-      reordered.push(byId.get(id)!);
+      if (!id || !canonicalIds.has(id) || notesById.has(id)) continue;
+      const note =
+        typeof item?.rag_explanation === "string" && item.rag_explanation.trim()
+          ? item.rag_explanation.trim()
+          : typeof item?.scoreBreakdown?.explanation === "string" && item.scoreBreakdown.explanation.trim()
+            ? item.scoreBreakdown.explanation.trim()
+            : "";
+      if (note) {
+        notesById.set(id, note);
+      }
     }
   }
 
-  // Preserve all canonical eligible candidates if RAG omits any
-  for (const candidate of canonicalCandidates) {
-    if (!seen.has(candidate.donor_id)) {
-      seen.add(candidate.donor_id);
-      reordered.push(candidate);
-    }
-  }
+  return canonicalCandidates.map((candidate) => {
+    const ragExplanation = notesById.get(candidate.donor_id);
+    return ragExplanation ? { ...candidate, rag_explanation: ragExplanation } : candidate;
+  });
+}
 
-  return reordered;
+function buildCanonicalMatchEntry(
+  candidate: any,
+  externalMlScore?: number
+) {
+  const riskLabel =
+    candidate.alloimmunizationRisk === "HIGH"
+      ? "High"
+      : candidate.alloimmunizationRisk === "MODERATE"
+        ? "Moderate"
+        : "Low";
+  const prelimSource = candidate.preliminaryEligibilitySource || "self_reported_only";
+
+  return {
+    donor_id: candidate.donorId,
+    donor_name: candidate.donorName,
+    blood_group: candidate.bloodGroup,
+    city: candidate.city,
+    distance_km: candidate.distanceKm,
+    composite_score: candidate.compositeScore,
+    operational_priority_score: candidate.operationalPriorityScore ?? candidate.compositeScore,
+    search_radius_km: candidate.searchRadiusKm,
+    activity_label: candidate.activityStatus === "ACTIVE" ? "Active" : candidate.activityStatus === "FIRST_TIME" ? "First-Time" : "Inactive",
+    alloimmunization_risk: riskLabel,
+    preliminary_eligibility_source: prelimSource,
+    requires_clinical_screening: true,
+    ...(typeof externalMlScore === "number" ? { external_ml_score: externalMlScore } : {}),
+    breakdown: {
+      "Operational proximity priority": {
+        score: candidate.operationalPriorityScore ?? candidate.compositeScore,
+        weight: "100%",
+        detail: `P = 100 * (1 - ${candidate.distanceKm}/${candidate.searchRadiusKm ?? 100}) (operational distance priority only)`,
+      },
+      "ABO/RhD compatibility": {
+        score: candidate.isAboCompatible ? 100 : 0,
+        weight: "Gate 1",
+        detail: candidate.isAboCompatible ? "Verified compatible red-cell type" : "Incompatible",
+      },
+      "Antigen compatibility": {
+        score: candidate.isAntigenCompatible ? 100 : 0,
+        weight: "Gate 2A",
+        detail:
+          candidate.alloimmunizationRisk === "LOW"
+            ? "Verified antigen profile compatible"
+            : `Risk level: ${riskLabel}`,
+      },
+      "Preliminary eligibility": {
+        score: candidate.eligibilityDecision === "PASS" ? 100 : 0,
+        weight: "Gate 3",
+        detail:
+          prelimSource === "clinician_verified"
+            ? "Clinician-verified preliminary eligibility (hospital/lab crossmatch still required before donation)"
+            : "Self-reported no conditions (preliminary triage only; hospital/lab screening required before donation)",
+      },
+      "Donation interval": {
+        score: candidate.eligibilityDecision === "PASS" ? 100 : 0,
+        weight: "Gate 4",
+        detail: candidate.daysSinceLastDonation !== null
+          ? `Last donation ${candidate.daysSinceLastDonation} days ago`
+          : "Explicit first-time donor (no previous donation)",
+      },
+    },
+  };
 }
 
 function extractNonEmptyString(value: unknown): string | null {
@@ -88,15 +158,38 @@ export async function POST(req: Request) {
     let transfusionCount = body?.transfusion_count ?? null;
     let lastTransfusionDate = body?.last_transfusion_date || null;
     let diagnosis = body?.diagnosis || null;
-    let antibodyHistory = body?.antibody_history || body?.antibodyHistory || [];
-    let antibodyHistoryStatus: "recorded" | "not_recorded" | undefined =
-      body?.antibodyHistoryStatus === "not_recorded" || body?.antibodyHistoryStatus === "recorded"
+    let rawAntibodyHistory = body?.antibody_history !== undefined ? body.antibody_history : body?.antibodyHistory;
+    let antibodyHistory: unknown = rawAntibodyHistory;
+    let antibodyHistoryStatus: "recorded" | "negative" | "none" | "not_recorded" | "unknown" | "unresolved" | undefined =
+      body?.antibodyHistoryStatus === "not_recorded" ||
+      body?.antibodyHistoryStatus === "unknown" ||
+      body?.antibodyHistoryStatus === "unresolved" ||
+      body?.antibodyHistoryStatus === "recorded" ||
+      body?.antibodyHistoryStatus === "negative" ||
+      body?.antibodyHistoryStatus === "none"
         ? body.antibodyHistoryStatus
+        : undefined;
+    let antibodyHistorySource: "coordinator_recorded" | "clinician_verified" | "patient_self_reported" | "not_recorded" | "unknown" | undefined =
+      typeof body?.antibodyHistorySource === "string"
+        ? (body.antibodyHistorySource.trim() as any)
         : undefined;
 
     let callerScope: { orgId: string | null; siteId: string | null };
 
     if (auth.user.role === "patient") {
+      if (
+        antibodyHistorySource === "coordinator_recorded" ||
+        antibodyHistorySource === "clinician_verified"
+      ) {
+        return Response.json(
+          {
+            success: false,
+            error: "Forbidden: caller cannot establish verified antibody provenance via request body",
+          },
+          { status: 403 }
+        );
+      }
+
       const patient = await db.collection("patients").findOne({ patientId: auth.user.userId });
       if (!patient) {
         return Response.json({ success: false, error: "Patient profile not found" }, { status: 404 });
@@ -109,16 +202,29 @@ export async function POST(req: Request) {
       lastTransfusionDate = null;
       diagnosis = patient.diagnosisSource === "clinician_verified" ? patient.diagnosis : null;
       antibodyHistory = patient.antibodyHistory;
-      if (patient.antibodyHistorySource !== "coordinator_recorded" || !Array.isArray(antibodyHistory)) {
+      rawAntibodyHistory = patient.antibodyHistory;
+      const persistedAbStatus = typeof patient.antibodyHistoryStatus === "string"
+        ? patient.antibodyHistoryStatus.trim().toLowerCase()
+        : "";
+      if (
+        persistedAbStatus === "not_recorded" ||
+        persistedAbStatus === "unknown" ||
+        persistedAbStatus === "unresolved" ||
+        (patient.antibodyHistorySource !== "coordinator_recorded" &&
+          patient.antibodyHistorySource !== "clinician_verified") ||
+        !Array.isArray(antibodyHistory)
+      ) {
         return Response.json(
           {
             success: false,
             error: "Patient antibody history is not recorded; automated matching is unavailable pending coordinator review",
+            clinicalMatchingStatus: { status: "REVIEW", reason: "unresolved_patient_antibody_history" },
           },
           { status: 409 }
         );
       }
       antibodyHistoryStatus = "recorded";
+      antibodyHistorySource = patient.antibodyHistorySource;
       callerScope = resolveScope(patient);
       if (!callerScope.orgId && !callerScope.siteId) {
         return Response.json(
@@ -174,16 +280,83 @@ export async function POST(req: Request) {
           { status: 403 }
         );
       }
+
+      // Provenance enforcement for coordinator callers:
+      // - "clinician_verified" cannot be asserted merely from body; must match a persisted clinician_verified patient record.
+      // - Otherwise, derive "coordinator_recorded" strictly server-side from verified coordinatorDoc unless explicitly untrusted.
+      if (antibodyHistorySource === "clinician_verified") {
+        const targetPatientId = extractNonEmptyString(body?.patientId);
+        const persistedPatient = targetPatientId
+          ? await db.collection("patients").findOne({ patientId: targetPatientId })
+          : null;
+        if (
+          !persistedPatient ||
+          !isScopeAuthorized(callerScope, resolveScope(persistedPatient)) ||
+          persistedPatient.antibodyHistorySource !== "clinician_verified" ||
+          !Array.isArray(persistedPatient.antibodyHistory)
+        ) {
+          return Response.json(
+            {
+              success: false,
+              error: "Forbidden: clinician_verified provenance requires a persisted authoritative patient record",
+            },
+            { status: 403 }
+          );
+        }
+        antibodyHistory = persistedPatient.antibodyHistory;
+        rawAntibodyHistory = persistedPatient.antibodyHistory;
+        antibodyHistoryStatus = "recorded";
+        antibodyHistorySource = "clinician_verified";
+      } else if (
+        antibodyHistorySource !== "patient_self_reported" &&
+        antibodyHistorySource !== "not_recorded" &&
+        antibodyHistorySource !== "unknown" &&
+        (rawAntibodyHistory !== undefined || antibodyHistoryStatus !== undefined)
+      ) {
+        antibodyHistorySource = "coordinator_recorded";
+      } else if (!antibodyHistorySource) {
+        antibodyHistorySource = "not_recorded";
+      }
     }
 
-    if (antibodyHistoryStatus === "not_recorded") {
+    const isExplicitNegativeStatus =
+      antibodyHistoryStatus === "recorded" ||
+      antibodyHistoryStatus === "negative" ||
+      antibodyHistoryStatus === "none";
+    const isUntrustedSource =
+      antibodyHistorySource === "patient_self_reported" ||
+      antibodyHistorySource === "not_recorded" ||
+      antibodyHistorySource === "unknown";
+
+    if (rawAntibodyHistory === undefined && (antibodyHistoryStatus === "negative" || antibodyHistoryStatus === "none")) {
+      antibodyHistory = [];
+    }
+
+    if (
+      antibodyHistoryStatus === "not_recorded" ||
+      antibodyHistoryStatus === "unknown" ||
+      antibodyHistoryStatus === "unresolved" ||
+      isUntrustedSource ||
+      (rawAntibodyHistory === undefined && antibodyHistoryStatus !== "negative" && antibodyHistoryStatus !== "none") ||
+      (Array.isArray(antibodyHistory) && antibodyHistory.length === 0 && !isExplicitNegativeStatus)
+    ) {
       return Response.json(
         {
           success: false,
-          error: "Patient antibody history is not recorded; automated matching is unavailable pending coordinator review",
+          error: "Patient antibody history is not recorded or unresolved; automated matching is unavailable pending coordinator review",
+          clinicalMatchingStatus: { status: "REVIEW", reason: "unresolved_patient_antibody_history" },
         },
         { status: 409 }
       );
+    }
+
+    if (body?.maxDistanceKm !== undefined) {
+      if (typeof body.maxDistanceKm !== "number" || !Number.isFinite(body.maxDistanceKm) || body.maxDistanceKm <= 0) {
+        return Response.json(
+          { success: false, error: "Permitted search radius (maxDistanceKm) must be a positive finite number" },
+          { status: 400 }
+        );
+      }
     }
 
     const patientBlood = typeof patientBloodRaw === "string" ? patientBloodRaw.trim().toUpperCase() : "";
@@ -197,7 +370,7 @@ export async function POST(req: Request) {
       return Response.json({ success: false, error: "Missing city" }, { status: 400 });
     }
 
-    const pCoords = resolveMatchCoordinates(patientCity, patientLat, patientLon);
+    const pCoords = resolvePatientMatchCoordinates(patientCity, patientLat, patientLon);
     if (!pCoords) {
       return Response.json({ success: false, error: "Patient location is unavailable for matching" }, { status: 409 });
     }
@@ -205,13 +378,34 @@ export async function POST(req: Request) {
     if (!Array.isArray(antibodyHistory)) {
       return Response.json({ success: false, error: "Invalid antibody history format" }, { status: 400 });
     }
+    const unsupportedAntibodies: string[] = [];
     for (const rawAb of antibodyHistory) {
-      if (!resolveAntibodyPhenotypeRule(rawAb)) {
+      const classified = classifyAntibodyInput(rawAb);
+      if (classified.kind === "MALFORMED") {
         return Response.json(
-          { success: false, error: "Unsupported, unknown, or malformed antibody in antibodyHistory" },
+          { success: false, error: `Malformed antibody in antibodyHistory: ${classified.reason}` },
           { status: 400 }
         );
       }
+      if (classified.kind === "UNSUPPORTED_VALID") {
+        unsupportedAntibodies.push(classified.specificity);
+      }
+    }
+    if (unsupportedAntibodies.length > 0) {
+      return Response.json(
+        {
+          success: false,
+          error: "Patient antibody specificity is outside automated antigen rules; authorized coordinator review is required",
+          clinicalMatchingStatus: {
+            status: "REVIEW",
+            reason: "unresolved_patient_antibody_history",
+            unsupportedAntibodies,
+          },
+          reviewReason: "UNRESOLVED_PATIENT_ANTIBODY_HISTORY",
+          unsupportedAntibodies,
+        },
+        { status: 409 }
+      );
     }
 
     // Fetch persisted donors and enforce fail-closed organization/site isolation
@@ -220,17 +414,15 @@ export async function POST(req: Request) {
 
     // Delegate hard clinical eligibility and compatibility filtering to canonical CoordinationEngine
     const engine = getCoordinationEngine();
-    const { eligibleEntries, excluded } = await engine.evaluateClinicalCandidates(scopedDonors, {
+    const { eligibleEntries, reviewEntries, excluded } = await engine.evaluateClinicalCandidates(scopedDonors, {
       patientBlood,
       patientCity,
       patientLatitude: pCoords.lat,
       patientLongitude: pCoords.lon,
       antibodyHistory: Array.isArray(antibodyHistory) ? antibodyHistory : [],
       antibodyHistoryStatus,
-      maxDistanceKm:
-        typeof body?.maxDistanceKm === "number" && Number.isFinite(body.maxDistanceKm) && body.maxDistanceKm > 0
-          ? body.maxDistanceKm
-          : 100,
+      antibodyHistorySource,
+      maxDistanceKm: body?.maxDistanceKm !== undefined ? body.maxDistanceKm : 100,
     });
 
     const eligibleById = new Map(eligibleEntries.map((entry) => [entry.candidate.donorId, entry]));
@@ -298,53 +490,35 @@ export async function POST(req: Request) {
         const data = await response.json();
 
         if (data?.success === true && Array.isArray(data.top_matches)) {
-          // Whitelist external ML ranking fields only; derive identity, eligibility, and clinical risk canonically.
-          const seenDonorIds = new Set<string>();
-          const enrichedMatches: any[] = [];
+          // External ML outputs are strictly informational and cannot replace canonical score, order, or eligibility.
+          const externalMlScores = new Map<string, number>();
 
           for (const match of data.top_matches) {
             const donorId = typeof match?.donor_id === "string" ? match.donor_id : "";
-            if (!donorId || seenDonorIds.has(donorId) || !eligibleById.has(donorId)) {
+            if (!donorId || externalMlScores.has(donorId) || !eligibleById.has(donorId)) {
               continue;
             }
-            seenDonorIds.add(donorId);
-
-            const canonical = eligibleById.get(donorId)!;
-            const c = canonical.candidate;
-            const canonicalRiskLabel =
-              c.alloimmunizationRisk === "HIGH"
-                ? "High"
-                : c.alloimmunizationRisk === "MODERATE"
-                ? "Moderate"
-                : "Low";
-
-            const mlScore =
+            if (
               typeof match?.composite_score === "number" &&
               Number.isFinite(match.composite_score) &&
               match.composite_score >= 0 &&
               match.composite_score <= 100
-                ? match.composite_score
-                : c.compositeScore;
-
-            enrichedMatches.push({
-              donor_id: c.donorId,
-              donor_name: c.donorName,
-              blood_group: c.bloodGroup,
-              city: c.city,
-              distance_km: c.distanceKm,
-              composite_score: mlScore,
-              activity_label: c.activityStatus === "ACTIVE" ? "Active" : "Inactive",
-              alloimmunization_risk: canonicalRiskLabel,
-            });
+            ) {
+              externalMlScores.set(donorId, match.composite_score);
+            }
           }
 
-          const rerankedMatchesRaw = await rerankMatchesWithRAG(
-            { bloodGroup: patientBlood, city: patientCity, antibody_history: antibodyHistory },
-            enrichedMatches
+          const canonicalMatches = eligibleEntries.map(({ candidate }) =>
+            buildCanonicalMatchEntry(candidate, externalMlScores.get(candidate.donorId))
           );
 
-          // RAG is strictly reorder-only: extract donor_id only, deduplicate, and preserve all canonical candidates
-          const rerankedMatches = reorderWithRagIdsOnly(rerankedMatchesRaw, enrichedMatches);
+          const ragOutputRaw = await rerankMatchesWithRAG(
+            { bloodGroup: patientBlood, city: patientCity, antibody_history: antibodyHistory },
+            canonicalMatches
+          );
+
+          // RAG attaches informational explanations only and never changes canonical order, score, or eligibility.
+          const finalMatches = enrichCanonicalWithRagNotesOnly(ragOutputRaw, canonicalMatches);
 
           return Response.json({
             success: true,
@@ -352,14 +526,17 @@ export async function POST(req: Request) {
             patient_city: patientCity,
             total_donors_scanned: scopedDonors.length,
             total_scanned: scopedDonors.length,
-            total_matched: rerankedMatches.length,
+            total_matched: finalMatches.length,
             excluded_abo: excluded.abo_fail,
             excluded_conditions: excluded.conditions,
             excluded_inactive: excluded.inactive,
             excluded_opted_out: excluded.opted_out,
             excluded_consent: excluded.consent_blocked,
             excluded_antigen: excluded.antigen_fail,
-            top_matches: rerankedMatches,
+            excluded_incomplete: excluded.incomplete,
+            excluded_review: excluded.review,
+            review_candidates: reviewEntries,
+            top_matches: finalMatches,
             clinical_disclaimer:
               "Automated compatibility screening is an initial triage aid. Qualified blood-bank personnel must perform serological antibody cross-matching and grant final clinical approval before transfusion release.",
           });
@@ -370,66 +547,14 @@ export async function POST(req: Request) {
     }
 
     // Build canonical deterministic response (no phone/email PII exposed)
-    const results = eligibleEntries.map(({ candidate, donor: d }) => {
-      const riskLabel =
-        candidate.alloimmunizationRisk === "HIGH"
-          ? "High"
-          : candidate.alloimmunizationRisk === "MODERATE"
-          ? "Moderate"
-          : "Low";
-      const feedbackRaw = Number(d.feedbackScore ?? d.feedback_score);
-      const hasFeedback = Number.isFinite(feedbackRaw);
+    const results = eligibleEntries.map(({ candidate }) => buildCanonicalMatchEntry(candidate));
 
-      return {
-        donor_id: candidate.donorId,
-        donor_name: candidate.donorName,
-        blood_group: candidate.bloodGroup,
-        city: candidate.city,
-        distance_km: candidate.distanceKm,
-        composite_score: candidate.compositeScore,
-        activity_label: candidate.activityStatus === "ACTIVE" ? "Active" : "Inactive",
-        alloimmunization_risk: riskLabel,
-        breakdown: {
-          "Activity status": {
-            score: candidate.activityStatus === "ACTIVE" ? 100 : 0,
-            weight: "30%",
-            detail: `Activity recency: ${candidate.activityStatus === "ACTIVE" ? "Active" : "Inactive"}`,
-          },
-          "Antigen compatibility": {
-            score: candidate.alloimmunizationRisk === "LOW" ? 100 : 60,
-            weight: "25%",
-            detail:
-              candidate.alloimmunizationRisk === "MODERATE"
-                ? "Caution: Kell negative confirmation recommended"
-                : "No antibody conflicts",
-          },
-          "Donation recency": {
-            score: Math.round(Math.max(0, Math.min(100, (1 - candidate.daysSinceLastDonation / 365) * 100))),
-            weight: "20%",
-            detail: `Last donation ${candidate.daysSinceLastDonation} days ago`,
-          },
-          Proximity: {
-            score: Math.round(Math.max(0, 100 - candidate.distanceKm)),
-            weight: "15%",
-            detail: `${candidate.distanceKm} km`,
-          },
-          "Platform feedback": {
-            score: hasFeedback ? (feedbackRaw / 5) * 100 : 0,
-            weight: "10%",
-            detail: hasFeedback ? `${feedbackRaw}/5 platform rating` : "Not recorded",
-          },
-        },
-      };
-    });
-
-    results.sort((a, b) => b.composite_score - a.composite_score || a.distance_km - b.distance_km);
-
-    const rerankedFallbackRaw = await rerankMatchesWithRAG(
+    const ragFallbackRaw = await rerankMatchesWithRAG(
       { bloodGroup: patientBlood, city: patientCity, antibody_history: antibodyHistory },
       results
     );
 
-    const rerankedFallbackMatches = reorderWithRagIdsOnly(rerankedFallbackRaw, results);
+    const finalFallbackMatches = enrichCanonicalWithRagNotesOnly(ragFallbackRaw, results);
 
     return Response.json({
       success: true,
@@ -441,8 +566,12 @@ export async function POST(req: Request) {
       excluded_conditions: excluded.conditions,
       excluded_inactive: excluded.inactive,
       excluded_opted_out: excluded.opted_out,
+      excluded_consent: excluded.consent_blocked,
       excluded_antigen: excluded.antigen_fail,
-      top_matches: rerankedFallbackMatches,
+      excluded_incomplete: excluded.incomplete,
+      excluded_review: excluded.review,
+      review_candidates: reviewEntries,
+      top_matches: finalFallbackMatches,
       clinical_disclaimer:
         "Automated compatibility screening is an initial triage aid. Qualified blood-bank personnel must perform serological antibody cross-matching and grant final clinical approval before transfusion release.",
       evaluated_at:

@@ -16,6 +16,7 @@ import { POST as completeRequestPost } from "../app/api/coordination/requests/[r
 import { POST as cancelRequestPost } from "../app/api/coordination/requests/[requestId]/cancel/route.ts";
 import { CoordinationEngine, getCoordinationEngine, setCoordinationEngineForTesting } from "../lib/coordination/engine.ts";
 import { CoordinationStore } from "../lib/coordination/store.ts";
+import { getPersistentDb } from "../lib/mongodb.ts";
 
 let testDataDir;
 beforeEach(() => {
@@ -76,21 +77,29 @@ test("API 2. Patient creates blood request via API", async () => {
 });
 
 test("API 3. Coordinator matches and reviews request; non-coordinator rejected with 403", async () => {
+  const db = await getPersistentDb();
+  await db.collection("coordinators").updateOne(
+    { coordinatorId: "coord-01" },
+    { $set: { coordinatorId: "coord-01", email: "coord@raksha.ai", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" } },
+    { upsert: true }
+  );
   const patientCookie = await createCookie("patient", "pat-102", "patient2@gmail.com");
   const coordCookie = await createCookie("coordinator", "coord-01", "coord@raksha.ai");
   const donorCookie = await createCookie("donor", "dnr-01", "donor@gmail.com");
 
-  // Create request
+  // Create request as coordinator with documented negative antibody history
   const createReq = new Request("http://localhost:3000/api/coordination/requests", {
     method: "POST",
-    headers: { "Content-Type": "application/json", Cookie: patientCookie },
+    headers: { "Content-Type": "application/json", Cookie: coordCookie },
     body: JSON.stringify({
       patientId: "pat-102",
       patientName: "Diya Rao",
       bloodGroup: "O+",
       city: "Hyderabad",
       hospital: "Apollo Hospital",
-      unitsRequired: 1
+      unitsRequired: 1,
+      antibodyHistoryStatus: "negative",
+      antibodyHistory: []
     })
   });
   const createRes = await createRequestPost(createReq);

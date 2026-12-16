@@ -255,7 +255,9 @@ test("5. End-to-End Coordination Flow via CoordinationEngine: from creation to f
     city: "Bengaluru",
     unitsRequired: 1,
     urgency: "URGENT",
-    diagnosis: "Thalassemia Major"
+    diagnosis: "Thalassemia Major",
+    antibodyHistoryStatus: "recorded",
+    antibodyHistory: []
   }, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   assert.equal(request.status, "CREATED");
@@ -358,7 +360,9 @@ test("7. SLA Escalation: accurately triggers when response deadline is exceeded"
     hospital: "AIIMS Delhi",
     city: "Delhi",
     unitsRequired: 1,
-    urgency: "CRITICAL"
+    urgency: "CRITICAL",
+    antibodyHistoryStatus: "recorded",
+    antibodyHistory: []
   }, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   store.setDonors([
@@ -407,7 +411,9 @@ test("9. Coordinator Rejection Workflow: transitions to COORDINATOR_REJECTED wit
     hospital: "KIMS Hospital",
     city: "Bengaluru",
     unitsRequired: 1,
-    urgency: "URGENT"
+    urgency: "URGENT",
+    antibodyHistoryStatus: "recorded",
+    antibodyHistory: []
   }, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   await engine.generateMatches(request.requestId, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
@@ -436,7 +442,9 @@ test("10. Multi-candidate selection filtering: approves only checked donor candi
     hospital: "Apollo Hospital",
     city: "Bengaluru",
     unitsRequired: 1,
-    urgency: "URGENT"
+    urgency: "URGENT",
+    antibodyHistoryStatus: "recorded",
+    antibodyHistory: []
   }, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   const matched = await engine.generateMatches(request.requestId, { userId: "COORD-1", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });

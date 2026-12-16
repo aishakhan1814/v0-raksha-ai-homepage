@@ -58,18 +58,141 @@ export async function POST(req: Request) {
       siteId: _ignoredSiteId,
       isDemo: _ignoredIsDemo,
       demoLabel: _ignoredDemoLabel,
+      antibodyHistoryStatus: rawAbStatus,
+      antibodyHistorySource: rawAbSource,
+      antibodyHistory: rawAbHistory,
       ...sanitizedBody
     } = body || {};
 
-    const record = await engine.createRequest(sanitizedBody, {
-      userId: auth.user.userId,
-      role: auth.user.role as any,
-      email: auth.user.email,
-      organizationId: auth.user.organizationId,
-      orgId: auth.user.orgId,
-      siteId: auth.user.siteId,
-      ...(auth.user.isDemo === true ? { isDemo: true } : {}),
-    });
+    const cleanRawAbSource = typeof rawAbSource === "string" ? rawAbSource.trim().toLowerCase() : "";
+
+    let effectiveAntibodyHistory: string[] | undefined = Array.isArray(rawAbHistory) ? rawAbHistory : undefined;
+    let effectiveAntibodyStatus: any = rawAbStatus;
+    let effectiveAntibodySource: any = "not_recorded";
+
+    if (auth.user.role === "patient") {
+      // Patient callers can NEVER claim coordinator_recorded or clinician_verified provenance in request body.
+      if (cleanRawAbSource === "coordinator_recorded" || cleanRawAbSource === "clinician_verified") {
+        return Response.json(
+          {
+            success: false,
+            error: "Forbidden: caller cannot assert verified antibody history provenance in request body",
+          },
+          { status: 403 }
+        );
+      }
+
+      let patientDoc: any = null;
+      try {
+        const db = await getPersistentDb();
+        patientDoc = await db.collection("patients").findOne({ patientId: auth.user.userId });
+      } catch {
+        patientDoc = null;
+      }
+
+      const persistedAbStatus = typeof patientDoc?.antibodyHistoryStatus === "string"
+        ? patientDoc.antibodyHistoryStatus.trim().toLowerCase()
+        : "";
+      const hasCoordinatorVerifiedHistory =
+        patientDoc &&
+        persistedAbStatus !== "not_recorded" &&
+        persistedAbStatus !== "unknown" &&
+        persistedAbStatus !== "unresolved" &&
+        (patientDoc.antibodyHistorySource === "coordinator_recorded" ||
+          patientDoc.antibodyHistorySource === "clinician_verified") &&
+        Array.isArray(patientDoc.antibodyHistory);
+
+      if (hasCoordinatorVerifiedHistory) {
+        effectiveAntibodyHistory = patientDoc.antibodyHistory;
+        effectiveAntibodyStatus = "recorded";
+        effectiveAntibodySource = patientDoc.antibodyHistorySource;
+      } else {
+        effectiveAntibodyHistory = undefined;
+        effectiveAntibodyStatus = "not_recorded";
+        effectiveAntibodySource = "not_recorded";
+      }
+    } else {
+      // Coordinator path: verify persisted coordinator identity & patient provenance before accepting verified statuses.
+      const db = await getPersistentDb();
+      const coordMatches = await db.collection("coordinators").find({ coordinatorId: auth.user.userId }).toArray();
+      const matchingCoords = coordMatches.filter((doc: any) => doc?.coordinatorId === auth.user.userId);
+      const coordinatorDoc = matchingCoords.length === 1 ? matchingCoords[0] : null;
+      const isPersistedCoordinator =
+        Boolean(coordinatorDoc) &&
+        (!coordinatorDoc.role || coordinatorDoc.role === "coordinator") &&
+        (!auth.user.email || !coordinatorDoc.email || String(auth.user.email).toLowerCase() === String(coordinatorDoc.email).toLowerCase());
+
+      if (cleanRawAbSource === "clinician_verified") {
+        const targetPatientId = typeof sanitizedBody?.patientId === "string" ? sanitizedBody.patientId.trim() : "";
+        const patientDoc = targetPatientId
+          ? await db.collection("patients").findOne({ patientId: targetPatientId })
+          : null;
+        if (
+          !isPersistedCoordinator ||
+          !patientDoc ||
+          patientDoc.antibodyHistorySource !== "clinician_verified" ||
+          !Array.isArray(patientDoc.antibodyHistory)
+        ) {
+          return Response.json(
+            {
+              success: false,
+              error: "Forbidden: clinician_verified provenance requires a persisted authoritative patient record and coordinator verification",
+            },
+            { status: 403 }
+          );
+        }
+        effectiveAntibodyHistory = patientDoc.antibodyHistory;
+        effectiveAntibodyStatus = "recorded";
+        effectiveAntibodySource = "clinician_verified";
+      } else if (cleanRawAbSource === "patient_self_reported" || cleanRawAbSource === "unknown") {
+        effectiveAntibodyStatus = "not_recorded";
+        effectiveAntibodySource = cleanRawAbSource;
+      } else {
+        const validExplicitStatuses = new Set(["recorded", "negative", "none", "not_recorded", "unknown", "unresolved"]);
+        const normalizedExplicitStatus =
+          typeof rawAbStatus === "string" && validExplicitStatuses.has(rawAbStatus.trim().toLowerCase())
+            ? rawAbStatus.trim().toLowerCase()
+            : Array.isArray(rawAbHistory) && rawAbHistory.length > 0
+              ? "recorded"
+              : "not_recorded";
+
+        const requestsVerifiedStatus =
+          normalizedExplicitStatus === "recorded" ||
+          normalizedExplicitStatus === "negative" ||
+          normalizedExplicitStatus === "none";
+
+        if ((requestsVerifiedStatus || cleanRawAbSource === "coordinator_recorded") && !isPersistedCoordinator) {
+          return Response.json(
+            {
+              success: false,
+              error: "Forbidden: coordinator_recorded provenance requires an authenticated persisted coordinator record",
+            },
+            { status: 403 }
+          );
+        }
+
+        effectiveAntibodyStatus = normalizedExplicitStatus;
+        effectiveAntibodySource = requestsVerifiedStatus ? "coordinator_recorded" : "not_recorded";
+      }
+    }
+
+    const record = await engine.createRequest(
+      {
+        ...sanitizedBody,
+        ...(effectiveAntibodyHistory !== undefined ? { antibodyHistory: effectiveAntibodyHistory } : {}),
+        antibodyHistoryStatus: effectiveAntibodyStatus,
+        antibodyHistorySource: effectiveAntibodySource,
+      },
+      {
+        userId: auth.user.userId,
+        role: auth.user.role as any,
+        email: auth.user.email,
+        organizationId: auth.user.organizationId,
+        orgId: auth.user.orgId,
+        siteId: auth.user.siteId,
+        ...(auth.user.isDemo === true ? { isDemo: true } : {}),
+      }
+    );
 
     return Response.json({
       success: true,

@@ -62,12 +62,24 @@ export interface BloodRequestInput {
   hospital: string;
   hematologist?: string;
   antibodyHistory?: string[];
-  antibodyHistoryStatus?: "recorded" | "not_recorded";
+  antibodyHistoryStatus?: "recorded" | "negative" | "none" | "not_recorded" | "unknown" | "unresolved";
+  antibodyHistorySource?: "coordinator_recorded" | "clinician_verified" | "patient_self_reported" | "not_recorded" | "unknown";
   targetTransfusionDate?: string;
   organizationId?: string;
   orgId?: string;
   siteId?: string;
 }
+
+export type EligibilityDecision = "PASS" | "EXCLUDE" | "REVIEW";
+
+export type ReviewReasonCode =
+  | "MISSING_DONATION_HISTORY"
+  | "INVALID_DONATION_HISTORY"
+  | "INCONSISTENT_DONATION_HISTORY"
+  | "UNKNOWN_DONOR_ANTIGENS"
+  | "UNRESOLVED_PATIENT_ANTIBODY_HISTORY"
+  | "MISSING_PRELIMINARY_ELIGIBILITY"
+  | "UNKNOWN_DONOR_CONSENT";
 
 export interface DonorCandidate {
   donorId: string;
@@ -78,14 +90,20 @@ export interface DonorCandidate {
   isAboCompatible: boolean;
   isAntigenCompatible: boolean;
   alloimmunizationRisk: "LOW" | "MODERATE" | "HIGH";
-  compositeScore: number; // Final ranking score (clinicalScore + controlled ML assistive contribution)
-  clinicalScore?: number; // Pure deterministic clinical + SLA score (0 - 100)
-  mlDonorStatusScore?: number; // Assistive ML active-retention score (0 - 100)
+  eligibilityDecision?: EligibilityDecision;
+  preliminaryEligibilitySource?: "clinician_verified" | "self_reported_only";
+  requiresClinicalScreening?: boolean;
+  compositeScore: number; // Operational distance priority score P = 100 * (1 - d/R), clamped 0..100
+  operationalPriorityScore?: number;
+  searchRadiusKm?: number;
+  clinicalScore?: number; // Deprecated alias; operational distance score is stored in operationalPriorityScore
+  mlDonorStatusScore?: number; // Experimental ML active-retention score (0 - 100); display only, never affects ranking
   mlActiveProbability?: number; // Raw probabilities.active (0 - 1)
+  mlStatusLabel?: "Active" | "Inactive";
   mlModelVersion?: string;
   mlAssistiveApplied?: boolean;
-  daysSinceLastDonation: number;
-  activityStatus: "ACTIVE" | "INACTIVE";
+  daysSinceLastDonation: number | null;
+  activityStatus: "ACTIVE" | "INACTIVE" | "FIRST_TIME" | "REVIEW";
   selectedForOutreach: boolean;
   responseStatus: DonorResponseStatus;
   tier?: CandidateTier;
@@ -94,6 +112,18 @@ export interface DonorCandidate {
   rawPhone?: string; // Stored securely server-side only
   responseChannel?: "SMS" | "WHATSAPP" | "SIMULATED" | "PORTAL";
   isSimulated?: boolean;
+}
+
+export interface DonorReviewCandidate {
+  donorId: string;
+  donorName: string;
+  bloodGroup: string;
+  city: string;
+  distanceKm: number;
+  eligibilityDecision: "REVIEW";
+  reviewReasons: ReviewReasonCode[];
+  reviewDetails: string[];
+  daysSinceLastDonation: number | null;
 }
 
 export interface AuditEvent {
@@ -205,7 +235,8 @@ export interface BloodRequestRecord {
   input: BloodRequestInput;
   candidates: DonorCandidate[];
   backupCandidates?: DonorCandidate[];
-  clinicalMatchingStatus?: { status: "READY" } | { status: "BLOCKED"; reason: "antibody_history_not_recorded" };
+  reviewCandidates?: DonorReviewCandidate[];
+  clinicalMatchingStatus?: { status: "READY" } | { status: "BLOCKED" | "REVIEW"; reason: "antibody_history_not_recorded" | "unresolved_patient_antibody_history"; unsupportedAntibodies?: string[] };
   mlPrioritization?:
     | { status: "APPLIED"; modelVersion: string }
     | { status: "UNAVAILABLE"; reason: string };

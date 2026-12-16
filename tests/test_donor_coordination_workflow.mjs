@@ -122,7 +122,7 @@ test("1. Invalid blood request creation fails input validation safely", async ()
   await assert.rejects(
     async () => {
       await engine.createRequest(
-        { patientId: "P-101", patientName: "Aarav", city: "Hyderabad", hospital: "Apollo" },
+        { patientId: "P-101", patientName: "Aarav", city: "Hyderabad", hospital: "Apollo" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
         patientActor
       );
     },
@@ -133,7 +133,7 @@ test("1. Invalid blood request creation fails input validation safely", async ()
   await assert.rejects(
     async () => {
       await engine.createRequest(
-        { patientId: "P-101", patientName: "Aarav", bloodGroup: "X-INVALID", city: "Hyderabad", hospital: "Apollo" },
+        { patientId: "P-101", patientName: "Aarav", bloodGroup: "X-INVALID", city: "Hyderabad", hospital: "Apollo" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
         patientActor
       );
     },
@@ -144,7 +144,7 @@ test("1. Invalid blood request creation fails input validation safely", async ()
   await assert.rejects(
     async () => {
       await engine.createRequest(
-        { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "" },
+        { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
         patientActor
       );
     },
@@ -188,7 +188,8 @@ test("3. Deterministic matching generates compatible candidates and filters inel
       bloodGroup: "B+",
       city: "Hyderabad",
       hospital: "Rainbow Hospital",
-      unitsRequired: 1
+      unitsRequired: 1,
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
     },
     patientActor
   );
@@ -230,7 +231,7 @@ test("4. Non-coordinator actor cannot approve candidates (coordinator-in-the-loo
   const { engine } = createTestHarness();
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -256,7 +257,7 @@ test("5. Coordinator rejection workflow transitions state and records reason", a
   const { engine } = createTestHarness();
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -277,7 +278,7 @@ test("6. Coordinator approval workflow validates compatible selections", async (
   const { engine } = createTestHarness();
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -295,7 +296,7 @@ test("7. Automated outreach is strictly blocked without coordinator approval", a
   const { engine } = createTestHarness();
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -313,7 +314,7 @@ test("8. Notification delivery dispatches via adapter and tracks delivery status
   const { engine, mockProvider } = createTestHarness();
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital", urgency: "URGENT" },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital", urgency: "URGENT" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -332,7 +333,7 @@ test("9. Duplicate notification prevention and idempotency enforcement", async (
   const { engine, mockProvider } = createTestHarness();
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -361,7 +362,7 @@ test("10. Notification retry policy executes on transient gateway failure and su
   const engine = new CoordinationEngine(store, dispatcher);
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -377,7 +378,7 @@ test("11. Donor acceptance records status and transitions to ACCEPTED_FULFILLED"
   const { engine } = createTestHarness();
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital", unitsRequired: 1 },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital", unitsRequired: 1 , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -397,7 +398,7 @@ test("12. Donor decline records status and maintains pending fulfillment", async
   const { engine } = createTestHarness();
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital", unitsRequired: 1 },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital", unitsRequired: 1 , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -414,7 +415,7 @@ test("13. Timeout handling and automatic escalation when donors do not respond i
   const { engine } = createTestHarness();
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital", unitsRequired: 1 },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital", unitsRequired: 1 , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -440,7 +441,7 @@ test("14. Request completion and cancellation enforce valid state machine transi
   const { engine } = createTestHarness();
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital", unitsRequired: 1 },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital", unitsRequired: 1 , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -462,7 +463,7 @@ test("14. Request completion and cancellation enforce valid state machine transi
 
   // Create another request and cancel it mid-flow
   const req2 = await engine.createRequest(
-    { patientId: "P-102", patientName: "Diya", bloodGroup: "O+", city: "Hyderabad", hospital: "Apollo" },
+    { patientId: "P-102", patientName: "Diya", bloodGroup: "O+", city: "Hyderabad", hospital: "Apollo" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   const cancelled = await engine.cancelRequest(req2.requestId, patientActor, "Patient discharged; transfusion deferred");
@@ -473,7 +474,7 @@ test("15. Audit trail completeness and donor PII masking in notification logs", 
   const { engine } = createTestHarness();
 
   const req = await engine.createRequest(
-    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" },
+    { patientId: "P-101", patientName: "Aarav", bloodGroup: "B+", city: "Hyderabad", hospital: "Rainbow Hospital" , antibodyHistoryStatus: "recorded", antibodyHistory: [] },
     patientActor
   );
   await engine.generateMatches(req.requestId, coordinatorActor);
@@ -589,6 +590,7 @@ test("B1.1-B1.4 Primary/backup pool split, clinical eligibility, no duplicates, 
       hospital: "Care Hospital",
       unitsRequired: 1,
       urgency: "URGENT",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
     },
     { userId: "coord-01", role: "coordinator" }
   );
@@ -618,6 +620,7 @@ test("B1.1-B1.4 Primary/backup pool split, clinical eligibility, no duplicates, 
       bloodGroup: "B+",
       city: "Hyderabad",
       hospital: "Care Hospital",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
     },
     { userId: "coord-01", role: "coordinator" }
   );
@@ -642,6 +645,7 @@ test("B1.5-B1.9 Backup promotion skips opted-out and non-consenting donors, sets
       bloodGroup: "B+",
       city: "Hyderabad",
       hospital: "Care Hospital",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
     },
     coordinatorActor
   );
@@ -727,6 +731,7 @@ test("B1.5-B1.9 Backup promotion skips opted-out and non-consenting donors, sets
       bloodGroup: "B+",
       city: "Hyderabad",
       hospital: "Care Hospital",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
     },
     coordinatorActor
   );
@@ -769,6 +774,7 @@ test("B1.10-B1.11 Duplicate and concurrent promotions are safe, and exhausted ba
       bloodGroup: "B+",
       city: "Hyderabad",
       hospital: "Care Hospital",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
     },
     coordinatorActor
   );
@@ -827,6 +833,7 @@ test("B1.12-B1.13 Unauthorized promotion rejected and patient GET hides backup d
         bloodGroup: "B+",
         city: "Hyderabad",
         hospital: "Care Hospital",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
       },
       { userId: "pat-b1-api", role: "patient", organizationId: "ORG-TEST", siteId: "SITE-TEST" }
     );
@@ -928,6 +935,7 @@ test("B1.14 Request-list privacy: patient and donor list reads never expose back
         bloodGroup: "B+",
         city: "Hyderabad",
         hospital: "Care Hospital",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
       },
       { userId: "pat-b1-list", role: "patient" }
     );
@@ -999,6 +1007,7 @@ test("B1.15 Post-review promotion approval: explicit coordinator approval target
       bloodGroup: "B+",
       city: "Hyderabad",
       hospital: "Care Hospital",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
     },
     coordinatorActor
   );
@@ -1113,6 +1122,7 @@ test("B1.16 dispatchOutreach fails closed on missing donor record or missing/nul
         bloodGroup: "B+",
         city: "Hyderabad",
         hospital: "Care Hospital",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
       },
       coordinatorActor
     );
@@ -1139,6 +1149,7 @@ test("B1.16 dispatchOutreach fails closed on missing donor record or missing/nul
       bloodGroup: "B+",
       city: "Hyderabad",
       hospital: "Care Hospital",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
     },
     coordinatorActor
   );
@@ -1163,6 +1174,7 @@ test("B1.17 dispatchOutreach never uses a placeholder phone number and records f
       bloodGroup: "B+",
       city: "Hyderabad",
       hospital: "Care Hospital",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
     },
     coordinatorActor
   );
@@ -1192,6 +1204,7 @@ test("B1.18 Fail-closed coordinator organization/site scope enforcement and auth
         bloodGroup: "B+",
         city: "Hyderabad",
         hospital: "Apollo Hyderabad",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
         organizationId: "SPOOFED-ORG",
         siteId: "SPOOFED-SITE",
       },
@@ -1234,6 +1247,7 @@ test("B1.18 Fail-closed coordinator organization/site scope enforcement and auth
         bloodGroup: "B+",
         city: "Hyderabad",
         hospital: "Apollo Hyderabad",
+      antibodyHistoryStatus: "recorded", antibodyHistory: [],
       },
       orgSiteActor
     );

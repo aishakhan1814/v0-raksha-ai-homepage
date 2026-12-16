@@ -75,7 +75,9 @@ test("Scenario 1-4: New Donor Registration, Profile Retrieval, Navigation Identi
       email: "alisha.khan.phase2@example.test",
       bloodType: "B+",
       city: "Mumbai",
-      password: alishaPassword
+      password: alishaPassword,
+      hasConditions: "no",
+      donationHistoryType: "FIRST_TIME"
     })
   });
   const regRes = await donorRegisterRoute.POST(regReq);
@@ -179,9 +181,9 @@ test("Scenario 5-8: Patient Request Creation, Schema Validation, Matching, and R
   assert.equal(matched.status, "PENDING_COORDINATOR_REVIEW", "Scenario 7: Request remains in coordinator review");
   assert.deepEqual(matched.candidates, [], "Scenario 7: Unknown antibody history must not produce candidates");
   assert.deepEqual(matched.clinicalMatchingStatus, {
-    status: "BLOCKED",
-    reason: "antibody_history_not_recorded",
-  }, "Scenario 7: Clinical matching is explicitly blocked until antibody history is recorded");
+    status: "REVIEW",
+    reason: "unresolved_patient_antibody_history",
+  }, "Scenario 7: Clinical matching is flagged for review until antibody history is recorded");
 });
 
 test("Scenario 9: CLIN-01: High alloimmunization risk remains High without downgrade", async () => {

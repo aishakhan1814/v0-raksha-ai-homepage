@@ -84,6 +84,8 @@ async function setupAcceptedRequest(engine) {
       organizationId: "ORG-APOLLO",
       orgId: "ORG-APOLLO",
       siteId: "SITE-HYD",
+      antibodyHistoryStatus: "recorded",
+      antibodyHistory: [],
     },
     coordActor
   );

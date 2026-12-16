@@ -30,16 +30,18 @@ export async function POST(
         ...(auth.user.isDemo === true ? { isDemo: true } : {}),
       },
       {
-        maxCandidates: body.maxCandidates || 5,
-        maxDistanceKm: body.maxDistanceKm || 100
+        maxCandidates: body.maxCandidates !== undefined ? body.maxCandidates : 5,
+        maxDistanceKm: body.maxDistanceKm !== undefined ? body.maxDistanceKm : 100
       }
     );
 
     return Response.json({
       success: true,
-      message: updated.clinicalMatchingStatus?.status === "BLOCKED"
-        ? "Clinical antibody history is not recorded; no automated candidates were generated pending coordinator review."
-        : `Generated ${updated.candidates.length} compatible candidates; deterministic order was retained.`,
+      message:
+        updated.clinicalMatchingStatus?.status === "BLOCKED" ||
+        updated.clinicalMatchingStatus?.status === "REVIEW"
+          ? "Clinical antibody history is not recorded or unresolved; no automated candidates were shortlisted pending coordinator review."
+          : `Generated ${updated.candidates.length} compatible candidates; deterministic order was retained.`,
       request: updated
     });
   } catch (err: any) {

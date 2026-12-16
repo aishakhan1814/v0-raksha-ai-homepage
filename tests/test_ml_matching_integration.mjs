@@ -72,6 +72,8 @@ async function generateFor(engine, maxCandidates = 5) {
     bloodGroup: "B+",
     city: "Hyderabad",
     hospital: "Synthetic Test Hospital",
+    antibodyHistoryStatus: "recorded",
+    antibodyHistory: [],
   }, PATIENT);
   return engine.generateMatches(created.requestId, COORDINATOR, { maxCandidates });
 }
@@ -183,38 +185,35 @@ test("ML unavailability degrades gracefully to pure deterministic clinical ranki
   assert.equal(matched.candidates.length, 2);
   assert.equal(matched.candidates[0].donorId, "SYNTH-CLOSER");
   assert.equal(matched.candidates[0].mlAssistiveApplied, false);
-  assert.equal(matched.candidates[0].compositeScore, matched.candidates[0].clinicalScore);
+  assert.equal(matched.candidates[0].compositeScore, matched.candidates[0].operationalPriorityScore);
 });
 
-test("when ML is available, assistive score re-ranks compatible candidates using documented 0.15 weight", async () => {
+test("when ML is available, experimental activity prediction is displayed separately without altering operational distance ranking", async () => {
   process.env.FASTAPI_BACKEND_URL = "https://synthetic-ml.example.test";
   process.env.RAKSHAI_ML_API_KEY = SYNTHETIC_KEY;
 
-  // Cycle 1 donor has slightly higher clinicalScore (older lastDonated -> higher activityScore),
-  // but Cycle 2 donor has much higher ML active probability (0.95 vs 0.10).
   globalThis.fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body || "{}"));
-    if (body.cycle_of_donations === 1) return prediction(0.10); // +1.5 pts
-    return prediction(0.95); // +14.25 pts
+    if (body.cycle_of_donations === 1) return prediction(0.10);
+    return prediction(0.95);
   };
 
   const donors = [
-    completeDonor("SYNTH-LOW-ML", 1, { lastDonated: "2025-06-01T00:00:00.000Z" }),
-    completeDonor("SYNTH-HIGH-ML", 2, { lastDonated: "2025-08-01T00:00:00.000Z" }),
+    completeDonor("SYNTH-CLOSER-LOW-ML", 1, { city: "Hyderabad", lastDonated: "2025-06-01T00:00:00.000Z" }),
+    completeDonor("SYNTH-FURTHER-HIGH-ML", 2, { city: "Secunderabad", lastDonated: "2025-08-01T00:00:00.000Z" }),
   ];
   const matched = await generateFor(createEngine(donors), 5);
 
   assert.equal(matched.candidates.length, 2);
-  assert.equal(matched.candidates[0].donorId, "SYNTH-HIGH-ML");
-  assert.equal(matched.candidates[1].donorId, "SYNTH-LOW-ML");
-  assert.equal(
-    matched.candidates[0].compositeScore,
-    Math.round(matched.candidates[0].clinicalScore + matched.candidates[0].mlDonorStatusScore * 0.15)
-  );
-  assert.equal(
-    matched.candidates[1].compositeScore,
-    Math.round(matched.candidates[1].clinicalScore + matched.candidates[1].mlDonorStatusScore * 0.15)
-  );
+  // Closer donor (Hyderabad, 0 km -> P=100) must stay #1 even though further donor has higher ML active probability
+  assert.equal(matched.candidates[0].donorId, "SYNTH-CLOSER-LOW-ML");
+  assert.equal(matched.candidates[1].donorId, "SYNTH-FURTHER-HIGH-ML");
+  assert.equal(matched.candidates[0].compositeScore, matched.candidates[0].operationalPriorityScore);
+  assert.equal(matched.candidates[1].compositeScore, matched.candidates[1].operationalPriorityScore);
+  assert.equal(matched.candidates[0].mlAssistiveApplied, true);
+  assert.equal(matched.candidates[1].mlAssistiveApplied, true);
+  assert.equal(matched.candidates[0].mlDonorStatusScore, 10);
+  assert.equal(matched.candidates[1].mlDonorStatusScore, 95);
 });
 
 test("administrative ML predictor validates missing server key without exposing or attempting a prediction", async () => {

@@ -91,5 +91,5 @@ test("unified /api/auth/signin returns clear errors for wrong password, unknown 
 
   const coordPhone = await postSignin({ identifier: "+919000099999", password: "SomePassword123", accountType: "coordinator" });
   assert.equal(coordPhone.status, 400);
-  assert.match((await coordPhone.json()).error, /Coordinator login requires an email/i);
+  assert.match((await coordPhone.json()).error, /Staff login requires an email address/i);
 });

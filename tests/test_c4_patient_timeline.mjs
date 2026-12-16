@@ -119,6 +119,8 @@ test("C4.1 Returns chronological milestones for own request with zero donor PII 
       urgency: "URGENT",
       organizationId: "ORG-APOLLO",
       siteId: "SITE-HYD",
+      antibodyHistoryStatus: "recorded",
+      antibodyHistory: [],
     },
     coordActor
   );

@@ -101,7 +101,9 @@ async function setupActiveOutreachRequest(engine, patientBlood = "B+") {
     hospital: "Rainbow Children's Hospital",
     unitsRequired: 1,
     urgency: "URGENT",
-    diagnosis: "Thalassemia Major"
+    diagnosis: "Thalassemia Major",
+    antibodyHistoryStatus: "recorded",
+    antibodyHistory: []
   }, { userId: "COORD-ADM", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   // 2. Generate Candidate Matches
@@ -478,7 +480,9 @@ test("11. Strict Outreach Verification: Rejects response if sender has no outrea
     bloodGroup: "B+",
     city: "Hyderabad",
     hospital: "Care Hospital",
-    unitsRequired: 1
+    unitsRequired: 1,
+    antibodyHistoryStatus: "recorded",
+    antibodyHistory: []
   }, { userId: "COORD-ADM", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
 
   await engine.generateMatches(req.requestId, { userId: "COORD-ADM", role: "coordinator", organizationId: "ORG-TEST", siteId: "SITE-TEST" });
@@ -767,7 +771,9 @@ test("18. Opted-Out Donor Exclusion: filters out opted-out donors from matching 
     city: "Hyderabad",
     hospital: "Rainbow Children's Hospital",
     unitsRequired: 1,
-    urgency: "URGENT"
+    urgency: "URGENT",
+    antibodyHistoryStatus: "recorded",
+    antibodyHistory: []
   }, { userId: "COORD-001", role: "coordinator" });
 
   // Generate matches: DNR-HYD-001 must NOT appear

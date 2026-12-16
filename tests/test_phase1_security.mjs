@@ -345,7 +345,9 @@ test("SEC-05: Donor registration eliminates plaintext password storage", async (
       email: "neha.gupta@example.com",
       password: customPassword,
       bloodType: "O+",
-      city: "Hyderabad"
+      city: "Hyderabad",
+      hasConditions: "no",
+      donationHistoryType: "FIRST_TIME"
     })
   });
 

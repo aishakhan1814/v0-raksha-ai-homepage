@@ -75,7 +75,9 @@ test("opt-outs persist within one storage scope and only exclude the matching id
     bloodGroup: "B+",
     city: "Hyderabad",
     hospital: "Synthetic Hospital",
-    unitsRequired: 1
+    unitsRequired: 1,
+    antibodyHistoryStatus: "recorded",
+    antibodyHistory: []
   }, { userId: "SYNTHETIC-PATIENT", role: "patient" });
   const matched = await engine.generateMatches(request.requestId, { userId: "SYNTHETIC-COORD", role: "coordinator" });
   const candidateIds = matched.candidates.map((candidate) => candidate.donorId);
