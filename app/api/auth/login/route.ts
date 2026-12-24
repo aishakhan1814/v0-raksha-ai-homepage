@@ -47,14 +47,43 @@ export async function POST(request: Request) {
       ));
     }
 
-    // Generate JWT token with verified claims
+    const isDemoAccount = Boolean(donor?.isDemo);
+    if (
+      isDemoAccount &&
+      (process.env.NODE_ENV === "production" ||
+        Boolean(process.env.VERCEL) ||
+        process.env.VERCEL_ENV === "production" ||
+        process.env.VERCEL_ENV === "preview" ||
+        process.env.ENABLE_DEMO_MODE !== "true")
+    ) {
+      return clearAuthCookie(Response.json(
+        { success: false, error: "Demo accounts are disabled in this environment" },
+        { status: 403 }
+      ));
+    }
+
+    const resolvedOrganizationId =
+      typeof donor?.organizationId === "string" && donor.organizationId.trim()
+        ? donor.organizationId.trim()
+        : typeof donor?.orgId === "string" && donor.orgId.trim()
+          ? donor.orgId.trim()
+          : undefined;
+    const resolvedSiteId =
+      typeof donor?.siteId === "string" && donor.siteId.trim()
+        ? donor.siteId.trim()
+        : undefined;
+
+    // Generate JWT token with verified claims and persisted scope
     const token = signJWT(
       {
         userId: donor.donorId || donor._id.toString(),
         email: donor.email || "",
         phone: donor.phone || trimmedPhone,
         role: "donor",
-        name: `${donor.firstName || ""} ${donor.lastName || ""}`.trim()
+        name: `${donor.firstName || ""} ${donor.lastName || ""}`.trim(),
+        ...(resolvedOrganizationId ? { organizationId: resolvedOrganizationId, orgId: resolvedOrganizationId } : {}),
+        ...(resolvedSiteId ? { siteId: resolvedSiteId } : {}),
+        ...(isDemoAccount ? { isDemo: true } : {}),
       },
       JWT_SECRET,
       7 * 24 * 3600 // 7 days
@@ -64,13 +93,17 @@ export async function POST(request: Request) {
     const response = Response.json({
       success: true,
       donorId: donor.donorId || donor._id.toString(),
+      ...(isDemoAccount ? { isDemo: true } : {}),
       user: {
         userId: donor.donorId || donor._id.toString(),
         name: fullName,
         email: donor.email,
         phone: donor.phone,
         role: "donor",
-        bloodType: donor.bloodType || donor.bloodGroup || donor.blood_group
+        bloodType: donor.bloodType || donor.bloodGroup || donor.blood_group,
+        ...(resolvedOrganizationId ? { organizationId: resolvedOrganizationId, orgId: resolvedOrganizationId } : {}),
+        ...(resolvedSiteId ? { siteId: resolvedSiteId } : {}),
+        ...(isDemoAccount ? { isDemo: true } : {}),
       },
       donor: {
         donorId: donor.donorId || donor._id.toString(),

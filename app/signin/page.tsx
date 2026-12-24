@@ -2,6 +2,13 @@
 
 import { useState, useEffect, useRef } from "react";
 import { announceAccountChange, clearPrivateClientState, endCurrentSession } from "../../lib/client-session";
+import { isLocalDemoClientEnabled } from "../../lib/demo/route-guard";
+
+const DEMO_SIGNIN_HUB_ENABLED = isLocalDemoClientEnabled({
+  nodeEnv: process.env.NODE_ENV,
+  nextPublicDemoMode: process.env.NEXT_PUBLIC_DEMO_MODE,
+  nextPublicVercelEnv: process.env.NEXT_PUBLIC_VERCEL_ENV,
+});
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 type AccountType = "patient" | "donor" | "";
@@ -56,6 +63,25 @@ function Spinner() {
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
+function portalForSessionRole(role?: string, isDemo?: boolean): { name: string; href: string } {
+  if (role === "donor") return { name: "Donor Portal", href: "/dashboard/donor" };
+  if (role === "coordinator") {
+    return {
+      name: "Coordinator Portal",
+      href: isDemo || DEMO_SIGNIN_HUB_ENABLED ? "/demo/coordinator" : "/console",
+    };
+  }
+  if (role === "lab") return { name: "Lab Portal", href: "/demo/lab" };
+  if (role === "blood_centre") return { name: "Blood Centre Portal", href: "/demo/blood-centre" };
+  if (role === "patient") {
+    return {
+      name: "Patient Portal",
+      href: isDemo ? "/demo/patient" : "/dashboard/patient",
+    };
+  }
+  return { name: "Portal", href: "/" };
+}
+
 export default function SignInPage() {
   const [form, setForm] = useState<SignInForm>({ identifier: "", password: "", accountType: "" });
   const [errors, setErrors] = useState<FormErrors>({});
@@ -65,7 +91,35 @@ export default function SignInPage() {
   const [apiError, setApiError] = useState("");
   const [focusedField, setFocusedField] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState("");
+  const [activeUser, setActiveUser] = useState<{ name?: string; role?: string; isDemo?: boolean } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const requestedType = params.get("accountType");
+      if (requestedType === "donor" || requestedType === "patient") {
+        setForm((prev) => (prev.accountType ? prev : { ...prev, accountType: requestedType }));
+      }
+    } catch {
+      // Ignore query parsing errors
+    }
+
+    let active = true;
+    fetch("/api/auth/me", { cache: "no-store", credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data?.success && data?.user) {
+          setActiveUser(data.user);
+        }
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // ── Animated dot-grid canvas ─────────────────────────────────────────────
   useEffect(() => {
@@ -307,8 +361,8 @@ export default function SignInPage() {
         }}>
           <div className="scanline" />
 
-          {/* Logo */}
-          <div style={{ marginBottom: "3rem" }}>
+          {/* Logo + Demo Portals back link */}
+          <div style={{ marginBottom: "2.2rem", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
             <a href="/" style={{ display: "inline-flex", alignItems: "center", gap: 12, textDecoration: "none" }}>
               <div className="shield-wrap"><ShieldIcon size={36} /></div>
               <div>
@@ -316,12 +370,87 @@ export default function SignInPage() {
                   <span style={{ color: "#FAF9F7" }}>Raksha</span>
                   <span style={{ color: "#2CA8A0" }}> AI</span>
                 </div>
-                <div style={{ fontSize: ".58rem", letterSpacing: ".18em", color: "#6B7280", textTransform: "uppercase", marginTop: 3 }}>
+                <div style={{ fontSize: ".58rem", letterSpacing: ".18em", color: "#9CA3AF", textTransform: "uppercase", marginTop: 3 }}>
                   Blood Intelligence & Care
                 </div>
               </div>
             </a>
+            {DEMO_SIGNIN_HUB_ENABLED && (
+              <a
+                href="/demo"
+                style={{
+                  padding: "7px 12px",
+                  borderRadius: 8,
+                  border: "1px solid rgba(44,168,160,.45)",
+                  background: "rgba(44,168,160,.1)",
+                  color: "#5EEAD4",
+                  fontSize: ".78rem",
+                  fontWeight: 600,
+                  textDecoration: "none",
+                }}
+              >
+                ← Demo Portals
+              </a>
+            )}
           </div>
+
+          {activeUser?.role && (
+            <div
+              style={{
+                marginBottom: "1.4rem",
+                padding: "12px 14px",
+                borderRadius: 8,
+                border: "1px solid rgba(44,168,160,.4)",
+                background: "rgba(15,30,53,.85)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ fontSize: ".8rem", color: "#E2E8F0", lineHeight: 1.45 }}>
+                Active session: <strong>{activeUser.name || "Signed-in user"}</strong> (Role:{" "}
+                <code style={{ color: "#5EEAD4" }}>{activeUser.role}</code>). Signing in below switches
+                accounts.
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <a
+                  href={portalForSessionRole(activeUser.role, activeUser.isDemo).href}
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: 6,
+                    background: "#2CA8A0",
+                    color: "#07111E",
+                    fontSize: ".76rem",
+                    fontWeight: 600,
+                    textDecoration: "none",
+                  }}
+                >
+                  Open {portalForSessionRole(activeUser.role, activeUser.isDemo).name}
+                </a>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await endCurrentSession().catch(() => false);
+                    clearPrivateClientState();
+                    announceAccountChange();
+                    setActiveUser(null);
+                  }}
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: 6,
+                    border: "1px solid rgba(244,63,94,.5)",
+                    background: "transparent",
+                    color: "#FDA4AF",
+                    fontSize: ".76rem",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
+                >
+                  Sign Out
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="card">
 

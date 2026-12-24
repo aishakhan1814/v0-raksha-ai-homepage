@@ -1,5 +1,15 @@
 import { getPersistentDb } from "../../../lib/mongodb.ts";
-import { getCoordinationEngine, type ActorContext } from "../../../lib/coordination/engine.ts";
+import {
+  getCoordinationEngine,
+  resolvePatientMatchCoordinates,
+  type ActorContext,
+} from "../../../lib/coordination/engine.ts";
+import {
+  extractNonEmptyString,
+  extractScope,
+  isCoordinatorAuthorizedForRecord,
+  resolveCoordinatorScope,
+} from "../../../lib/authorization/ownership.ts";
 import { ABO_COMPATIBILITY_TABLE } from "../../../lib/coordination/types.ts";
 import type { BloodRequestInput } from "../../../lib/coordination/types.ts";
 import { authorizeRequest } from "../../../lib/auth.ts";
@@ -36,6 +46,8 @@ export async function POST(req: Request) {
       bloodGroup,
       patientCity,
       city,
+      latitude: explicitLat,
+      longitude: explicitLon,
       hospital,
       diagnosis,
       phoneOverride,
@@ -56,10 +68,68 @@ export async function POST(req: Request) {
       return Response.json({ success: false, error: "Patient record not found for SOS request" }, { status: 404 });
     }
 
+    if (Boolean(auth.user.isDemo) !== Boolean(patient?.isDemo)) {
+      return Response.json(
+        { success: false, error: "Forbidden: demo/production boundary mismatch for patient SOS" },
+        { status: 403 }
+      );
+    }
+
+    let coordinatorScope: { orgId: string | null; siteId: string | null } | null = null;
+    if (auth.user.role === "coordinator") {
+      coordinatorScope = await resolveCoordinatorScope(auth.user, db);
+      const patientScope = extractScope(patient);
+      if (
+        (coordinatorScope.orgId || coordinatorScope.siteId) &&
+        (patientScope.orgId || patientScope.siteId) &&
+        !isCoordinatorAuthorizedForRecord({ ...coordinatorScope, isDemo: Boolean(auth.user.isDemo) }, patient)
+      ) {
+        return Response.json({ success: false, error: "Forbidden: patient outside coordinator scope" }, { status: 403 });
+      }
+    }
+
     const patientName = `${patient.firstName || ""} ${patient.lastName || ""}`.trim();
     const storedBlood = patient.bloodGroup || patient.blood_group || patient.bloodType || "";
     const normalizedBg = normalizeBloodGroup(storedBlood);
-    const rawCity = patient.city || "";
+    const storedCity = typeof patient.city === "string" ? patient.city.trim() : "";
+    const suppliedCity =
+      extractNonEmptyString(patientCity) || extractNonEmptyString(city) || "";
+    const suppliedLat =
+      typeof explicitLat === "number" && Number.isFinite(explicitLat) ? explicitLat : undefined;
+    const suppliedLon =
+      typeof explicitLon === "number" && Number.isFinite(explicitLon) ? explicitLon : undefined;
+    const storedLat =
+      typeof patient.latitude === "number" && Number.isFinite(patient.latitude)
+        ? patient.latitude
+        : undefined;
+    const storedLon =
+      typeof patient.longitude === "number" && Number.isFinite(patient.longitude)
+        ? patient.longitude
+        : undefined;
+
+    const storedResolved = storedCity
+      ? resolvePatientMatchCoordinates(storedCity, storedLat, storedLon)
+      : null;
+    const suppliedResolved = suppliedCity || (suppliedLat !== undefined && suppliedLon !== undefined)
+      ? resolvePatientMatchCoordinates(suppliedCity, suppliedLat, suppliedLon)
+      : null;
+
+    const rawCity = storedResolved
+      ? storedCity
+      : suppliedResolved && suppliedCity
+        ? suppliedCity
+        : storedCity || suppliedCity;
+    const resolvedLat = storedResolved
+      ? storedLat
+      : suppliedResolved
+        ? (suppliedLat ?? suppliedResolved.lat)
+        : storedLat;
+    const resolvedLon = storedResolved
+      ? storedLon
+      : suppliedResolved
+        ? (suppliedLon ?? suppliedResolved.lon)
+        : storedLon;
+
     if (!ABO_COMPATIBILITY_TABLE[normalizedBg] || !rawCity) {
       return Response.json({ success: false, error: "Patient record requires a valid blood group and city before SOS" }, { status: 409 });
     }
@@ -115,14 +185,29 @@ export async function POST(req: Request) {
       (patient.antibodyHistorySource === "coordinator_recorded" ||
         patient.antibodyHistorySource === "clinician_verified");
 
+    const resolvedScope = {
+      orgId:
+        extractScope(patient).orgId ||
+        coordinatorScope?.orgId ||
+        extractScope(auth.user).orgId,
+      siteId:
+        extractScope(patient).siteId ||
+        coordinatorScope?.siteId ||
+        extractScope(auth.user).siteId,
+      isDemo: Boolean(auth.user.isDemo || patient?.isDemo),
+    };
+
     const requestInput: BloodRequestInput = {
       patientId,
       patientName: patientName || "Emergency Patient",
       bloodGroup: normalizedBg,
       city: rawCity,
+      ...(resolvedLat !== undefined && resolvedLon !== undefined
+        ? { latitude: resolvedLat, longitude: resolvedLon }
+        : {}),
       unitsRequired: 1,
       urgency: "CRITICAL",
-      hospital: hospital || "Emergency Care Unit",
+      hospital: extractNonEmptyString(hospital) || extractNonEmptyString(patient.hospital) || "Emergency Care Unit",
       diagnosis: patient.diagnosis || diagnosis || "Thalassemia Major (Emergency)",
       ...(hasCoordinatorRecordedAntibodies ? { antibodyHistory: patient.antibodyHistory } : {}),
       antibodyHistoryStatus: hasCoordinatorRecordedAntibodies ? "recorded" : "not_recorded",
@@ -131,7 +216,10 @@ export async function POST(req: Request) {
 
     const actor: ActorContext = {
       userId: auth.user.userId,
-      role: auth.user.role as "patient" | "coordinator"
+      role: auth.user.role as "patient" | "coordinator",
+      ...(resolvedScope.orgId ? { organizationId: resolvedScope.orgId, orgId: resolvedScope.orgId } : {}),
+      ...(resolvedScope.siteId ? { siteId: resolvedScope.siteId } : {}),
+      ...(resolvedScope.isDemo ? { isDemo: true } : {}),
     };
 
     const record = await engine.createRequest(requestInput, actor);
@@ -147,20 +235,52 @@ export async function POST(req: Request) {
     try {
       matchedRecord = await engine.generateMatches(record.requestId, {
         userId: "system-emergency-dispatcher",
-        role: "system"
+        role: "system",
+        ...(resolvedScope.orgId ? { organizationId: resolvedScope.orgId, orgId: resolvedScope.orgId } : {}),
+        ...(resolvedScope.siteId ? { siteId: resolvedScope.siteId } : {}),
+        ...(resolvedScope.isDemo ? { isDemo: true } : {}),
       });
       matchedRecord.isEscalated = true;
       matchedRecord.escalationReason = "Emergency SOS Alert: Immediate blood requirement triggered";
       await store.saveRequest(matchedRecord);
-    } catch (matchErr) {
+    } catch (matchErr: any) {
       console.warn("Auto-matching on emergency SOS fallback:", matchErr);
+      const deferredActor: ActorContext = {
+        userId: "system-emergency-dispatcher",
+        role: "system",
+        ...(resolvedScope.orgId ? { organizationId: resolvedScope.orgId, orgId: resolvedScope.orgId } : {}),
+        ...(resolvedScope.siteId ? { siteId: resolvedScope.siteId } : {}),
+        ...(resolvedScope.isDemo ? { isDemo: true } : {}),
+      };
+      const latestRecord = await engine
+        .deferMatchingForReview(
+          record.requestId,
+          deferredActor,
+          matchErr?.message || "Matching deferred to coordinator review"
+        )
+        .catch(async () => (await store.getRequest(record.requestId)) || record);
+      latestRecord.isEscalated = true;
+      latestRecord.escalationReason = "Emergency SOS Alert: Immediate blood requirement triggered";
+      latestRecord.escalatedAt = latestRecord.escalatedAt || record.escalatedAt;
+      await store.saveRequest(latestRecord);
+      matchedRecord = latestRecord;
     }
 
-    // 7. Notification Provider Status (Honest Reporting)
+    // 7. Notification Provider Status (Honest Reporting: SOS queues for review, zero automated donor outreach)
     const hasLiveTwilio = !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN);
     const notificationReport = hasLiveTwilio
-      ? { provider: "twilio", status: "configured", message: "Live SMS gateway active" }
-      : { provider: "mock", status: "mocked", message: "Local mock provider used. Live Twilio credentials unconfigured." };
+      ? {
+          provider: "twilio",
+          status: "configured",
+          notifiedCount: 0,
+          message: "Live SMS gateway active; awaiting coordinator approval before donor outreach.",
+        }
+      : {
+          provider: "mock",
+          status: "mocked",
+          notifiedCount: 0,
+          message: "Local mock provider used; no donors notified automatically pending coordinator approval.",
+        };
 
     return Response.json({
       success: true,
@@ -171,7 +291,7 @@ export async function POST(req: Request) {
       isEscalated: true,
       notification: notificationReport,
       request: matchedRecord,
-      message: `Emergency SOS triggered successfully with CRITICAL urgency. Notification: ${notificationReport.status}`
+      message: `Emergency SOS request queued (${matchedRecord.requestId}, status: ${matchedRecord.status}). Notification: ${notificationReport.status} (awaiting coordinator review).`
     }, { status: 201 });
 
   } catch (err: any) {

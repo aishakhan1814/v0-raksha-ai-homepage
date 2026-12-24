@@ -10,7 +10,11 @@ import {
   maskPhoneNumber,
   formatDateTime,
   getStatusBadge,
-  getUrgencyBadge
+  getUrgencyBadge,
+  COORDINATOR_QUEUES,
+  classifyCoordinatorQueue,
+  computeCoordinatorQueueCounts,
+  getCoordinatorNextActionSummary,
 } from "../lib/coordination/ui-helpers.ts";
 import { CoordinationEngine } from "../lib/coordination/engine.ts";
 import { MockNotificationProvider } from "../lib/coordination/notifications/mock-provider.ts";
@@ -485,5 +489,66 @@ test("11. Request cancellation workflow: transitions to CANCELLED with audit rea
   const lastEvent = cancelled.auditTrail[cancelled.auditTrail.length - 1];
   assert.equal(lastEvent.action, "REQUEST_CANCELLED");
   assert.ok(lastEvent.reason.includes("transferred"));
+});
+
+test("12. Coordinator queue classification, counts, and next-action summaries derive strictly from existing workflow state", () => {
+  assert.equal(COORDINATOR_QUEUES.length, 4);
+
+  const sampleRequests = [
+    { requestId: "R-1", status: "CREATED" },
+    {
+      requestId: "R-2",
+      status: "PENDING_COORDINATOR_REVIEW",
+      assignedCoordinatorId: "COORD-1",
+      clinicalMatchingStatus: { status: "REVIEW" },
+    },
+    {
+      requestId: "R-3",
+      status: "AWAITING_RESPONSES",
+      assignedCoordinatorId: "COORD-1",
+      candidates: [{ donorId: "D-1", responseStatus: "PENDING" }],
+    },
+    {
+      requestId: "R-4",
+      status: "ACCEPTED_FULFILLED",
+      assignedCoordinatorId: "COORD-1",
+      candidates: [{ donorId: "D-1", responseStatus: "ACCEPTED" }],
+      clinicalEvents: [],
+    },
+    {
+      requestId: "R-5",
+      status: "COMPLETED",
+      assignedCoordinatorId: "COORD-1",
+    },
+    {
+      requestId: "R-6",
+      status: "CANCELLED",
+    },
+  ];
+
+  assert.equal(classifyCoordinatorQueue(sampleRequests[0]), "NEW_UNCLAIMED");
+  assert.equal(classifyCoordinatorQueue(sampleRequests[1]), "NEW_UNCLAIMED");
+  assert.equal(classifyCoordinatorQueue(sampleRequests[2]), "AWAITING_DONOR_RESPONSE");
+  assert.equal(classifyCoordinatorQueue(sampleRequests[3]), "AWAITING_LAB_REVIEW");
+  assert.equal(classifyCoordinatorQueue(sampleRequests[4]), "COMPLETED");
+  assert.equal(classifyCoordinatorQueue(sampleRequests[5]), "COMPLETED");
+
+  const counts = computeCoordinatorQueueCounts(sampleRequests);
+  assert.deepEqual(counts, {
+    ALL: 6,
+    NEW_UNCLAIMED: 2,
+    AWAITING_DONOR_RESPONSE: 1,
+    AWAITING_LAB_REVIEW: 1,
+    COMPLETED: 2,
+  });
+
+  assert.match(getCoordinatorNextActionSummary(sampleRequests[0]), /Claim request/);
+  assert.match(getCoordinatorNextActionSummary(sampleRequests[1]), /Verify antibody screen/);
+  assert.match(getCoordinatorNextActionSummary(sampleRequests[2]), /Awaiting donor/);
+  assert.match(
+    getCoordinatorNextActionSummary(sampleRequests[3], [{ reportId: "L-1" }]),
+    /Review Pre-Lab PDF/
+  );
+  assert.match(getCoordinatorNextActionSummary(sampleRequests[4]), /Completed/);
 });
 

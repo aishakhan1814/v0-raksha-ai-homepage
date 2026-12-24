@@ -967,7 +967,7 @@ function ProgressBar({ step }: { step: number }) {
           return (
             <div key={i} style={{ display: "flex", alignItems: "center", flex: i < steps.length - 1 ? 1 : "initial" }}>
               <div className={`prog-dot ${state}`} title={s}>
-                {state === "done" ? "âœ“" : i + 1}
+                {state === "done" ? "✓" : i + 1}
               </div>
               {i < steps.length - 1 && (
                 <div className="prog-line-seg" style={{ background: i + 1 < step ? "var(--teal)" : "var(--surface2)" }} />
@@ -976,7 +976,7 @@ function ProgressBar({ step }: { step: number }) {
           );
         })}
       </div>
-      <div className="step-label">Step {step} of 3 â€” {steps[step - 1]}</div>
+      <div className="step-label">Step {step} of 3 — {steps[step - 1]}</div>
     </div>
   );
 }
@@ -1004,7 +1004,7 @@ function Sidebar({ step }: { step: number }) {
           return (
             <div className={`sidebar-step-item ${state}`} key={i}>
               <div className={`sidebar-step-dot ${state}`}>
-                {state === "done" ? "âœ“" : i + 1}
+                {state === "done" ? "✓" : i + 1}
               </div>
               <div className="sidebar-step-info">
                 <div className="sidebar-step-name">{s.name}</div>
@@ -1018,14 +1018,14 @@ function Sidebar({ step }: { step: number }) {
         <div className="sidebar-trust-title">Why we need this</div>
         {trust.map((t, i) => (
           <div className="trust-item" key={i}>
-            <div className="trust-icon">âœ“</div>
+            <div className="trust-icon">✓</div>
             <span className="trust-text">{t}</span>
           </div>
         ))}
       </div>
       <div className="sidebar-quote">
         <p className="sidebar-quote-text">"I donated for the first time last year. Raksha matched me in 22 minutes. The family called me. I cried."</p>
-        <span className="sidebar-quote-author">â€” Pradeep S., Donor Â· Hyderabad</span>
+        <span className="sidebar-quote-author">— Pradeep S., Donor · Hyderabad</span>
       </div>
       <div className="sidebar-stats">
         <div className="sidebar-stat">
@@ -1256,9 +1256,9 @@ function Step2({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
           <label className="field-label">Preferred Time</label>
           <select className="field-select" value={data.preferredTime} onChange={e => onChange("preferredTime", e.target.value)}>
             <option value="">Any time</option>
-            <option value="morning">Morning (6amâ€“12pm)</option>
-            <option value="afternoon">Afternoon (12pmâ€“6pm)</option>
-            <option value="evening">Evening (6pmâ€“10pm)</option>
+            <option value="morning">Morning (6am–12pm)</option>
+            <option value="afternoon">Afternoon (12pm–6pm)</option>
+            <option value="evening">Evening (6pm–10pm)</option>
           </select>
         </div>
         <div className="field-group">
@@ -1283,7 +1283,7 @@ function Step3({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
     { key: "consentShare" as keyof FormData, label: "Share with patients", body: "I consent to my <strong>blood type and general location</strong> being shared with verified Thalassemia patients and their caregivers when I am matched." },
     { key: "consentNotify" as keyof FormData, label: "Receive notifications", body: "I consent to receive <strong>WhatsApp and SMS alerts</strong> when a patient near me urgently needs my blood type. I can opt out in <strong>one WhatsApp message</strong> at any time." },
     { key: "consentData" as keyof FormData, label: "Data usage", body: "I understand my data is stored with <strong>explicit consent flags in DynamoDB</strong> and is <strong>DPDP Act compliant</strong>. We never sell your data." },
-    { key: "consentAge" as keyof FormData, label: "Age & health declaration", body: "I confirm I am <strong>between 18â€“65 years old</strong>, weigh above 45kg, and am in generally good health as per the information provided." },
+    { key: "consentAge" as keyof FormData, label: "Age & health declaration", body: "I confirm I am <strong>between 18–65 years old</strong>, weigh above 45kg, and am in generally good health as per the information provided." },
   ];
   return (
     <div className="form-step-enter">
@@ -1301,7 +1301,7 @@ function Step3({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
           <div className="summary-item"><span className="summary-key">Phone</span><span className="summary-val">{data.phone}</span></div>
           <div className="summary-item"><span className="summary-key">Age / Gender</span><span className="summary-val">{data.age} / {data.gender}</span></div>
           <div className="summary-item"><span className="summary-key">Location</span><span className="summary-val">{data.city}, {data.state}</span></div>
-          <div className="summary-item"><span className="summary-key">Available</span><span className="summary-val">{data.availability.join(", ") || "â€”"}</span></div>
+          <div className="summary-item"><span className="summary-key">Available</span><span className="summary-val">{data.availability.join(", ") || "—"}</span></div>
         </div>
       </div>
 
@@ -1311,7 +1311,7 @@ function Step3({ data, onChange, errors }: { data: FormData; onChange: (k: keyof
         {consents.map((c) => (
           <div className="check-item" key={c.key as string} onClick={() => onChange(c.key, !data[c.key])}>
             <div className={`check-box ${data[c.key] ? "checked" : ""}`} style={{ cursor: "pointer" }}>
-              <span className="check-tick">âœ“</span>
+              <span className="check-tick">✓</span>
             </div>
             <span className="check-text" dangerouslySetInnerHTML={{ __html: c.body }} />
           </div>
@@ -1354,7 +1354,7 @@ export default function DonorRegisterPage() {
     if (!form.phone.match(/^[+]?[\d\s\-()]{8,15}$/)) errs.phone = "Enter a valid phone number";
     if (form.password.length < 8) errs.password = "Use at least 8 characters";
     const age = parseInt(form.age);
-    if (!form.age || isNaN(age) || age < 18 || age > 65) errs.age = "Age must be 18â€“65";
+    if (!form.age || isNaN(age) || age < 18 || age > 65) errs.age = "Age must be 18–65";
     if (!form.gender) errs.gender = "Please select gender";
     if (!form.bloodType) errs.bloodType = "Please select your blood type";
     if (!form.state) errs.state = "Please select your state";
@@ -1465,7 +1465,7 @@ export default function DonorRegisterPage() {
             <Shield size={64} />
           </div>
           <div className="success-check-wrap">
-            <div className="success-check">âœ“</div>
+            <div className="success-check">✓</div>
           </div>
           <h2 className="success-h2">You're registered,<br />{form.firstName}.</h2>
           <p className="success-sub">
@@ -1490,7 +1490,7 @@ export default function DonorRegisterPage() {
               {step < 3 ? (
                 <>
                   <button className="btn-continue" onClick={handleContinue}>
-                    Continue <span style={{ fontSize: "1rem" }}>â†’</span>
+                    Continue <span style={{ fontSize: "1rem" }}>→</span>
                   </button>
                   {step > 1 && (
                     <button className="btn-back" onClick={() => { setStep(s => s - 1); setErrors({}); setTimeout(scrollToForm, 50); }}>
@@ -1501,7 +1501,7 @@ export default function DonorRegisterPage() {
               ) : (
                 <>
                   <button className="btn-submit" onClick={handleSubmit} disabled={loading}>
-                    {loading ? <><span className="spinner" /> Submittingâ€¦</> : <>Complete Registration â†’</>}
+                    {loading ? <><span className="spinner" /> Submitting…</> : <>Complete Registration →</>}
                   </button>
                   <button className="btn-back" onClick={() => { setStep(2); setErrors({}); setTimeout(scrollToForm, 50); }}>
                     â† Back to Step 2

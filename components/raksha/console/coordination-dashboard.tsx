@@ -170,6 +170,12 @@ import {
   getStatusBadge,
   getUrgencyBadge,
 } from "@/lib/coordination/ui-helpers";
+import { useInAppNotifications } from "@/lib/notifications/use-in-app-notifications";
+import { InAppNotificationPanel } from "@/components/notifications/in-app-notification-panel";
+import {
+  CoordinatorAppointmentSection,
+  CoordinatorPreLabReportsSection,
+} from "@/components/demo/coordinator-phase2a-panel";
 
 export { maskPhoneNumber, formatDateTime, getStatusBadge, getUrgencyBadge };
 
@@ -201,6 +207,9 @@ export default function CoordinationDashboard() {
   const [isOutreachDialogOpen, setIsOutreachDialogOpen] = useState(false);
   const [isRejectDialogOpen, setIsRejectDialogOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
+  const [currentCoordinatorId, setCurrentCoordinatorId] = useState("");
+  const [selectedRequestReports, setSelectedRequestReports] = useState<any[]>([]);
+  const [selectedRequestAppointments, setSelectedRequestAppointments] = useState<any[]>([]);
 
   // Create Form State
   const [newRequestForm, setNewRequestForm] = useState({
@@ -266,6 +275,29 @@ export default function CoordinationDashboard() {
             .forEach((c: DonorCandidate) => preselected.add(c.donorId));
         }
         setSelectedCandidates(preselected);
+
+        const [repRes, apptRes] = await Promise.all([
+          fetch(`/api/coordination/requests/${encodeURIComponent(requestId)}/pre-lab`, {
+            cache: "no-store",
+            credentials: "include",
+          }).catch(() => null),
+          fetch(`/api/coordination/requests/${encodeURIComponent(requestId)}/appointment`, {
+            cache: "no-store",
+            credentials: "include",
+          }).catch(() => null),
+        ]);
+        if (repRes && repRes.ok) {
+          const repData = await repRes.json().catch(() => ({}));
+          setSelectedRequestReports(Array.isArray(repData.reports) ? repData.reports : []);
+        } else {
+          setSelectedRequestReports([]);
+        }
+        if (apptRes && apptRes.ok) {
+          const apptData = await apptRes.json().catch(() => ({}));
+          setSelectedRequestAppointments(Array.isArray(apptData.appointments) ? apptData.appointments : []);
+        } else {
+          setSelectedRequestAppointments([]);
+        }
       }
     } catch (err: any) {
       setError(err.message || "Failed to fetch request details");
@@ -273,6 +305,39 @@ export default function CoordinationDashboard() {
       setActionLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    fetch("/api/auth/me", { cache: "no-store", credentials: "include" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.success && d?.user?.userId) setCurrentCoordinatorId(d.user.userId);
+      })
+      .catch(() => {});
+  }, []);
+
+  const syncLiveCoordination = useCallback(async () => {
+    await fetchRequests();
+    if (selectedRequestId) {
+      await fetchRequestDetails(selectedRequestId);
+    }
+  }, [fetchRequests, fetchRequestDetails, selectedRequestId]);
+
+  const {
+    notifications: inAppNotifications,
+    unreadCount,
+    loading: inAppLoading,
+    pollError: inAppPollError,
+    actionError: inAppActionError,
+    lastSyncedAt: inAppLastSyncedAt,
+    markingId: inAppMarkingId,
+    refreshNow: refreshInAppNotifications,
+    markAsRead,
+    markAllAsRead,
+  } = useInAppNotifications({
+    enabled: Boolean(currentCoordinatorId),
+    pollIntervalMs: 5000,
+    onPollSync: syncLiveCoordination,
+  });
 
   useEffect(() => {
     fetchRequests();
@@ -696,6 +761,26 @@ export default function CoordinationDashboard() {
           </button>
         </div>
       )}
+
+      {/* ─── SECTION 0: PERSISTENT COORDINATOR IN-APP NOTIFICATIONS ─────────────── */}
+      <InAppNotificationPanel
+        title="Coordinator In-App Notifications"
+        notifications={inAppNotifications}
+        unreadCount={unreadCount}
+        loading={inAppLoading}
+        pollError={inAppPollError}
+        actionError={inAppActionError}
+        lastSyncedAt={inAppLastSyncedAt}
+        markingId={inAppMarkingId}
+        onRefresh={() => void refreshInAppNotifications()}
+        onMarkAsRead={(id) => void markAsRead(id)}
+        onMarkAllAsRead={() => void markAllAsRead()}
+        onInspectNotification={(notif) => {
+          setSelectedRequestId(notif.requestId);
+          void fetchRequestDetails(notif.requestId);
+          if (!notif.isRead) void markAsRead(notif.notificationId);
+        }}
+      />
 
       {/* ─── SECTION 1: OVERVIEW METRIC CARDS ─────────────────────────────────── */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
@@ -1678,6 +1763,75 @@ export default function CoordinationDashboard() {
                   </p>
                 )}
               </div>
+
+              {/* ─── SECTION 5C: APPOINTMENT & READ-ONLY PRE-LAB REPORTS ─────── */}
+              <CoordinatorAppointmentSection
+                requestId={selectedRequest.requestId}
+                acceptedDonors={selectedRequest.candidates.filter((c) => c.responseStatus === "ACCEPTED")}
+                defaultHospital={selectedRequest.input.hospital}
+                existingAppointment={selectedRequestAppointments[0]}
+                busy={actionLoading}
+                onSaveAppointment={async (payload) => {
+                  try {
+                    setActionLoading(true);
+                    setError(null);
+                    const res = await fetch(
+                      `/api/coordination/requests/${encodeURIComponent(selectedRequest.requestId)}/appointment`,
+                      {
+                        method: "POST",
+                        credentials: "include",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(payload),
+                      }
+                    );
+                    const data = await res.json().catch(() => ({}));
+                    if (res.ok && data.success) {
+                      showNotification(data.message || "Appointment details saved and donor notified.");
+                      await fetchRequestDetails(selectedRequest.requestId);
+                    } else {
+                      setError(data.error || "Failed to save appointment details");
+                    }
+                  } catch (err: any) {
+                    setError(err?.message || "Network error saving appointment");
+                  } finally {
+                    setActionLoading(false);
+                  }
+                }}
+              />
+
+              <CoordinatorPreLabReportsSection
+                requestId={selectedRequest.requestId}
+                assignedCoordinatorId={selectedRequest.assignedCoordinatorId}
+                currentCoordinatorId={currentCoordinatorId}
+                reports={selectedRequestReports}
+                busy={actionLoading}
+                onSubmitDecision={async (reportId, decision, decisionNotes) => {
+                  try {
+                    setActionLoading(true);
+                    setError(null);
+                    const res = await fetch(
+                      `/api/coordination/requests/${encodeURIComponent(selectedRequest.requestId)}/pre-lab/${encodeURIComponent(reportId)}/decision`,
+                      {
+                        method: "POST",
+                        credentials: "include",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ decision, decisionNotes }),
+                      }
+                    );
+                    const data = await res.json().catch(() => ({}));
+                    if (res.ok && data.success) {
+                      showNotification(data.message || `Decision ${decision} recorded.`);
+                      await fetchRequestDetails(selectedRequest.requestId);
+                    } else {
+                      setError(data.error || "Failed to record decision");
+                    }
+                  } catch (err: any) {
+                    setError(err?.message || "Network error recording decision");
+                  } finally {
+                    setActionLoading(false);
+                  }
+                }}
+              />
 
               {/* ─── SECTION 6: CHRONOLOGICAL AUDIT EVENT TIMELINE ────────────── */}
               <div className="bg-raksha-navy/30 border border-raksha-wine/20 rounded-xl p-5 space-y-4">

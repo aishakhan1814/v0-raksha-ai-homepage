@@ -155,11 +155,12 @@ test("API 3. Coordinator matches and reviews request; non-coordinator rejected w
   const outreachData = await outreachRes.json();
   assert.equal(outreachData.request.status, "AWAITING_RESPONSES");
 
-  // Record donor response (accept)
+  // Record donor response (accept) using authenticated donor session
   const approvedDonorId = outreachData.request.approvedCandidateIds[0];
+  const donorRespondCookie = await createCookie("donor", approvedDonorId, "donor@raksha.ai");
   const respondReq = new Request(`http://localhost:3000/api/coordination/requests/${requestId}/respond`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Cookie: donorRespondCookie },
     body: JSON.stringify({ donorId: approvedDonorId, response: "ACCEPTED", notes: "Available today" })
   });
   const respondRes = await respondDonorPost(respondReq, { params: Promise.resolve({ requestId }) });

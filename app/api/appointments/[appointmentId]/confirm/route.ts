@@ -22,8 +22,11 @@ export async function PUT(
           { status: 404 }
         );
       }
+      if (Boolean(existing?.isDemo) !== Boolean(auth.user.isDemo)) {
+        return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
+      }
       const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
-      if (!isCoordinatorAuthorizedForRecord(coordinatorScope, existing)) {
+      if (!isCoordinatorAuthorizedForRecord({ ...coordinatorScope, isDemo: Boolean(auth.user.isDemo) }, existing)) {
         return Response.json(
           { success: false, error: "Forbidden" },
           { status: 403 }
@@ -34,6 +37,10 @@ export async function PUT(
     const filter: Record<string, any> = { appointmentId: decodedId };
     if (auth.user.role === "donor") {
       filter.$or = [{ donorId: auth.user.userId }, { donor_id: auth.user.userId }];
+      const existingDonorAppt = await db.collection("appointments").findOne(filter);
+      if (existingDonorAppt && Boolean(existingDonorAppt?.isDemo) !== Boolean(auth.user.isDemo)) {
+        return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
+      }
     }
     const result = await db.collection("appointments").updateOne(
       filter,

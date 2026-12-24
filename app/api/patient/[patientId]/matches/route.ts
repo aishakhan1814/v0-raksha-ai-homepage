@@ -1,6 +1,11 @@
 import { connectToDatabase } from "../../../../../lib/mongodb.ts";
 import { authorizeRequest } from "../../../../../lib/auth.ts";
-import { isCoordinatorAuthorizedForRecord, resolveCoordinatorScope } from "../../../../../lib/authorization/ownership.ts";
+import {
+  extractScope,
+  isCoordinatorAuthorizedForRecord,
+  isCoordinatorScopeAuthorized,
+  resolveCoordinatorScope,
+} from "../../../../../lib/authorization/ownership.ts";
 import { rerankMatchesWithRAG } from "../../../../../lib/rag-matcher.ts";
 import type { Document } from "mongodb";
 
@@ -92,12 +97,15 @@ export async function GET(
     if (!patient) {
       return Response.json({ success: false, error: "Patient not found in MongoDB" }, { status: 404 });
     }
+    if (Boolean(auth.user.isDemo) !== Boolean(patient?.isDemo)) {
+      return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
+    }
     if (auth.user.role === "patient" && patient.patientId !== auth.user.userId) {
       return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
     }
     if (auth.user.role === "coordinator") {
       const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
-      if (!isCoordinatorAuthorizedForRecord(coordinatorScope, patient)) {
+      if (!isCoordinatorAuthorizedForRecord({ ...coordinatorScope, isDemo: Boolean(auth.user.isDemo) }, patient)) {
         return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
       }
     }
@@ -118,8 +126,8 @@ export async function GET(
     const pCoords = getCoords(patientCity, patientLat, patientLon);
     if (!pCoords) return Response.json({ success: false, error: "Patient location is unavailable for matching" }, { status: 409 });
 
-    // 2. Fetch all donors from MongoDB
-    let donors = await db.collection("donors").find({
+    // 2. Fetch compatible-scope donors from MongoDB (never cross demo/production or org/site boundaries)
+    const allDonors = await db.collection("donors").find({
       $or: [
         { bloodType: { $exists: true } },
         { blood_group: { $exists: true } },
@@ -127,6 +135,20 @@ export async function GET(
         { blood_group: { $ne: null } }
       ]
     }).toArray();
+    const patientScope = extractScope(patient);
+    const donors = allDonors.filter((d: any) => {
+      if (Boolean(d?.isDemo) !== Boolean(patient?.isDemo)) return false;
+      if (patientScope.orgId || patientScope.siteId) {
+        const donorScope = extractScope(d);
+        if (Boolean(patient?.isDemo) || donorScope.orgId || donorScope.siteId) {
+          return isCoordinatorScopeAuthorized(
+            { ...patientScope, isDemo: Boolean(patient?.isDemo) },
+            { ...donorScope, isDemo: Boolean(d?.isDemo) }
+          );
+        }
+      }
+      return true;
+    });
 
     if (!donors || donors.length === 0) return Response.json([]);
 

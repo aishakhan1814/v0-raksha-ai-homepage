@@ -4,6 +4,13 @@ import { useEffect, useState } from 'react'
 import { RakshaLogo } from './logo'
 import { useLanguage, Language } from '@/context/LanguageContext'
 import { endCurrentSession } from '@/lib/client-session'
+import { isLocalDemoClientEnabled } from '@/lib/demo/route-guard'
+
+const DEMO_NAV_ENABLED = isLocalDemoClientEnabled({
+  nodeEnv: process.env.NODE_ENV,
+  nextPublicDemoMode: process.env.NEXT_PUBLIC_DEMO_MODE,
+  nextPublicVercelEnv: process.env.NEXT_PUBLIC_VERCEL_ENV,
+})
 
 const navLinks = [
   { key: 'nav.howItWorks', href: '/how-it-works' },
@@ -179,6 +186,14 @@ export function Navbar({ hideLinks = false }: { hideLinks?: boolean }) {
 
             {/* CTAs */}
             <div className={`${hideLinks ? 'flex' : 'hidden lg:flex'} items-center gap-3`}>
+              {DEMO_NAV_ENABLED && (
+                <a
+                  href="/demo"
+                  className="px-3.5 py-2 rounded border border-raksha-teal/60 bg-raksha-teal/15 text-raksha-teal text-xs font-semibold uppercase tracking-wider hover:bg-raksha-teal hover:text-raksha-deep transition-colors"
+                >
+                  Demo Portals
+                </a>
+              )}
               {hideLinks ? (
                 <a
                   href="/"
@@ -256,6 +271,15 @@ export function Navbar({ hideLinks = false }: { hideLinks?: boolean }) {
                 </a>
               ))}
               <div className="flex flex-col gap-3 pt-4 border-t border-raksha-wine/30">
+                {DEMO_NAV_ENABLED && (
+                  <a
+                    href="/demo"
+                    className="px-5 py-2.5 border border-raksha-teal/60 bg-raksha-teal/15 text-raksha-teal text-sm font-semibold text-center"
+                    onClick={() => setMobileMenuOpen(false)}
+                  >
+                    Demo Portals
+                  </a>
+                )}
                 {user ? (
                   <>
                     <div className="text-xs text-center text-raksha-white/70 font-mono">

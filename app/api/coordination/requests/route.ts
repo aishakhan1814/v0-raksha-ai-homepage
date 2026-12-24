@@ -82,12 +82,30 @@ export async function POST(req: Request) {
         );
       }
 
+      const requestedPatientId =
+        typeof sanitizedBody?.patientId === "string" ? sanitizedBody.patientId.trim() : "";
+      if (requestedPatientId && requestedPatientId !== auth.user.userId) {
+        return Response.json(
+          {
+            success: false,
+            error: "Forbidden: patient requests must use the authenticated patient identity",
+          },
+          { status: 403 }
+        );
+      }
+
       let patientDoc: any = null;
       try {
         const db = await getPersistentDb();
         patientDoc = await db.collection("patients").findOne({ patientId: auth.user.userId });
       } catch {
         patientDoc = null;
+      }
+
+      sanitizedBody.patientId = auth.user.userId;
+      if (typeof sanitizedBody.patientName !== "string" || !sanitizedBody.patientName.trim()) {
+        const profileName = `${patientDoc?.firstName || ""} ${patientDoc?.lastName || ""}`.trim();
+        sanitizedBody.patientName = profileName || auth.user.name || "Patient";
       }
 
       const persistedAbStatus = typeof patientDoc?.antibodyHistoryStatus === "string"

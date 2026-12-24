@@ -1,5 +1,6 @@
 import { authorizeRequest } from "../../../../../../lib/auth.ts";
 import { getCoordinationEngine } from "../../../../../../lib/coordination/engine.ts";
+import { getPersistentDb } from "../../../../../../lib/mongodb.ts";
 
 export async function POST(
   req: Request,
@@ -18,17 +19,62 @@ export async function POST(
 
   try {
     const engine = getCoordinationEngine();
+    const actor = {
+      userId: auth.user.userId,
+      role: auth.user.role as any,
+      email: auth.user.email,
+      organizationId: auth.user.organizationId,
+      orgId: auth.user.orgId,
+      siteId: auth.user.siteId,
+      ...(auth.user.isDemo === true ? { isDemo: true } : {}),
+    };
+
+    const requestsAntibodyUpdate =
+      body?.antibodyHistoryStatus !== undefined ||
+      body?.antibodyHistory !== undefined ||
+      body?.antibodyHistorySource !== undefined;
+
+    if (requestsAntibodyUpdate) {
+      if (auth.user.role !== "coordinator") {
+        return Response.json(
+          {
+            success: false,
+            error: "Forbidden: only an authenticated coordinator may verify patient antibody history",
+          },
+          { status: 403 }
+        );
+      }
+
+      const db = await getPersistentDb();
+      const coordMatches = await db.collection("coordinators").find({ coordinatorId: auth.user.userId }).toArray();
+      const matchingCoords = coordMatches.filter((doc: any) => doc?.coordinatorId === auth.user.userId);
+      const coordinatorDoc = matchingCoords.length === 1 ? matchingCoords[0] : null;
+      const isPersistedCoordinator =
+        Boolean(coordinatorDoc) &&
+        (!coordinatorDoc.role || coordinatorDoc.role === "coordinator") &&
+        (!auth.user.email ||
+          !coordinatorDoc.email ||
+          String(auth.user.email).toLowerCase() === String(coordinatorDoc.email).toLowerCase());
+
+      if (!isPersistedCoordinator) {
+        return Response.json(
+          {
+            success: false,
+            error: "Forbidden: coordinator_recorded provenance requires an authenticated persisted coordinator record",
+          },
+          { status: 403 }
+        );
+      }
+
+      await engine.setCoordinatorVerifiedAntibodyHistory(requestId, actor, {
+        antibodyHistoryStatus: body.antibodyHistoryStatus,
+        ...(body.antibodyHistory !== undefined ? { antibodyHistory: body.antibodyHistory } : {}),
+      });
+    }
+
     const updated = await engine.generateMatches(
       requestId,
-      {
-        userId: auth.user.userId,
-        role: auth.user.role as any,
-        email: auth.user.email,
-        organizationId: auth.user.organizationId,
-        orgId: auth.user.orgId,
-        siteId: auth.user.siteId,
-        ...(auth.user.isDemo === true ? { isDemo: true } : {}),
-      },
+      actor,
       {
         maxCandidates: body.maxCandidates !== undefined ? body.maxCandidates : 5,
         maxDistanceKm: body.maxDistanceKm !== undefined ? body.maxDistanceKm : 100

@@ -43,10 +43,15 @@ export async function GET(req: Request) {
     }
 
     const appointments = await db.collection("appointments").find(query).toArray();
-    let authorizedAppointments = appointments;
+    const boundaryFiltered = appointments.filter(
+      (appt: any) => Boolean(appt?.isDemo) === Boolean(auth.user.isDemo)
+    );
+    let authorizedAppointments = boundaryFiltered;
     if (auth.user.role === "coordinator") {
       const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
-      authorizedAppointments = appointments.filter((appt: any) => isCoordinatorAuthorizedForRecord(coordinatorScope, appt));
+      authorizedAppointments = boundaryFiltered.filter((appt: any) =>
+        isCoordinatorAuthorizedForRecord({ ...coordinatorScope, isDemo: Boolean(auth.user.isDemo) }, appt)
+      );
     }
     let cleanAppointments = authorizedAppointments.map(({ _id, ...rest }: WithId<Document>) => rest);
 

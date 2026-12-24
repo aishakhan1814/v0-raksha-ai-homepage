@@ -1,4 +1,5 @@
 import { authorizeRequest } from "../../../../lib/auth.ts";
+import { extractScope, isCoordinatorAuthorizedForRecord, resolveCoordinatorScope } from "../../../../lib/authorization/ownership.ts";
 import { getDb } from "../../../../lib/mongodb.ts";
 
 export async function GET(req: Request) {
@@ -43,17 +44,37 @@ export async function GET(req: Request) {
       );
     }
 
+    if (Boolean(donor?.isDemo) !== Boolean(auth.user.isDemo)) {
+      return Response.json(
+        { success: false, error: "Forbidden: demo/production boundary mismatch" },
+        { status: 403 }
+      );
+    }
+
+    if (auth.user.role === "coordinator") {
+      const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
+      const donorScope = extractScope(donor);
+      if ((coordinatorScope.orgId || coordinatorScope.siteId || donorScope.orgId || donorScope.siteId || donor?.isDemo) &&
+          !isCoordinatorAuthorizedForRecord({ ...coordinatorScope, isDemo: Boolean(auth.user.isDemo) }, donor)) {
+        return Response.json(
+          { success: false, error: "Forbidden: donor outside coordinator scope" },
+          { status: 403 }
+        );
+      }
+    }
+
     // Strip sensitive fields
     const { _id, password, passwordHash, ...sanitizedDonor } = donor;
 
-    // Fetch actual transfusion history
-    const records = await db.collection("transfusions").find({
+    // Fetch actual transfusion history (filtered to donor's demo boundary)
+    const rawRecords = await db.collection("transfusions").find({
         $or: [
           { donorId: targetId },
           { donor_id: targetId },
           { donorId: donor.donorId }
         ]
       }).toArray();
+    const records = rawRecords.filter((rec: any) => Boolean(rec?.isDemo) === Boolean(donor?.isDemo));
     const transfusions = records.map((record: any) => ({
       transfusionId: typeof record.transfusionId === "string" ? record.transfusionId : null,
       date: typeof record.date === "string" ? record.date : null,

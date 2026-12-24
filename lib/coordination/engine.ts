@@ -33,6 +33,7 @@ import { NotificationDispatcher } from "./notifications/dispatcher.ts";
 import { buildNotificationProvider } from "./notifications/provider-factory.ts";
 import { maskPhoneNumber } from "./notifications/interface.ts";
 import { buildDonorStatusFeatures, predictDonorStatus } from "../ml/donor-status.ts";
+import { createInAppNotificationIdempotent } from "../notifications/in-app.ts";
 
 /**
  * Configurable minimum whole-blood donation interval in days (default: 90).
@@ -888,6 +889,68 @@ export class CoordinationEngine {
   }
 
   /**
+   * Coordinator-only action to record verified patient antibody status/history on an
+   * existing request before deterministic donor matching runs.
+   */
+  async setCoordinatorVerifiedAntibodyHistory(
+    requestId: string,
+    actor: ActorContext,
+    input: {
+      antibodyHistoryStatus: "recorded" | "negative" | "none";
+      antibodyHistory?: string[];
+    }
+  ): Promise<BloodRequestRecord> {
+    if (actor.role !== "coordinator") {
+      throw new Error("Unauthorized: Only an authenticated coordinator may verify antibody history.");
+    }
+    const request = await this.store.getRequest(requestId);
+    if (!request) {
+      throw new Error(`Blood request '${requestId}' not found`);
+    }
+    this.assertCoordinatorRequestScope(request, actor);
+
+    const normalizedStatus = typeof input.antibodyHistoryStatus === "string"
+      ? input.antibodyHistoryStatus.trim().toLowerCase()
+      : "";
+    if (!["recorded", "negative", "none"].includes(normalizedStatus)) {
+      throw new Error("Invalid antibodyHistoryStatus: must be 'negative', 'none', or 'recorded'.");
+    }
+    if (input.antibodyHistory !== undefined && !Array.isArray(input.antibodyHistory)) {
+      throw new Error("Invalid antibodyHistory format: must be an array.");
+    }
+
+    const antibodies = Array.isArray(input.antibodyHistory)
+      ? input.antibodyHistory
+      : [];
+    for (const rawAb of antibodies) {
+      const classified = classifyAntibodyInput(rawAb);
+      if (classified.kind === "MALFORMED") {
+        throw new Error(`Malformed antibody in antibodyHistory: ${classified.reason}`);
+      }
+    }
+
+    request.input.antibodyHistoryStatus = normalizedStatus as "recorded" | "negative" | "none";
+    request.input.antibodyHistory = [...antibodies];
+    request.input.antibodyHistorySource = "coordinator_recorded";
+
+    await this.recordAuditEvent(
+      request,
+      request.status,
+      "ANTIBODY_HISTORY_VERIFIED",
+      actor,
+      `Coordinator verified patient antibody status (${normalizedStatus})`,
+      {
+        antibodyHistoryStatus: normalizedStatus,
+        antibodyCount: antibodies.length,
+        antibodyHistorySource: "coordinator_recorded",
+      }
+    );
+
+    return request;
+  }
+
+
+  /**
    * STAGE 3 & 4: Matching Engine Invocation & Candidate Generation
    * Applies deterministic ABO compatibility, 90-day activity, antibody conflict detection, and proximity ranking.
    */
@@ -1000,6 +1063,33 @@ export class CoordinationEngine {
 
     return request;
   }
+
+  /**
+   * Transitions a request out of transient `MATCHING` back to `PENDING_COORDINATOR_REVIEW`
+   * if automated matching could not complete (e.g. missing patient location).
+   */
+  async deferMatchingForReview(
+    requestId: string,
+    actor: ActorContext,
+    reason: string
+  ): Promise<BloodRequestRecord> {
+    const request = await this.store.getRequest(requestId);
+    if (!request) {
+      throw new Error(`Blood request '${requestId}' not found`);
+    }
+    if (request.status === "MATCHING") {
+      this.validateTransition("MATCHING", "PENDING_COORDINATOR_REVIEW");
+      await this.recordAuditEvent(
+        request,
+        "PENDING_COORDINATOR_REVIEW",
+        "MATCHING_DEFERRED_FOR_REVIEW",
+        actor,
+        reason
+      );
+    }
+    return request;
+  }
+
 
   private async withRequestLock<T>(requestId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.promotionLocks.get(requestId) || Promise.resolve();
@@ -2259,6 +2349,7 @@ export class CoordinationEngine {
     return request;
   }
 
+
   /**
    * STAGE 7: Donor Notification Dispatch
    * Requires prior coordinator approval; enforces cryptographic idempotency keys.
@@ -2433,8 +2524,44 @@ export class CoordinationEngine {
       dispatchedCount: approvedCandidates.length
     });
 
+    if (this.store.isUsingMongo() && sentRecords.length > 0) {
+      const db = await this.store.getAuthorizationDb();
+      const reqScope = resolveScope(request);
+      for (const notif of sentRecords) {
+        if (notif.deliveryStatus === "FAILED") continue;
+        const cand = approvedCandidates.find((c) => c.donorId === notif.donorId);
+        await createInAppNotificationIdempotent(db, {
+          dedupKey: `DONOR_OUTREACH:${request.requestId}:${notif.donorId}`,
+          userId: notif.donorId,
+          recipientRole: "donor",
+          organizationId: reqScope.orgId || undefined,
+          orgId: reqScope.orgId || undefined,
+          siteId: reqScope.siteId || undefined,
+          isDemo: Boolean((request as any).isDemo),
+          type: "DONOR_OUTREACH",
+          title: `Blood Donation Request (${request.input.bloodGroup}) — ${request.requestId}`,
+          message: `${request.input.hospital} (${request.input.city}) needs ${request.input.bloodGroup} (${request.input.unitsRequired || 1} unit${(request.input.unitsRequired || 1) > 1 ? "s" : ""}). Urgency: ${request.input.urgency || "URGENT"}. Please respond on your dashboard.`,
+          requestId: request.requestId,
+          relatedEntityId: notif.notificationId,
+          metadata: {
+            requestId: request.requestId,
+            bloodGroup: request.input.bloodGroup,
+            unitsRequired: request.input.unitsRequired || 1,
+            urgency: request.input.urgency || "URGENT",
+            hospital: request.input.hospital,
+            city: request.input.city,
+            distanceKm: typeof cand?.distanceKm === "number" ? cand.distanceKm : null,
+            responseDeadline: deadline,
+            actionRequired: true,
+            isSimulated: Boolean((request as any).isDemo),
+          },
+        });
+      }
+    }
+
     return request;
   }
+
 
   /**
    * STAGE 8: Donor Response Recording (Accept, Decline)
@@ -2531,8 +2658,37 @@ export class CoordinationEngine {
       }
     );
 
+    if (this.store.isUsingMongo() && request.assignedCoordinatorId) {
+      const db = await this.store.getAuthorizationDb();
+      const reqScope = resolveScope(request);
+      await createInAppNotificationIdempotent(db, {
+        dedupKey: `DONOR_RESPONSE:${request.requestId}:${candidate.donorId}`,
+        userId: request.assignedCoordinatorId,
+        recipientRole: "coordinator",
+        organizationId: reqScope.orgId || undefined,
+        orgId: reqScope.orgId || undefined,
+        siteId: reqScope.siteId || undefined,
+        isDemo: Boolean((request as any).isDemo),
+        type: "DONOR_RESPONSE",
+        title: `Donor ${response === "ACCEPTED" ? "Accepted" : response === "DECLINED" ? "Declined" : response} (${request.requestId})`,
+        message: `Donor ${candidate.donorName} (${candidate.donorId}, ${candidate.bloodGroup}) responded ${response} to outreach for ${request.requestId}.`,
+        requestId: request.requestId,
+        relatedEntityId: candidate.donorId,
+        metadata: {
+          requestId: request.requestId,
+          donorId: candidate.donorId,
+          donorName: candidate.donorName,
+          bloodGroup: candidate.bloodGroup,
+          responseStatus: response,
+          respondedAt: now,
+          responseChannel: candidate.responseChannel,
+        },
+      });
+    }
+
     return request;
   }
+
 
   /**
    * STAGE 9 & 10: Timeout Handling & Escalation
@@ -2587,6 +2743,7 @@ export class CoordinationEngine {
     return request;
   }
 
+
   /**
    * STAGE 11: Request Completion or Cancellation
    */
@@ -2631,6 +2788,7 @@ export class CoordinationEngine {
     return request;
   }
 
+
   async cancelRequest(
     requestId: string,
     actor: ActorContext,
@@ -2660,6 +2818,7 @@ export class CoordinationEngine {
 
     return request;
   }
+
 }
 
 // Global Singleton instance

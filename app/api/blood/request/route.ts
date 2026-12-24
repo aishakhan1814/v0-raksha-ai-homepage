@@ -4,6 +4,7 @@ import { getCoordinationEngine, type ActorContext } from "../../../../lib/coordi
 import { ABO_COMPATIBILITY_TABLE } from "../../../../lib/coordination/types.ts";
 import type { BloodRequestInput } from "../../../../lib/coordination/types.ts";
 import { authorizeRequest, verifyAuth, hashPassword, verifyPassword, signJWT, JWT_SECRET } from "../../../../lib/auth.ts";
+import { extractScope, isCoordinatorScopeAuthorized, resolveCoordinatorScope } from "../../../../lib/authorization/ownership.ts";
 import { createAndSendVerification } from "../../../../lib/email/verification.ts";
 
 const CITY_COORDS: Record<string, { lat: number; lon: number }> = {
@@ -184,6 +185,9 @@ export async function POST(request: Request) {
       if (!patientRecord) {
         return Response.json({ success: false, error: "Patient record not found for authenticated request" }, { status: 404 });
       }
+      if (Boolean(authenticatedUser.isDemo) !== Boolean(patientRecord?.isDemo)) {
+        return Response.json({ success: false, error: "Forbidden: demo/production boundary mismatch" }, { status: 403 });
+      }
     }
 
     // 3. Build the new patient profile. Authenticated patient profiles are read-only here.
@@ -358,10 +362,19 @@ export async function POST(request: Request) {
         antibodyHistoryStatus: hasCoordinatorRecordedAntibodies ? "recorded" : "not_recorded"
       };
 
+      const patientScope = extractScope(patientRecord);
+      const authScope = authenticatedUser ? extractScope(authenticatedUser) : { orgId: null, siteId: null };
+      const effectiveOrgId = patientScope.orgId || authScope.orgId;
+      const effectiveSiteId = patientScope.siteId || authScope.siteId;
+      const isDemoActor = Boolean(authenticatedUser?.isDemo || patientRecord?.isDemo);
+
       const actor: ActorContext = {
         userId: authenticatedUser?.userId ?? patientId,
         role: "patient",
-        email: authenticatedUser?.email ?? cleanEmail
+        email: authenticatedUser?.email ?? cleanEmail,
+        ...(effectiveOrgId ? { organizationId: effectiveOrgId, orgId: effectiveOrgId } : {}),
+        ...(effectiveSiteId ? { siteId: effectiveSiteId } : {}),
+        ...(isDemoActor ? { isDemo: true } : {}),
       };
 
       record = recoveredInitialRequest || await engine.createRequest(requestInput, actor, initialRequestId);
@@ -481,8 +494,19 @@ export async function GET(request: Request) {
     const engine = getCoordinationEngine();
     const requests = await engine.getStore().listRequests();
 
+    const demoScoped = requests.filter((r) => Boolean((r as any).isDemo) === Boolean(auth.user.isDemo));
+    const db = await getPersistentDb();
+    const coordinatorScope =
+      auth.user.role === "coordinator" ? await resolveCoordinatorScope(auth.user, db) : null;
+
     const patientId = auth.user.role === "patient" ? auth.user.userId : requestedPatientId;
-    const filtered = patientId ? requests.filter((r) => r.input.patientId === patientId) : requests;
+    const filtered = demoScoped.filter((r) => {
+      if (patientId && r.input.patientId !== patientId) return false;
+      if (coordinatorScope && (coordinatorScope.orgId || coordinatorScope.siteId)) {
+        return isCoordinatorScopeAuthorized({ ...coordinatorScope, isDemo: Boolean(auth.user.isDemo) }, extractScope(r));
+      }
+      return true;
+    });
 
     return Response.json({
       success: true,

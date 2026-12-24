@@ -49,7 +49,7 @@ export default function AuthGate({ children }: AuthGateProps) {
         setUser(null);
         setLoading(true);
         if (!nextIdentity && !isPublicAuthRoute(pathname, DEMO_CLIENT_FLAGS)) {
-          window.location.replace("/signin");
+          window.location.replace(pathname.startsWith("/dashboard/donor") ? "/signin?accountType=donor" : "/signin");
           return;
         }
         if (nextIdentity && identityRef.current && nextIdentity !== identityRef.current) {
@@ -65,7 +65,7 @@ export default function AuthGate({ children }: AuthGateProps) {
       setIsAuthenticated(Boolean(nextUser));
       if (!nextUser) clearPrivateClientState();
       if (!nextUser && !isPublicAuthRoute(pathname, DEMO_CLIENT_FLAGS)) {
-        window.location.replace("/signin");
+        window.location.replace(pathname.startsWith("/dashboard/donor") ? "/signin?accountType=donor" : "/signin");
         return;
       }
       if (nextUser) {
@@ -164,12 +164,11 @@ export default function AuthGate({ children }: AuthGateProps) {
 
   if (loading) {
     return (
-      <div style={styles.loaderContainer}>
-        <span style={styles.spinner} />
-        <div style={styles.loaderText}>Authenticating secure connection...</div>
-        <style>{`
-          @keyframes spin { to { transform: rotate(360deg); } }
-        `}</style>
+      <div className="min-h-screen bg-[#060C16] text-[#FAF9F7] font-sans flex flex-col items-center justify-center gap-4">
+        <span className="w-8 h-8 border-[3px] border-[#111827] border-t-[#9B2335] rounded-full inline-block animate-spin" />
+        <div className="font-serif text-xl text-[#9CA3AF]">
+          Authenticating secure connection...
+        </div>
       </div>
     );
   }
@@ -215,31 +214,6 @@ export default function AuthGate({ children }: AuthGateProps) {
 }
 
 const styles: Record<string, React.CSSProperties> = {
-  loaderContainer: {
-    minHeight: "100vh",
-    background: "#060C16",
-    color: "#FAF9F7",
-    fontFamily: "'DM Sans', sans-serif",
-    display: "flex",
-    flexDirection: "column",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: "16px",
-  },
-  spinner: {
-    width: "32px",
-    height: "32px",
-    border: "3px solid #111827",
-    borderTopColor: "#9B2335",
-    borderRadius: "50%",
-    display: "inline-block",
-    animation: "spin 0.8s linear infinite",
-  },
-  loaderText: {
-    fontFamily: "'Cormorant Garamond', serif",
-    fontSize: "1.25rem",
-    color: "#9CA3AF",
-  },
   deniedOverlay: {
     position: "fixed",
     inset: 0,

@@ -77,3 +77,127 @@ export function getUrgencyBadge(urgency?: UrgencyLevel) {
       return { label: "ROUTINE", bg: "bg-blue-900/30", text: "text-blue-400", border: "border-blue-500/30" };
   }
 }
+
+export type CoordinatorQueueKey =
+  | "NEW_UNCLAIMED"
+  | "AWAITING_DONOR_RESPONSE"
+  | "AWAITING_LAB_REVIEW"
+  | "COMPLETED";
+
+export const COORDINATOR_QUEUES: Array<{
+  key: CoordinatorQueueKey;
+  label: string;
+  description: string;
+}> = [
+  {
+    key: "NEW_UNCLAIMED",
+    label: "New / Unclaimed",
+    description: "Unclaimed requests, matching, Gate 2 review, and outreach prep",
+  },
+  {
+    key: "AWAITING_DONOR_RESPONSE",
+    label: "Awaiting Donor Response",
+    description: "Outreach sent — waiting for donor accept or decline",
+  },
+  {
+    key: "AWAITING_LAB_REVIEW",
+    label: "Awaiting Lab / Review",
+    description: "Donor accepted — appointment, lab report PDF review, and C3 release",
+  },
+  {
+    key: "COMPLETED",
+    label: "Completed",
+    description: "Fulfilled, cancelled, or closed requests",
+  },
+];
+
+export function classifyCoordinatorQueue(req: {
+  status?: string;
+  assignedCoordinatorId?: string;
+}): CoordinatorQueueKey {
+  const status = String(req?.status || "").toUpperCase();
+  if (status === "COMPLETED" || status === "CANCELLED" || status === "COORDINATOR_REJECTED") {
+    return "COMPLETED";
+  }
+  if (!req?.assignedCoordinatorId) {
+    return "NEW_UNCLAIMED";
+  }
+  if (
+    status === "OUTREACH_IN_PROGRESS" ||
+    status === "AWAITING_RESPONSES" ||
+    status === "PARTIALLY_ACCEPTED"
+  ) {
+    return "AWAITING_DONOR_RESPONSE";
+  }
+  if (status === "ACCEPTED_FULFILLED" || status === "ESCALATED") {
+    return "AWAITING_LAB_REVIEW";
+  }
+  return "NEW_UNCLAIMED";
+}
+
+export function computeCoordinatorQueueCounts(
+  requests: Array<{ status?: string; assignedCoordinatorId?: string }>
+): Record<CoordinatorQueueKey, number> & { ALL: number } {
+  const counts: Record<CoordinatorQueueKey, number> & { ALL: number } = {
+    ALL: requests.length,
+    NEW_UNCLAIMED: 0,
+    AWAITING_DONOR_RESPONSE: 0,
+    AWAITING_LAB_REVIEW: 0,
+    COMPLETED: 0,
+  };
+  for (const r of requests) {
+    counts[classifyCoordinatorQueue(r)] += 1;
+  }
+  return counts;
+}
+
+export function getCoordinatorNextActionSummary(
+  req: {
+    status?: string;
+    assignedCoordinatorId?: string;
+    candidates?: any[];
+    clinicalMatchingStatus?: { status?: string };
+    clinicalEvents?: any[];
+  },
+  reports: any[] = []
+): string {
+  const status = String(req?.status || "").toUpperCase();
+  if (status === "COMPLETED") return "Completed — C1–C4 milestones finalized";
+  if (status === "CANCELLED") return "Cancelled";
+  if (status === "COORDINATOR_REJECTED") return "Rejected by coordinator";
+
+  if (!req?.assignedCoordinatorId) {
+    return "Claim request (C1: Claim Request)";
+  }
+  const isAntibodyReview =
+    status === "PENDING_COORDINATOR_REVIEW" &&
+    (req.clinicalMatchingStatus?.status === "REVIEW" ||
+      req.clinicalMatchingStatus?.status === "BLOCKED");
+  if (isAntibodyReview) {
+    return "Verify antibody screen & run matching";
+  }
+  if (status === "CREATED" || status === "MATCHING") {
+    return "Run Top-5 Matching";
+  }
+  if (status === "PENDING_COORDINATOR_REVIEW" && (req.candidates || []).length > 0) {
+    return "Approve selected donor(s)";
+  }
+  if (status === "COORDINATOR_APPROVED" || status === "OUTREACH_PENDING") {
+    return "Send outreach to approved donor";
+  }
+  if (status === "OUTREACH_IN_PROGRESS" || status === "AWAITING_RESPONSES" || status === "PARTIALLY_ACCEPTED") {
+    return "Awaiting donor Accept / Decline";
+  }
+  const pendingDecisions = (reports || []).filter((rp) => !rp?.coordinatorDecision).length;
+  if (pendingDecisions > 0) {
+    return "Review Pre-Lab PDF & record decision";
+  }
+  const authorizedUnits = (req.clinicalEvents || []).filter((e) => e.type === "UNIT_AUTHORIZED");
+  if ((status === "ACCEPTED_FULFILLED" || status === "ESCALATED") && authorizedUnits.length > 0) {
+    return "Complete Request (C3 release ready)";
+  }
+  if (status === "ACCEPTED_FULFILLED") {
+    return "Schedule appointment / await Lab pre-lab report";
+  }
+  return "Monitor workflow";
+}

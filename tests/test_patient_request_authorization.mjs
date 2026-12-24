@@ -209,6 +209,68 @@ test("SOS requires a patient or coordinator session and uses the stored patient 
   assert.equal(data.request.input.patientName, "Synthetic SOS");
   assert.equal(data.request.input.bloodGroup, "A+");
   assert.deepEqual(data.request.input.antibodyHistory, ["Kell"]);
+  assert.equal(data.notification.notifiedCount, 0);
+});
+
+test("SOS forwards demo/org/site scope, resolves supplied valid city/coords, and never remains stuck in MATCHING", async () => {
+  const prevDemoMode = process.env.ENABLE_DEMO_MODE;
+  process.env.ENABLE_DEMO_MODE = "true";
+  try {
+    const db = await getDb();
+    const patientId = `PAT-DEMO-SOS-${Date.now()}`;
+    await db.collection("patients").insertOne({
+      patientId,
+      firstName: "Demo",
+      lastName: "Patient",
+      bloodGroup: "B+",
+      city: "Demo City",
+      hospital: "Demo Centre",
+      isDemo: true,
+      organizationId: "ORG-DEMO-LOCAL",
+      orgId: "ORG-DEMO-LOCAL",
+      siteId: "SITE-DEMO-01",
+      antibodyHistory: [],
+      antibodyHistoryStatus: "not_recorded",
+    });
+    const demoPatientToken = await signJWT(
+      {
+        userId: patientId,
+        role: "patient",
+        isDemo: true,
+        organizationId: "ORG-DEMO-LOCAL",
+        orgId: "ORG-DEMO-LOCAL",
+        siteId: "SITE-DEMO-01",
+      },
+      JWT_SECRET
+    );
+
+    // Without valid coords ("Demo City"), matching error must NOT leave request stuck in MATCHING
+    const fallbackRes = await emergencyPost(
+      await request(
+        "http://localhost/api/request-donor",
+        "POST",
+        { patientId },
+        demoPatientToken
+      )
+    );
+    assert.equal(fallbackRes.status, 201);
+    const fallbackBody = await fallbackRes.json();
+    assert.equal(fallbackBody.status, "PENDING_COORDINATOR_REVIEW");
+    assert.equal(fallbackBody.request.isDemo, true);
+    assert.equal(fallbackBody.request.organizationId, "ORG-DEMO-LOCAL");
+    assert.equal(fallbackBody.request.siteId, "SITE-DEMO-01");
+    assert.equal(fallbackBody.notification.notifiedCount, 0);
+
+    // Cross-boundary real patient token targeting demo patient must fail closed
+    const realPatientToken = await signJWT({ userId: patientId, role: "patient" }, JWT_SECRET);
+    const mismatchRes = await emergencyPost(
+      await request("http://localhost/api/request-donor", "POST", { patientId }, realPatientToken)
+    );
+    assert.equal(mismatchRes.status, 403);
+  } finally {
+    if (prevDemoMode === undefined) delete process.env.ENABLE_DEMO_MODE;
+    else process.env.ENABLE_DEMO_MODE = prevDemoMode;
+  }
 });
 
 test("recovery repairs pending signup when initial request already persisted before completion update", async () => {

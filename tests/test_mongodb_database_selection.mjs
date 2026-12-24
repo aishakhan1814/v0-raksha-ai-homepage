@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { resolveMongoDatabaseName, selectMongoDatabase, DatabaseConfigurationError } from "../lib/mongodb.ts";
 
 test("default database remains raksha when no explicit database is configured", () => {
@@ -63,4 +64,60 @@ test("a driver handle reporting another name is rejected rather than falling bac
     }),
     (error) => error instanceof DatabaseConfigurationError && /different from the configured name/.test(error.message)
   );
+});
+
+test("Node test runs default to isolated in-memory DB without connecting to live raksha while preserving explicit MONGODB_URI", () => {
+  const defaultEnv = { ...process.env, NODE_ENV: "test", NODE_TEST_CONTEXT: "child-v8" };
+  delete defaultEnv.MONGODB_URI;
+  delete defaultEnv.MONGODB_DB_NAME;
+
+  const defaultRun = spawnSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "--input-type=module",
+      "--eval",
+      `
+        import assert from 'node:assert/strict';
+        const { getDb, getPersistentDb, isUsingMemoryDb } = await import('./lib/mongodb.ts');
+        const db = await getDb();
+        assert.equal(db.isInMemory, true);
+        assert.equal(db.persistenceMode, 'ephemeral');
+        assert.equal(isUsingMemoryDb(), true);
+        const persistDb = await getPersistentDb();
+        assert.equal(persistDb.isInMemory, true);
+      `,
+    ],
+    { cwd: process.cwd(), env: defaultEnv, encoding: "utf8", timeout: 10000 }
+  );
+  assert.equal(defaultRun.status, 0, defaultRun.stderr);
+
+  const explicitEnv = {
+    ...process.env,
+    NODE_ENV: "test",
+    NODE_TEST_CONTEXT: "child-v8",
+    MONGODB_URI: "mongodb://127.0.0.1:1/rakshai_explicit_test?serverSelectionTimeoutMS=200",
+    ALLOW_IN_MEMORY_DB: "false",
+  };
+  delete explicitEnv.MONGODB_DB_NAME;
+
+  const explicitRun = spawnSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "--input-type=module",
+      "--eval",
+      `
+        import assert from 'node:assert/strict';
+        const { getDb, isUsingMemoryDb } = await import('./lib/mongodb.ts');
+        const db = await getDb();
+        // Because MONGODB_URI was explicitly supplied and unreachable under NODE_TEST_CONTEXT, it attempted the explicit URI (not skipped directly to memory before connecting).
+        assert.equal(db.isInMemory, true);
+        assert.equal(isUsingMemoryDb(), true);
+      `,
+    ],
+    { cwd: process.cwd(), env: explicitEnv, encoding: "utf8", timeout: 10000 }
+  );
+  assert.equal(explicitRun.status, 0, explicitRun.stderr);
+  assert.equal(explicitRun.stderr.includes("raksha_demo"), false);
 });

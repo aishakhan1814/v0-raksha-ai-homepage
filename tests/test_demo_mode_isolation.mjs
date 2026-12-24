@@ -27,7 +27,8 @@ import { POST as crossmatchPost } from "../app/api/coordination/requests/[reques
 import { POST as authorizeUnitPost } from "../app/api/coordination/requests/[requestId]/authorize-unit/route.ts";
 import { POST as completePost } from "../app/api/coordination/requests/[requestId]/complete/route.ts";
 import { GET as timelineGet, buildSanitizedTimelineForRequest } from "../app/api/patient/[patientId]/timeline/route.ts";
-import { GET as listRequestsGet } from "../app/api/coordination/requests/route.ts";
+import { GET as listRequestsGet, POST as createRequestPost } from "../app/api/coordination/requests/route.ts";
+import { POST as matchesPost } from "../app/api/coordination/requests/[requestId]/matches/route.ts";
 import { GET as getRequestByIdGet } from "../app/api/coordination/requests/[requestId]/route.ts";
 import { POST as prepareWalkthroughPost } from "../app/api/demo/prepare-walkthrough/route.ts";
 import { isLocalDemoClientEnabled, isPublicAuthRoute } from "../lib/demo/route-guard.ts";
@@ -635,4 +636,276 @@ test("blood_centre/lab scoped request reads and patient ownership isolation work
     if (prevDemo === undefined) delete process.env.ENABLE_DEMO_MODE;
     else process.env.ENABLE_DEMO_MODE = prevDemo;
   }
+});
+
+test("Demo Portals navigation hub and portal shells keep Donor/Coordinator/Lab entry points, role labels, Sign Out, and isolation intact", () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  const demoPageSrc = fs.readFileSync(path.join(repoRoot, "app/demo/page.tsx"), "utf8");
+  const shellSrc = fs.readFileSync(path.join(repoRoot, "components/demo/demo-workspace-shell.tsx"), "utf8");
+  const donorPageSrc = fs.readFileSync(path.join(repoRoot, "app/dashboard/donor/page.tsx"), "utf8");
+  const coordPageSrc = fs.readFileSync(path.join(repoRoot, "app/demo/coordinator/page.tsx"), "utf8");
+  const labPageSrc = fs.readFileSync(path.join(repoRoot, "app/demo/lab/page.tsx"), "utf8");
+  const navbarSrc = fs.readFileSync(path.join(repoRoot, "components/raksha/navbar.tsx"), "utf8");
+  const signinSrc = fs.readFileSync(path.join(repoRoot, "app/signin/page.tsx"), "utf8");
+  const notifPanelSrc = fs.readFileSync(
+    path.join(repoRoot, "components/notifications/in-app-notification-panel.tsx"),
+    "utf8"
+  );
+
+  // 1. Primary Demo Portals chooser defines Donor, Coordinator, and Lab cards without leaking passwords
+  assert.match(demoPageSrc, /<h1[^>]*>Demo Portals<\/h1>/);
+  assert.match(demoPageSrc, /PRIMARY_DEMO_PORTALS/);
+  for (const roleKey of ['key: "donor"', 'key: "coordinator"', 'key: "lab"']) {
+    assert.ok(shellSrc.includes(roleKey), `PRIMARY_DEMO_PORTALS missing ${roleKey}`);
+  }
+  for (const label of ["Donor Portal", "Coordinator Portal", "Lab Portal", "/signin?accountType=donor", "/demo/coordinator", "/demo/lab"]) {
+    assert.ok(shellSrc.includes(label), `demo-workspace-shell missing ${label}`);
+  }
+
+  // 2. Role, Portal Name, consistent Sign Out, and Demo Portals return links visible in all 3 portals
+  assert.match(shellSrc, /Current Role:/);
+  assert.match(shellSrc, /href="\/demo"/);
+  assert.match(shellSrc, /Sign Out/);
+  assert.match(shellSrc, /user\.role !== requiredRole/);
+
+  assert.match(donorPageSrc, /Donor Portal/);
+  assert.match(donorPageSrc, /Role: donor/);
+  assert.match(donorPageSrc, /href="\/demo"/);
+  assert.match(donorPageSrc, /Sign Out/);
+  assert.match(donorPageSrc, /Notifications \(\{unreadCount\} unread\)/);
+  assert.match(donorPageSrc, /pollIntervalMs:\s*5000/);
+
+  // 3. Coordinator and Lab next-action clarity, queue refactor, Donor clean layout, and Notification unread badge
+  assert.match(coordPageSrc, /Next Action:/);
+  assert.match(coordPageSrc, /pollIntervalMs:\s*5000/);
+  assert.match(coordPageSrc, /Back to Queue/);
+  assert.match(coordPageSrc, /COORDINATOR_QUEUES/);
+  assert.match(coordPageSrc, /Shortlist & Gate 2/);
+  assert.match(coordPageSrc, /Appointment & Prep/);
+  assert.match(coordPageSrc, /Pre-Lab & Decision/);
+  assert.match(labPageSrc, /Next Action:/);
+  assert.match(notifPanelSrc, /\{unreadCount\} unread/);
+  assert.match(notifPanelSrc, /Auto-sync 5s/);
+  assert.match(donorPageSrc, /Action required/);
+  assert.match(donorPageSrc, /Notification History/);
+  assert.match(donorPageSrc, /from "lucide-react"/);
+  assert.equal(donorPageSrc.includes("ðŸ"), false, "Donor dashboard must not contain UTF-8 mojibake");
+  assert.equal(donorPageSrc.includes("â†"), false, "Donor dashboard must not contain mojibake arrows");
+
+  // 4. Homepage navbar and Sign-In gate Demo Portals link strictly behind isLocalDemoClientEnabled
+  assert.match(navbarSrc, /isLocalDemoClientEnabled/);
+  assert.match(navbarSrc, /href="\/demo"/);
+  assert.match(navbarSrc, /Demo Portals/);
+  assert.match(signinSrc, /isLocalDemoClientEnabled/);
+  assert.match(signinSrc, /accountType/);
+  assert.match(signinSrc, /href="\/demo"/);
+
+  // 5. Never expose demo account password in any modified client component
+  for (const src of [demoPageSrc, shellSrc, donorPageSrc, coordPageSrc, labPageSrc, navbarSrc, signinSrc]) {
+    assert.equal(src.includes("RakshAI-LocalDemo"), false);
+  }
+});
+
+test("Demo patient blood-request creation preserves demo scope, ownership, coordinator queue visibility, timeline history, and Gate 2 verification", async () => {
+  process.env.ENABLE_DEMO_MODE = "true";
+  const db = await getPersistentDb();
+  const store = new CoordinationStore({ dataDir: testDataDir, dbProvider: async () => db });
+  const engine = new CoordinationEngine(store, new NotificationDispatcher({ provider: new MockNotificationProvider(), store }));
+  setCoordinationEngineForTesting(engine);
+
+  const demoPassword = "TestOnlyDemoPassword123!";
+  await seedDemoData({ db, demoPassword });
+
+  // Seed one eligible Hyderabad demo donor matching O+
+  await db.collection("donors").updateOne(
+    { donorId: "DNR-DEMO-HYD-101" },
+    {
+      $set: {
+        donorId: "DNR-DEMO-HYD-101",
+        firstName: "Aarav",
+        lastName: "Sharma",
+        phone: "+919000010199",
+        email: "demo.hyd101@demo.rakshai.local",
+        bloodType: "O+",
+        bloodGroup: "O+",
+        city: "Jubilee Hills, Hyderabad",
+        latitude: 17.4165,
+        longitude: 78.4382,
+        hasConditions: "no",
+        donationHistoryType: "FIRST_TIME",
+        consentNotify: true,
+        organizationId: DEMO_ORG_ID,
+        orgId: DEMO_ORG_ID,
+        siteId: DEMO_SITE_ID,
+        isDemo: true,
+        demoLabel: "SIMULATED_ACADEMIC_DEMO",
+      },
+    },
+    { upsert: true }
+  );
+
+  const signInRes = await signinPost(
+    new Request("http://local/api/auth/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        identifier: "demo.patient@demo.rakshai.local",
+        password: demoPassword,
+        accountType: "patient",
+      }),
+    })
+  );
+  assert.equal(signInRes.status, 200);
+  const patCookie = extractCookie(signInRes);
+
+  const coordSignInRes = await signinPost(
+    new Request("http://local/api/auth/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        identifier: "demo.coordinator@demo.rakshai.local",
+        password: demoPassword,
+        accountType: "coordinator",
+      }),
+    })
+  );
+  assert.equal(coordSignInRes.status, 200);
+  const coordCookie = extractCookie(coordSignInRes);
+
+  // Patient cannot spoof another patientId on POST /api/coordination/requests -> 403
+  const spoofPatientRes = await createRequestPost(
+    new Request("http://local/api/coordination/requests", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: patCookie },
+      body: JSON.stringify({
+        patientId: "PAT-OTHER-999",
+        patientName: "Demo Patient (Simulated)",
+        bloodGroup: "O+",
+        city: "Jubilee Hills, Hyderabad",
+        hospital: "Apollo Hospitals Jubilee Hills",
+      }),
+    })
+  );
+  assert.equal(spoofPatientRes.status, 403);
+
+  // Demo patient creates a valid blood request reusing POST /api/coordination/requests
+  const createRes = await createRequestPost(
+    new Request("http://local/api/coordination/requests", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: patCookie },
+      body: JSON.stringify({
+        patientId: "PAT-DEMO-001",
+        patientName: "Demo Patient (Simulated)",
+        bloodGroup: "O+",
+        city: "Jubilee Hills, Hyderabad",
+        latitude: 17.4165,
+        longitude: 78.4382,
+        hospital: "Apollo Hospitals Jubilee Hills",
+        unitsRequired: 1,
+        urgency: "URGENT",
+        diagnosis: "Beta Thalassemia Major",
+      }),
+    })
+  );
+  assert.equal(createRes.status, 201);
+  const createdBody = await createRes.json();
+  assert.equal(createdBody.success, true);
+  assert.equal(createdBody.request.isDemo, true);
+  assert.equal(createdBody.request.organizationId, DEMO_ORG_ID);
+  assert.equal(createdBody.request.siteId, DEMO_SITE_ID);
+  assert.equal(createdBody.request.input.patientId, "PAT-DEMO-001");
+  assert.equal(createdBody.request.input.antibodyHistoryStatus, "not_recorded");
+  const createdId = createdBody.request.requestId;
+
+  // Request appears in Demo Coordinator queue and is hidden from real coordinator
+  const coordListRes = await listRequestsGet(
+    new Request("http://local/api/coordination/requests", { headers: { Cookie: coordCookie } })
+  );
+  assert.equal(coordListRes.status, 200);
+  const coordList = await coordListRes.json();
+  assert.ok(coordList.requests.some((r) => r.requestId === createdId));
+
+  const realCoordToken = signJWT(
+    { userId: "COORD-REAL", role: "coordinator", organizationId: "ORG-REAL", siteId: "SITE-REAL", isDemo: false },
+    JWT_SECRET
+  );
+  const realListRes = await listRequestsGet(
+    new Request("http://local/api/coordination/requests", { headers: { Authorization: `Bearer ${realCoordToken}` } })
+  );
+  assert.equal(realListRes.status, 200);
+  const realList = await realListRes.json();
+  assert.equal(realList.requests.some((r) => r.requestId === createdId), false);
+
+  // Request becomes Latest Demo Run in patient timeline while preserving REQ-DEMO-C1C4-001 in previousRuns
+  const tlRes = await timelineGet(
+    new Request("http://local/api/patient/PAT-DEMO-001/timeline", { headers: { Cookie: patCookie } }),
+    { params: Promise.resolve({ patientId: "PAT-DEMO-001" }) }
+  );
+  assert.equal(tlRes.status, 200);
+  const tlBody = await tlRes.json();
+  const partitioned = partitionDemoTimelineRequests(tlBody.requests);
+  assert.equal(partitioned.latestRun?.requestId, createdId);
+  assert.ok(partitioned.previousRuns.some((r) => r.requestId === DEMO_REQUEST_ID));
+
+  // Patient cannot assert negative antibody status via /matches -> 403
+  const patVerifyAttempt = await matchesPost(
+    new Request(`http://local/api/coordination/requests/${createdId}/matches`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: patCookie },
+      body: JSON.stringify({ antibodyHistoryStatus: "negative", antibodyHistory: [] }),
+    }),
+    { params: Promise.resolve({ requestId: createdId }) }
+  );
+  assert.equal(patVerifyAttempt.status, 403);
+
+  // Coordinator matches without verification -> fail-closed Gate 2 review (0 shortlisted)
+  const unverifiedMatch = await matchesPost(
+    new Request(`http://local/api/coordination/requests/${createdId}/matches`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: coordCookie },
+      body: JSON.stringify({ maxCandidates: 5, maxDistanceKm: 100 }),
+    }),
+    { params: Promise.resolve({ requestId: createdId }) }
+  );
+  assert.equal(unverifiedMatch.status, 200);
+  const unverifiedBody = await unverifiedMatch.json();
+  assert.equal(unverifiedBody.request.candidates.length, 0);
+  assert.equal(unverifiedBody.request.clinicalMatchingStatus?.status, "REVIEW");
+
+  // Coordinator verifies negative antibody screen and reruns matching -> DNR-DEMO-HYD-101 shortlisted
+  const verifiedMatch = await matchesPost(
+    new Request(`http://local/api/coordination/requests/${createdId}/matches`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: coordCookie },
+      body: JSON.stringify({
+        maxCandidates: 5,
+        maxDistanceKm: 100,
+        antibodyHistoryStatus: "negative",
+        antibodyHistory: [],
+      }),
+    }),
+    { params: Promise.resolve({ requestId: createdId }) }
+  );
+  assert.equal(verifiedMatch.status, 200);
+  const verifiedBody = await verifiedMatch.json();
+  assert.equal(verifiedBody.request.clinicalMatchingStatus?.status, "READY");
+  assert.ok(verifiedBody.request.candidates.some((c) => c.donorId === "DNR-DEMO-HYD-101"));
+
+  // UI integration check on demo patient dashboard & reusable form
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  const patientDemoPageSrc = fs.readFileSync(path.join(repoRoot, "app/demo/patient/page.tsx"), "utf8");
+  const formSrc = fs.readFileSync(path.join(repoRoot, "components/patient/patient-blood-request-form.tsx"), "utf8");
+  assert.match(patientDemoPageSrc, /Create Blood Request/);
+  assert.match(patientDemoPageSrc, /PatientBloodRequestForm/);
+  assert.match(patientDemoPageSrc, /Request History/);
+  assert.match(patientDemoPageSrc, /Open Timeline/);
+  assert.match(formSrc, /\/api\/coordination\/requests/);
+  assert.match(formSrc, /ABO_COMPATIBILITY_TABLE/);
+
+  const origPatientPageSrc = fs.readFileSync(path.join(repoRoot, "app/dashboard/patient/page.tsx"), "utf8");
+  assert.match(origPatientPageSrc, /Create Blood Request/);
+  assert.match(origPatientPageSrc, /PatientBloodRequestForm/);
+  assert.match(origPatientPageSrc, /from "lucide-react"/);
+  assert.equal(origPatientPageSrc.includes("ðŸ"), false, "Original patient dashboard must not contain mojibake");
+  assert.equal(origPatientPageSrc.includes("âŠž"), false, "Original patient dashboard must not contain mojibake");
 });

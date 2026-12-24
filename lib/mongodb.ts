@@ -13,13 +13,33 @@ function matchQuery(doc: any, query: any): boolean {
       if (!(value as any[]).some((subQuery) => matchQuery(doc, subQuery))) return false;
       continue;
     }
-    if (value && typeof value === "object" && (value as any).$regex) {
-      try {
-        if (!new RegExp((value as any).$regex).test(String(doc[key] || ""))) return false;
-      } catch {
-        return false;
-      }
+    if (key === "$and" && Array.isArray(value)) {
+      if (!(value as any[]).every((subQuery) => matchQuery(doc, subQuery))) return false;
       continue;
+    }
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const ops = value as Record<string, any>;
+      if ("$regex" in ops) {
+        try {
+          if (!new RegExp(ops.$regex, ops.$options || "").test(String(doc[key] || ""))) return false;
+        } catch {
+          return false;
+        }
+        continue;
+      }
+      if ("$in" in ops && Array.isArray(ops.$in)) {
+        if (!ops.$in.includes(doc[key])) return false;
+        continue;
+      }
+      if ("$ne" in ops) {
+        if (doc[key] === ops.$ne) return false;
+        continue;
+      }
+      if ("$exists" in ops) {
+        const exists = doc[key] !== undefined;
+        if (Boolean(ops.$exists) !== exists) return false;
+        continue;
+      }
     }
     if (doc[key] !== value) return false;
   }
@@ -161,18 +181,41 @@ class InMemoryCollection {
 
   find(query: any = {}) {
     const matched = this.docs.filter((doc) => matchQuery(doc, query));
+    const sortDocs = (docs: any[], sortSpec: Record<string, number> = {}) => {
+      const entries = Object.entries(sortSpec);
+      if (entries.length === 0) return docs;
+      return [...docs].sort((a, b) => {
+        for (const [field, dir] of entries) {
+          const av = a?.[field];
+          const bv = b?.[field];
+          if (av === bv) continue;
+          if (av === undefined || av === null) return dir >= 0 ? -1 : 1;
+          if (bv === undefined || bv === null) return dir >= 0 ? 1 : -1;
+          if (av < bv) return dir >= 0 ? -1 : 1;
+          if (av > bv) return dir >= 0 ? 1 : -1;
+        }
+        return 0;
+      });
+    };
     return {
       toArray: async () => matched.map((doc) => JSON.parse(JSON.stringify(doc))),
       limit: (n: number) => ({
         toArray: async () => matched.slice(0, n).map((doc) => JSON.parse(JSON.stringify(doc)))
       }),
-      sort: () => ({
-        toArray: async () => matched.map((doc) => JSON.parse(JSON.stringify(doc))),
-        limit: (n: number) => ({
-          toArray: async () => matched.slice(0, n).map((doc) => JSON.parse(JSON.stringify(doc)))
-        }),
-      })
+      sort: (sortSpec: Record<string, number> = {}) => {
+        const sorted = sortDocs(matched, sortSpec);
+        return {
+          toArray: async () => sorted.map((doc) => JSON.parse(JSON.stringify(doc))),
+          limit: (n: number) => ({
+            toArray: async () => sorted.slice(0, n).map((doc) => JSON.parse(JSON.stringify(doc)))
+          }),
+        };
+      }
     };
+  }
+
+  async createIndex() {
+    return `${this.name}_idx`;
   }
 
   async insertOne(doc: any) {
@@ -193,14 +236,18 @@ class InMemoryCollection {
     this.ensureTestWrite();
     const index = this.docs.findIndex((doc) => matchQuery(doc, filter));
     if (index >= 0) {
-      if (update.$set) Object.assign(this.docs[index], update.$set);
-      return { matchedCount: 1, modifiedCount: 1, acknowledged: true };
+      if (update.$set) Object.assign(this.docs[index], JSON.parse(JSON.stringify(update.$set)));
+      return { matchedCount: 1, modifiedCount: 1, upsertedCount: 0, acknowledged: true };
     }
     if (options.upsert && (update.$setOnInsert || update.$set)) {
-      await this.insertOne({ ...filter, ...(update.$setOnInsert || update.$set) });
-      return { matchedCount: 0, upsertedCount: 1, acknowledged: true };
+      const inserted = await this.insertOne({
+        ...filter,
+        ...(update.$setOnInsert ? JSON.parse(JSON.stringify(update.$setOnInsert)) : {}),
+        ...(update.$set ? JSON.parse(JSON.stringify(update.$set)) : {}),
+      });
+      return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: inserted.insertedId, acknowledged: true };
     }
-    return { matchedCount: 0, modifiedCount: 0, acknowledged: true };
+    return { matchedCount: 0, modifiedCount: 0, upsertedCount: 0, acknowledged: true };
   }
 
   async countDocuments(query: any = {}) {
@@ -265,6 +312,12 @@ async function initClient() {
     databasePersistenceMode = "unavailable";
     console.error("[Database] MONGODB_URI is not configured in production.");
     throw new DatabasePersistenceUnavailableError();
+  }
+
+  if (IS_NODE_TEST_RUNTIME && !configuredUri) {
+    isInMemory = true;
+    databasePersistenceMode = "ephemeral";
+    return { db: () => getMemoryDb() };
   }
   try {
     const mongoModule = await import("mongodb");
