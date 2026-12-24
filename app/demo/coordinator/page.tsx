@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Bell,
   Calendar,
+  Check,
   ChevronRight,
   ClipboardList,
   Droplets,
@@ -451,184 +452,233 @@ function CoordinatorWorkspaceContent({ user }: { user: DemoSessionUser }) {
               {/* Single Request Summary + Primary Actions */}
               <article
                 id={`req-card-${req.requestId}`}
-                className="border border-slate-800 rounded-xl p-5 space-y-4 bg-[#0B1626]"
+                className="border border-slate-800 rounded-xl p-5 sm:p-6 space-y-5 bg-[#0B1626]"
               >
-                <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-base sm:text-lg font-bold text-white">
+                {/* Clean Request Header: ID & status badges first */}
+                <div className="flex flex-col gap-4 pb-4 border-b border-slate-800/90">
+                  <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="font-mono text-base sm:text-xl font-bold text-white tracking-tight">
                         {req.requestId}
                       </span>
                       <span
-                        className={`px-2.5 py-0.5 rounded text-xs font-semibold ${getStatusPillClass(
+                        className={`px-2.5 py-0.5 rounded-md text-xs font-semibold ${getStatusPillClass(
                           req.status
                         )}`}
                       >
                         {req.status}
                       </span>
                       <span
-                        className={`px-2 py-0.5 rounded text-xs font-semibold ${getUrgencyPillClass(
+                        className={`px-2.5 py-0.5 rounded-md text-xs font-semibold ${getUrgencyPillClass(
                           req.input?.urgency
                         )}`}
                       >
                         {req.input?.urgency || "ROUTINE"}
                       </span>
-                      <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 text-xs font-semibold">
+                      <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-200 text-[11px] font-semibold">
                         SIMULATED
                       </span>
                     </div>
-                    <p className="text-sm text-slate-200">
-                      Patient: <strong>{req.input?.patientName}</strong> ({req.input?.patientId}) ·
-                      Blood Group: <strong className="text-teal-300">{req.input?.bloodGroup}</strong>{" "}
-                      · Units: {req.input?.unitsRequired || 1} · {req.input?.hospital}
-                    </p>
-                    <p className="text-xs text-slate-400">
+
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        onClick={() =>
+                          void runAction(
+                            "C1 Assign Coordinator",
+                            `/api/coordination/requests/${req.requestId}/assign`,
+                            {},
+                            `Claim request ${req.requestId} as ${user.userId}?`
+                          )
+                        }
+                        disabled={!canClaim || Boolean(busyAction)}
+                        className={
+                          req.assignedCoordinatorId
+                            ? "px-3.5 py-2 rounded-lg border border-teal-500/35 bg-teal-950/25 text-teal-200 text-xs sm:text-sm font-semibold disabled:opacity-75"
+                            : "px-4 py-2 rounded-lg bg-[#2CA8A0] text-[#07111E] text-xs sm:text-sm font-bold hover:opacity-90 disabled:opacity-40"
+                        }
+                      >
+                        {req.assignedCoordinatorId ? "C1: Claimed" : "C1: Claim Request"}
+                      </button>
+
+                      {canMatch && (
+                        <button
+                          onClick={() =>
+                            void runAction(
+                              "Generate Matches",
+                              `/api/coordination/requests/${req.requestId}/matches`,
+                              { maxCandidates: 5, maxDistanceKm: 100 }
+                            )
+                          }
+                          disabled={Boolean(busyAction)}
+                          className="px-4 py-2 rounded-lg bg-[#2CA8A0] text-[#07111E] text-xs sm:text-sm font-bold hover:opacity-90 disabled:opacity-40"
+                        >
+                          Run Top-5 Matching
+                        </button>
+                      )}
+
+                      {canApprove && (
+                        <button
+                          onClick={() =>
+                            void runAction(
+                              "Approve Selected Donor(s)",
+                              `/api/coordination/requests/${req.requestId}/review`,
+                              {
+                                action: "APPROVE",
+                                selectedDonorIds:
+                                  selectedIds.length > 0
+                                    ? selectedIds
+                                    : [req.candidates[0].donorId],
+                                notes: "Coordinator approved canonical shortlist selection",
+                              }
+                            )
+                          }
+                          disabled={Boolean(busyAction) || selectedIds.length === 0}
+                          className="px-4 py-2 rounded-lg bg-emerald-500 text-[#07111E] text-xs sm:text-sm font-bold hover:bg-emerald-400 disabled:opacity-40"
+                        >
+                          Approve Selected ({selectedIds.length})
+                        </button>
+                      )}
+
+                      {canOutreach && (
+                        <button
+                          onClick={() =>
+                            void runAction(
+                              "Dispatch Mock & In-App Outreach",
+                              `/api/coordination/requests/${req.requestId}/outreach`,
+                              {
+                                idempotencyKey: `OUTREACH-${req.requestId}-${(
+                                  req.approvedCandidateIds || []
+                                ).join("-")}`,
+                              }
+                            )
+                          }
+                          disabled={Boolean(busyAction)}
+                          className="px-4 py-2 rounded-lg bg-[#2CA8A0] text-[#07111E] text-xs sm:text-sm font-bold hover:opacity-90 disabled:opacity-40"
+                        >
+                          Send Outreach
+                        </button>
+                      )}
+
+                      <button
+                        onClick={() =>
+                          void runAction(
+                            "Complete Request",
+                            `/api/coordination/requests/${req.requestId}/complete`,
+                            { notes: "Completed in Coordinator Demo Workspace" },
+                            `Transition ${req.requestId} to COMPLETED?`
+                          )
+                        }
+                        disabled={!canComplete || Boolean(busyAction)}
+                        className={
+                          canComplete
+                            ? "px-4 py-2 rounded-lg bg-emerald-500 text-[#07111E] text-xs sm:text-sm font-bold hover:bg-emerald-400 disabled:opacity-40"
+                            : "px-3.5 py-2 rounded-lg border border-slate-700 bg-[#07111E] text-slate-400 text-xs sm:text-sm font-semibold disabled:opacity-50"
+                        }
+                      >
+                        Complete Request
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Primary Clinical Summary Grid: Patient, Blood Group, Units, Hospital */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 rounded-lg border border-slate-800/90 bg-[#07111E]/75 p-3.5 text-xs sm:text-sm">
+                    <div className="min-w-0">
+                      <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                        Patient
+                      </div>
+                      <div className="font-semibold text-white mt-0.5 truncate">
+                        {req.input?.patientName}
+                      </div>
+                      <div className="font-mono text-xs text-slate-400">{req.input?.patientId}</div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                        Blood Group
+                      </div>
+                      <div className="font-mono text-base font-bold text-[#2CA8A0] mt-0.5">
+                        {req.input?.bloodGroup}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                        Units Required
+                      </div>
+                      <div className="font-semibold text-white mt-0.5">
+                        {req.input?.unitsRequired || 1} unit
+                        {(req.input?.unitsRequired || 1) === 1 ? "" : "s"}
+                      </div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                        Hospital
+                      </div>
+                      <div className="font-semibold text-white mt-0.5">
+                        {req.input?.hospital || "—"}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Quieter Scope & Assignment Metadata */}
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-400 px-1">
+                    <span>
                       Org/Site:{" "}
                       <code className="text-slate-300">
                         {req.organizationId || req.orgId || "ORG-DEMO-LOCAL"} /{" "}
                         {req.siteId || "SITE-DEMO-01"}
-                      </code>{" "}
-                      · Assigned Coordinator:{" "}
+                      </code>
+                    </span>
+                    <span>
+                      Assigned Coordinator:{" "}
                       <code className="text-slate-300">
                         {req.assignedCoordinatorId || "Unassigned"}
                       </code>
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      onClick={() =>
-                        void runAction(
-                          "C1 Assign Coordinator",
-                          `/api/coordination/requests/${req.requestId}/assign`,
-                          {},
-                          `Claim request ${req.requestId} as ${user.userId}?`
-                        )
-                      }
-                      disabled={!canClaim || Boolean(busyAction)}
-                      className="px-3.5 py-2 rounded-lg bg-[#2CA8A0] text-[#07111E] text-xs sm:text-sm font-semibold disabled:opacity-40"
-                    >
-                      {req.assignedCoordinatorId ? "C1: Claimed" : "C1: Claim Request"}
-                    </button>
-
-                    {canMatch && (
-                      <button
-                        onClick={() =>
-                          void runAction(
-                            "Generate Matches",
-                            `/api/coordination/requests/${req.requestId}/matches`,
-                            { maxCandidates: 5, maxDistanceKm: 100 }
-                          )
-                        }
-                        disabled={Boolean(busyAction)}
-                        className="px-3.5 py-2 rounded-lg bg-[#2CA8A0] text-[#07111E] text-xs sm:text-sm font-semibold disabled:opacity-40"
-                      >
-                        Run Top-5 Matching
-                      </button>
-                    )}
-
-                    {canApprove && (
-                      <button
-                        onClick={() =>
-                          void runAction(
-                            "Approve Selected Donor(s)",
-                            `/api/coordination/requests/${req.requestId}/review`,
-                            {
-                              action: "APPROVE",
-                              selectedDonorIds:
-                                selectedIds.length > 0
-                                  ? selectedIds
-                                  : [req.candidates[0].donorId],
-                              notes: "Coordinator approved canonical shortlist selection",
-                            }
-                          )
-                        }
-                        disabled={Boolean(busyAction) || selectedIds.length === 0}
-                        className="px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-xs sm:text-sm font-semibold hover:bg-emerald-500 disabled:opacity-40"
-                      >
-                        Approve Selected ({selectedIds.length})
-                      </button>
-                    )}
-
-                    {canOutreach && (
-                      <button
-                        onClick={() =>
-                          void runAction(
-                            "Dispatch Mock & In-App Outreach",
-                            `/api/coordination/requests/${req.requestId}/outreach`,
-                            {
-                              idempotencyKey: `OUTREACH-${req.requestId}-${(
-                                req.approvedCandidateIds || []
-                              ).join("-")}`,
-                            }
-                          )
-                        }
-                        disabled={Boolean(busyAction)}
-                        className="px-3.5 py-2 rounded-lg bg-cyan-600 text-white text-xs sm:text-sm font-semibold hover:bg-cyan-500 disabled:opacity-40"
-                      >
-                        Send Outreach
-                      </button>
-                    )}
-
-                    <button
-                      onClick={() =>
-                        void runAction(
-                          "Complete Request",
-                          `/api/coordination/requests/${req.requestId}/complete`,
-                          { notes: "Completed in Coordinator Demo Workspace" },
-                          `Transition ${req.requestId} to COMPLETED?`
-                        )
-                      }
-                      disabled={!canComplete || Boolean(busyAction)}
-                      className="px-3.5 py-2 rounded-lg border border-emerald-400/50 bg-emerald-950/30 text-emerald-200 text-xs sm:text-sm font-semibold disabled:opacity-40"
-                    >
-                      Complete Request
-                    </button>
+                    </span>
                   </div>
                 </div>
 
-                {/* Prominent Next Action Prompt */}
-                <div className="rounded-lg border border-teal-500/40 bg-[#07111E] px-4 py-3 text-xs sm:text-sm text-slate-100">
-                  <strong className="text-teal-300 uppercase tracking-wider text-xs mr-2">
+                {/* Separated Next Action Callout */}
+                <div className="rounded-lg border border-teal-500/40 bg-[#07111E] px-4 py-3.5 text-xs sm:text-sm text-slate-100 leading-relaxed">
+                  <strong className="text-[#2CA8A0] uppercase tracking-wider text-xs mr-2">
                     Next Action:
                   </strong>
                   <span>{nextStepHint}</span>
                 </div>
 
-                {/* Compact C1–C4 Progress Indicator */}
-                <WorkflowProgressBar status={req.status} />
+                {/* C1–C4 Progress Indicator & Workflow Tabs with Breathing Room */}
+                <div className="space-y-4 pt-1">
+                  <WorkflowProgressBar status={req.status} />
 
-                {/* Section Tabs for Uncluttered Workspace */}
-                <div
-                  role="tablist"
-                  aria-label="Request detail sections"
-                  className="flex flex-wrap gap-2 pt-1 border-b border-slate-800 pb-3"
-                >
-                  {detailTabs.map((tab) => {
-                    const active = detailTab === tab.id;
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => setDetailTab(tab.id)}
-                        className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors ${
-                          active
-                            ? "bg-[#2CA8A0] text-[#07111E]"
-                            : "border border-slate-800 bg-[#07111E] text-slate-300 hover:bg-slate-800 hover:text-white"
-                        }`}
-                      >
-                        {tab.icon}
-                        <span>{tab.label}</span>
-                        {tab.badge ? (
-                          <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-[#07111E] text-[10px] font-bold">
-                            {tab.badge}
-                          </span>
-                        ) : null}
-                      </button>
-                    );
-                  })}
+                  <div
+                    role="tablist"
+                    aria-label="Request detail sections"
+                    className="flex flex-wrap gap-2.5 pt-2 border-b border-slate-800 pb-4"
+                  >
+                    {detailTabs.map((tab) => {
+                      const active = detailTab === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setDetailTab(tab.id)}
+                          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs sm:text-sm font-semibold transition-colors ${
+                            active
+                              ? "bg-[#2CA8A0] text-[#07111E]"
+                              : "border border-slate-800 bg-[#07111E] text-slate-300 hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0]"
+                          }`}
+                        >
+                          {tab.icon}
+                          <span>{tab.label}</span>
+                          {tab.badge ? (
+                            <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-[#07111E] text-[10px] font-bold">
+                              {tab.badge}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 {/* Active Tab Content */}
@@ -698,15 +748,19 @@ function CoordinatorWorkspaceContent({ user }: { user: DemoSessionUser }) {
                             key={c.donorId}
                             className="flex flex-wrap items-center justify-between gap-2 border border-slate-800/80 rounded-lg px-3 py-2.5 bg-[#0B1626]"
                           >
-                            <label className="flex items-center gap-2.5 cursor-pointer text-xs sm:text-sm">
+                            <label className="flex items-center gap-3 cursor-pointer text-xs sm:text-sm min-w-0">
                               {canApprove && (
-                                <input
-                                  type="checkbox"
-                                  checked={selectedIds.includes(c.donorId)}
-                                  onChange={() =>
-                                    toggleDonorSelection(req.requestId, c.donorId)
-                                  }
-                                />
+                                <span className="relative inline-flex items-center justify-center shrink-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={selectedIds.includes(c.donorId)}
+                                    onChange={() =>
+                                      toggleDonorSelection(req.requestId, c.donorId)
+                                    }
+                                    className="peer appearance-none h-4 w-4 rounded border border-slate-500 bg-[#0A1628] checked:bg-[#2CA8A0] checked:border-[#2CA8A0] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0B1626] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                                  />
+                                  <Check className="pointer-events-none absolute w-3 h-3 text-[#07111E] stroke-[3] opacity-0 peer-checked:opacity-100" />
+                                </span>
                               )}
                               <span className="text-slate-200">
                                 <strong className="text-teal-300">#{idx + 1}</strong>{" "}
@@ -949,67 +1003,108 @@ function CoordinatorWorkspaceContent({ user }: { user: DemoSessionUser }) {
                   return (
                     <div
                       key={req.requestId}
-                      className="rounded-lg border border-slate-800 bg-[#07111E] hover:border-slate-700 p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3"
+                      className="rounded-xl border border-slate-800 bg-[#07111E] hover:border-slate-700 p-4 sm:p-5 space-y-3.5"
                     >
-                      <div className="space-y-1.5 min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-sm font-bold text-white">
+                      {/* Clean Row Header: Request ID + Status first, Open button on right */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+                        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                          <span className="font-mono text-sm sm:text-base font-bold text-white">
                             {req.requestId}
                           </span>
                           <span
-                            className={`px-2 py-0.5 rounded text-[11px] font-semibold ${getStatusPillClass(
+                            className={`px-2.5 py-0.5 rounded-md text-[11px] font-semibold ${getStatusPillClass(
                               req.status
                             )}`}
                           >
                             {req.status}
                           </span>
                           <span
-                            className={`px-2 py-0.5 rounded text-[11px] font-semibold ${getUrgencyPillClass(
+                            className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${getUrgencyPillClass(
                               req.input?.urgency
                             )}`}
                           >
                             {req.input?.urgency || "ROUTINE"}
                           </span>
                           {pendingReports > 0 && (
-                            <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 text-[11px] font-semibold">
+                            <span className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/35 text-amber-200 text-[11px] font-semibold">
                               Pre-Lab Review Needed
                             </span>
                           )}
                         </div>
 
-                        <div className="text-xs sm:text-sm text-slate-200 flex flex-wrap items-center gap-x-3 gap-y-1">
-                          <span>
-                            Patient: <strong>{req.input?.patientName}</strong> (
-                            {req.input?.patientId})
-                          </span>
-                          <span>
-                            Blood Group:{" "}
-                            <strong className="text-teal-300">{req.input?.bloodGroup}</strong> ·{" "}
+                        <button
+                          type="button"
+                          onClick={() => openRequestDetail(req)}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2CA8A0] text-[#07111E] text-xs sm:text-sm font-bold hover:opacity-90 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0]"
+                        >
+                          Open Request
+                          <ChevronRight className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      {/* Primary Clinical Grid: Patient, Blood Group, Units, Hospital */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs sm:text-sm">
+                        <div className="min-w-0">
+                          <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                            Patient
+                          </div>
+                          <div className="text-slate-100 font-semibold truncate">
+                            {req.input?.patientName}{" "}
+                            <span className="font-mono text-xs text-slate-400">
+                              ({req.input?.patientId})
+                            </span>
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                            Blood Group
+                          </div>
+                          <div className="font-mono font-bold text-[#2CA8A0]">
+                            {req.input?.bloodGroup}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                            Units
+                          </div>
+                          <div className="text-slate-100 font-semibold">
                             {req.input?.unitsRequired || 1} unit
                             {(req.input?.unitsRequired || 1) === 1 ? "" : "s"}
+                          </div>
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-[11px] uppercase tracking-wider text-slate-400">
+                            Hospital
+                          </div>
+                          <div className="text-slate-200 truncate">
+                            {req.input?.hospital || "—"}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Quieter Metadata + Separated Next Action */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
+                        <div className="text-slate-400 flex flex-wrap items-center gap-x-4 gap-y-1">
+                          <span>
+                            Org/Site:{" "}
+                            <code className="text-slate-300">
+                              {req.organizationId || req.orgId || "ORG-DEMO-LOCAL"} /{" "}
+                              {req.siteId || "SITE-DEMO-01"}
+                            </code>
                           </span>
-                          <span className="text-slate-400">
+                          <span>
                             Assigned:{" "}
                             <code className="text-slate-300">
                               {req.assignedCoordinatorId || "Unassigned"}
                             </code>
                           </span>
                         </div>
-
-                        <div className="text-xs text-slate-300">
-                          <strong className="text-teal-300">Next Action:</strong> {nextSummary}
+                        <div className="rounded-md border border-teal-500/30 bg-[#0B1626] px-3 py-1.5 text-slate-200">
+                          <strong className="text-[#2CA8A0] uppercase tracking-wider text-[11px] mr-1.5">
+                            Next Action:
+                          </strong>
+                          <span>{nextSummary}</span>
                         </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => openRequestDetail(req)}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#2CA8A0] text-[#07111E] text-xs sm:text-sm font-semibold hover:opacity-90"
-                        >
-                          Open Request
-                          <ChevronRight className="w-4 h-4" />
-                        </button>
                       </div>
                     </div>
                   );

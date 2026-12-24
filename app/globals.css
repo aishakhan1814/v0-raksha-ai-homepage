@@ -92,11 +92,31 @@
 }
 
 @layer base {
+  html {
+    color-scheme: dark;
+    scrollbar-color: #1e3a4c #07111e;
+    scrollbar-width: thin;
+  }
   * {
     @apply border-border outline-ring/50;
   }
   body {
     @apply bg-raksha-deep text-raksha-white;
+  }
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #07111e;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #1e3a4c;
+    border-radius: 4px;
+    border: 1px solid #0a1628;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #2ca8a0;
   }
 }
 

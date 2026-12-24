@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { Calendar, CheckCircle, FileText, Lock, ShieldCheck } from "lucide-react";
+import { Calendar, Check, CheckCircle, FileText, Lock, ShieldCheck } from "lucide-react";
 import { HOSPITAL_APPROVED_PREP_GUIDANCE } from "@/lib/coordination/prep-instructions";
 
 export interface CoordinatorAppointmentSectionProps {
@@ -80,122 +80,223 @@ export function CoordinatorAppointmentSection({
   };
 
   return (
-    <div className="border border-teal-500/30 bg-[#07111E] rounded-lg p-4 space-y-3 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 font-semibold text-teal-200">
-          <Calendar className="w-4 h-4" />
-          <span>Appointment Details & Hospital-Approved Preparation ({requestId})</span>
+    <div className="border border-teal-500/30 bg-[#07111E] rounded-xl p-5 sm:p-6 space-y-5 text-xs sm:text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800">
+        <div className="flex items-center gap-2.5 font-semibold text-teal-200">
+          <Calendar className="w-4 h-4 text-[#2CA8A0] shrink-0" />
+          <span>Appointment Details &amp; Hospital-Approved Preparation ({requestId})</span>
         </div>
         {existingAppointment && (
-          <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 font-semibold">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500/20 border border-emerald-500/35 text-emerald-200 text-xs font-semibold">
+            <CheckCircle className="w-3.5 h-3.5 shrink-0" />
             {existingAppointment.donorConfirmed ? "Donor Confirmed" : "Scheduled · Notified Donor"}
           </span>
         )}
       </div>
 
-      <form onSubmit={handleSubmit} className="space-y-3">
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="block text-slate-400 mb-1">Accepted Donor</label>
-            <select
-              value={activeDonorId}
-              onChange={(e) => setDonorId(e.target.value)}
-              className="w-full rounded border border-slate-700 bg-[#0B1626] px-2.5 py-1.5 text-white"
-            >
-              {acceptedDonors.map((d) => (
-                <option key={d.donorId} value={d.donorId}>
-                  {d.donorId} — {d.donorName || "Accepted Donor"} ({d.bloodGroup || "—"})
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="block text-slate-400 mb-1">Scheduled Date & Time</label>
-            <input
-              type="datetime-local"
-              required
-              value={scheduledLocal}
-              onChange={(e) => setScheduledLocal(e.target.value)}
-              className="w-full rounded border border-slate-700 bg-[#0B1626] px-2.5 py-1.5 text-white"
-            />
-          </div>
-          <div>
-            <label className="block text-slate-400 mb-1">Hospital</label>
-            <input
-              type="text"
-              required
-              value={hospitalName}
-              onChange={(e) => setHospitalName(e.target.value)}
-              className="w-full rounded border border-slate-700 bg-[#0B1626] px-2.5 py-1.5 text-white"
-            />
-          </div>
-          <div>
-            <label className="block text-slate-400 mb-1">Reporting Desk / Blood Centre Bay</label>
-            <input
-              type="text"
-              required
-              value={reportingLocation}
-              onChange={(e) => setReportingLocation(e.target.value)}
-              className="w-full rounded border border-slate-700 bg-[#0B1626] px-2.5 py-1.5 text-white"
-            />
-          </div>
+      {existingAppointment && (
+        <div
+          role="status"
+          className="rounded-lg border border-emerald-500/35 bg-emerald-950/25 px-4 py-3 text-xs sm:text-sm text-emerald-100 leading-relaxed"
+        >
+          <strong className="text-emerald-300">Saved Schedule:</strong>{" "}
+          <span>
+            <code>{existingAppointment.donorId}</code> scheduled for{" "}
+            {existingAppointment.scheduledAt
+              ? new Date(existingAppointment.scheduledAt).toLocaleString()
+              : "upcoming slot"}{" "}
+            at {existingAppointment.reportingLocation || existingAppointment.hospitalName}.{" "}
+            {existingAppointment.donorConfirmed
+              ? "Donor has confirmed attendance."
+              : "Accepted donor has been notified in-app."}
+          </span>
+        </div>
+      )}
+
+      <form onSubmit={handleSubmit} className="space-y-4">
+        {/* Section 1 & 2: Accepted Donor + Appointment Date & Time */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <section className="rounded-lg border border-slate-800 bg-[#0B1626] p-4 space-y-2">
+            <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#2CA8A0]">
+              1. Accepted Donor
+            </h4>
+            <div>
+              <label
+                htmlFor={`appt-donor-${requestId}`}
+                className="block text-xs font-medium text-slate-300 mb-1.5"
+              >
+                Select Accepted Donor
+              </label>
+              <select
+                id={`appt-donor-${requestId}`}
+                value={activeDonorId}
+                onChange={(e) => setDonorId(e.target.value)}
+                style={{ colorScheme: "dark" }}
+                className="w-full rounded-lg border border-slate-700 bg-[#07111E] px-3 py-2 text-xs sm:text-sm text-white outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0] focus-visible:border-[#2CA8A0]"
+              >
+                {acceptedDonors.map((d) => (
+                  <option key={d.donorId} value={d.donorId}>
+                    {d.donorId} — {d.donorName || "Accepted Donor"} ({d.bloodGroup || "—"})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </section>
+
+          <section className="rounded-lg border border-slate-800 bg-[#0B1626] p-4 space-y-2">
+            <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#2CA8A0]">
+              2. Appointment Date &amp; Time
+            </h4>
+            <div>
+              <label
+                htmlFor={`appt-datetime-${requestId}`}
+                className="block text-xs font-medium text-slate-300 mb-1.5"
+              >
+                Scheduled Date &amp; Time
+              </label>
+              <input
+                id={`appt-datetime-${requestId}`}
+                type="datetime-local"
+                required
+                value={scheduledLocal}
+                onChange={(e) => setScheduledLocal(e.target.value)}
+                style={{ colorScheme: "dark" }}
+                className="w-full rounded-lg border border-slate-700 bg-[#07111E] px-3 py-2 text-xs sm:text-sm text-white outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0] focus-visible:border-[#2CA8A0]"
+              />
+            </div>
+          </section>
         </div>
 
-        <div className="space-y-1.5">
-          <div className="text-slate-300 font-semibold">
-            Hospital-Approved Preparation Checklist (Sent to Accepted Donor):
+        {/* Section 3: Reporting Location */}
+        <section className="rounded-lg border border-slate-800 bg-[#0B1626] p-4 space-y-3">
+          <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#2CA8A0]">
+            3. Reporting Location
+          </h4>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label
+                htmlFor={`appt-hospital-${requestId}`}
+                className="block text-xs font-medium text-slate-300 mb-1.5"
+              >
+                Hospital
+              </label>
+              <input
+                id={`appt-hospital-${requestId}`}
+                type="text"
+                required
+                value={hospitalName}
+                onChange={(e) => setHospitalName(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-[#07111E] px-3 py-2 text-xs sm:text-sm text-white outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0] focus-visible:border-[#2CA8A0]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`appt-bay-${requestId}`}
+                className="block text-xs font-medium text-slate-300 mb-1.5"
+              >
+                Reporting Desk / Blood Centre Bay
+              </label>
+              <input
+                id={`appt-bay-${requestId}`}
+                type="text"
+                required
+                value={reportingLocation}
+                onChange={(e) => setReportingLocation(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-[#07111E] px-3 py-2 text-xs sm:text-sm text-white outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0] focus-visible:border-[#2CA8A0]"
+              />
+            </div>
           </div>
-          <div className="grid grid-cols-1 gap-1.5">
+        </section>
+
+        {/* Section 4: Preparation Checklist */}
+        <section className="rounded-lg border border-slate-800 bg-[#0B1626] p-4 space-y-3">
+          <div>
+            <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#2CA8A0]">
+              4. Hospital-Approved Preparation Checklist
+            </h4>
+            <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+              Checked guidance items are sent to the accepted donor with their appointment notification.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5">
             {HOSPITAL_APPROVED_PREP_GUIDANCE.map((item) => (
               <label
                 key={item.id}
-                className="flex items-start gap-2 rounded border border-slate-800 bg-[#0B1626] p-2 cursor-pointer"
+                className="flex items-start gap-3 rounded-lg border border-slate-800 bg-[#07111E] hover:border-slate-700 p-3.5 cursor-pointer transition-colors"
               >
-                <input
-                  type="checkbox"
-                  checked={selectedGuideIds.includes(item.id)}
-                  onChange={() => toggleGuide(item.id)}
-                  className="mt-0.5"
-                />
-                <span>
-                  <strong className="text-white">{item.label}:</strong>{" "}
-                  <span className="text-slate-300">{item.instruction}</span>
+                <span className="relative inline-flex items-center justify-center mt-0.5 shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={selectedGuideIds.includes(item.id)}
+                    onChange={() => toggleGuide(item.id)}
+                    className="peer appearance-none h-4 w-4 rounded border border-slate-500 bg-[#0A1628] checked:bg-[#2CA8A0] checked:border-[#2CA8A0] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0] focus-visible:ring-offset-2 focus-visible:ring-offset-[#07111E] disabled:opacity-45 cursor-pointer transition-colors"
+                  />
+                  <Check className="pointer-events-none absolute w-3 h-3 text-[#07111E] stroke-[3] opacity-0 peer-checked:opacity-100" />
+                </span>
+                <span className="text-xs sm:text-sm leading-relaxed text-slate-300">
+                  <strong className="text-white font-semibold">{item.label}:</strong>{" "}
+                  <span>{item.instruction}</span>
                 </span>
               </label>
             ))}
           </div>
-        </div>
+        </section>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="block text-slate-400 mb-1">Additional Hospital Note (Optional)</label>
-            <input
-              type="text"
-              value={customInstruction}
-              onChange={(e) => setCustomInstruction(e.target.value)}
-              placeholder="e.g. Gate 2 visitor pass issued at reception"
-              className="w-full rounded border border-slate-700 bg-[#0B1626] px-2.5 py-1.5 text-white"
-            />
+        {/* Section 5: Optional Notes */}
+        <section className="rounded-lg border border-slate-800 bg-[#0B1626] p-4 space-y-3">
+          <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#2CA8A0]">
+            5. Optional Notes
+          </h4>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label
+                htmlFor={`appt-hospital-note-${requestId}`}
+                className="block text-xs font-medium text-slate-300 mb-1.5"
+              >
+                Additional Hospital Note (Optional)
+              </label>
+              <input
+                id={`appt-hospital-note-${requestId}`}
+                type="text"
+                value={customInstruction}
+                onChange={(e) => setCustomInstruction(e.target.value)}
+                placeholder="e.g. Gate 2 visitor pass issued at reception"
+                className="w-full rounded-lg border border-slate-700 bg-[#07111E] px-3 py-2 text-xs sm:text-sm text-white placeholder:text-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0] focus-visible:border-[#2CA8A0]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`appt-coord-remarks-${requestId}`}
+                className="block text-xs font-medium text-slate-300 mb-1.5"
+              >
+                Coordinator Remarks (Optional)
+              </label>
+              <input
+                id={`appt-coord-remarks-${requestId}`}
+                type="text"
+                value={coordinatorNotes}
+                onChange={(e) => setCoordinatorNotes(e.target.value)}
+                placeholder="e.g. Confirmed slot with Blood Centre reception"
+                className="w-full rounded-lg border border-slate-700 bg-[#07111E] px-3 py-2 text-xs sm:text-sm text-white placeholder:text-slate-500 outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0] focus-visible:border-[#2CA8A0]"
+              />
+            </div>
           </div>
-          <div>
-            <label className="block text-slate-400 mb-1">Coordinator Remarks (Optional)</label>
-            <input
-              type="text"
-              value={coordinatorNotes}
-              onChange={(e) => setCoordinatorNotes(e.target.value)}
-              placeholder="e.g. Confirmed slot with Blood Centre reception"
-              className="w-full rounded border border-slate-700 bg-[#0B1626] px-2.5 py-1.5 text-white"
-            />
-          </div>
-        </div>
+        </section>
 
-        <button
-          type="submit"
-          disabled={busy}
-          className="px-3 py-1.5 rounded-lg bg-[#2CA8A0] text-[#07111E] font-semibold disabled:opacity-50"
-        >
-          {busy ? "Saving & Notifying Donor..." : "Send Appointment & Preparation Instructions"}
-        </button>
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <span className="text-xs text-slate-400">
+            {existingAppointment
+              ? "Updating resends notification if needed; existing checklist items remain checked."
+              : "Saves appointment and notifies the accepted donor immediately."}
+          </span>
+          <button
+            type="submit"
+            disabled={busy}
+            className="px-5 py-2.5 rounded-lg bg-[#2CA8A0] text-[#07111E] text-xs sm:text-sm font-bold hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0] focus-visible:ring-offset-2 focus-visible:ring-offset-[#07111E] disabled:opacity-50"
+          >
+            {busy ? "Saving & Notifying Donor..." : "Send Appointment & Preparation Instructions"}
+          </button>
+        </div>
       </form>
     </div>
   );

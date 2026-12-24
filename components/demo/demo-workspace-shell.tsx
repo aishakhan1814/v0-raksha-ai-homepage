@@ -154,18 +154,18 @@ export function WorkflowProgressBar({ status }: { status?: string }) {
   ];
 
   return (
-    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
       {stages.map((st) => (
         <div
           key={st.key}
-          className={`rounded-lg border px-3 py-2 text-xs ${
+          className={`rounded-xl border px-4 py-3 text-xs space-y-0.5 ${
             st.done
-              ? "border-teal-400/50 bg-teal-950/40 text-teal-200"
-              : "border-slate-700 bg-slate-900/50 text-slate-400"
+              ? "border-teal-400/50 bg-teal-950/35 text-teal-100"
+              : "border-slate-800 bg-[#07111E] text-slate-400"
           }`}
         >
-          <div className="font-bold">{st.key}</div>
-          <div className="truncate">{st.label}</div>
+          <div className="font-bold tracking-wider uppercase">{st.key}</div>
+          <div className="text-slate-300 leading-snug">{st.label}</div>
         </div>
       ))}
     </div>

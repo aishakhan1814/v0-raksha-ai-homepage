@@ -246,7 +246,8 @@ function Sidebar({
             id="donor-language-select"
             value={language}
             onChange={(e) => setLanguage(e.target.value as Language)}
-            className="w-full rounded-lg border border-rose-900/50 bg-[#0D1B30] px-3 py-2 text-sm text-white outline-none"
+            style={{ colorScheme: "dark" }}
+            className="w-full rounded-lg border border-slate-700 bg-[#0D1B30] px-3 py-2 text-sm text-white outline-none focus-visible:ring-2 focus-visible:ring-[#2CA8A0] focus-visible:border-[#2CA8A0] disabled:opacity-50"
           >
             <option value="en">English</option>
             <option value="hi">हिन्दी (Hindi)</option>
@@ -1125,11 +1126,12 @@ export default function DonorDashboard() {
     <>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600;1,700&family=DM+Sans:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
-        body { background: #0D0D0D; }
+        html, body { background: #0D0D0D; color-scheme: dark; scrollbar-color: #1E3A4C #07111E; scrollbar-width: thin; }
         @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0.35} }
-        ::-webkit-scrollbar { width: 5px; }
-        ::-webkit-scrollbar-track { background: #0A1628; }
-        ::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 3px; }
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: #07111E; }
+        ::-webkit-scrollbar-thumb { background: #1E3A4C; border-radius: 4px; border: 1px solid #0A1628; }
+        ::-webkit-scrollbar-thumb:hover { background: #2CA8A0; }
         @media(max-width:768px) {
           .sidebar { display: none !important; }
           .main { margin-left: 0 !important; padding-bottom: 84px !important; }

@@ -161,14 +161,14 @@ function useCountdown(targetDate: string): CountdownTime {
   const [t, setT] = useState<CountdownTime>({ d: 0, h: 0, m: 0, s: 0, valid: false });
   useEffect(() => {
     const parsed = targetDate ? Date.parse(targetDate) : Number.NaN;
-    if (!Number.isFinite(parsed)) {
+    if (!Number.isFinite(parsed) || parsed <= Date.now()) {
       setT({ d: 0, h: 0, m: 0, s: 0, valid: false });
       return;
     }
     const tick = () => {
       const diff = parsed - Date.now();
       if (!Number.isFinite(diff) || diff <= 0) {
-        setT({ d: 0, h: 0, m: 0, s: 0, valid: true });
+        setT({ d: 0, h: 0, m: 0, s: 0, valid: false });
         return;
       }
       setT({
@@ -614,8 +614,12 @@ function EmergencyStrip({ patient, onTrigger }: { patient: typeof PATIENT; onTri
 // ── PANEL 1 — HOME ────────────────────────────────────────────────────────────
 function PanelHome({
   patient,
+  patientProfile,
+  history,
+  hemoglobinHistory,
   countdown,
   nextTransfusion,
+  nextTransfusionHospital,
   onEmergency,
   showRequestForm,
   onToggleRequestForm,
@@ -624,8 +628,12 @@ function PanelHome({
   requestFormNode,
 }: {
   patient: any;
+  patientProfile: PatientProfilePrefill | null;
+  history: HistoryRecord[];
+  hemoglobinHistory: HemoglobinMeasurement[];
   countdown: CountdownTime;
   nextTransfusion: string;
+  nextTransfusionHospital: string;
   onEmergency: () => void;
   showRequestForm: boolean;
   onToggleRequestForm: () => void;
@@ -633,14 +641,122 @@ function PanelHome({
   onDismissRequestBanner: () => void;
   requestFormNode: React.ReactNode;
 }) {
-  const stats: StatCard[] = [
-    { label: "Hemoglobin", value: "Unavailable", unit: "", color: "#2CA8A0", note: "No verified measurement available" },
-    { label: "Days Since Last", value: "Unavailable", unit: "", color: "#D4A847", note: "No persisted transfusion record" },
-    { label: "Window Opens", value: "Unavailable", unit: "", color: "#2CA8A0", note: "No schedule recorded" },
+  const stats: StatCard[] = [];
+
+  const validHbEntries = hemoglobinHistory.filter(
+    (m) => typeof m?.value === "number" && Number.isFinite(m.value)
+  );
+  const latestHbMeasurement =
+    validHbEntries.length > 0 ? validHbEntries[validHbEntries.length - 1] : null;
+  const validHistoryDates = history
+    .map((r) => ({ record: r, ms: r?.date ? Date.parse(r.date) : Number.NaN }))
+    .filter((item) => Number.isFinite(item.ms) && item.ms <= Date.now())
+    .sort((a, b) => b.ms - a.ms);
+  const latestHistoryWithHb = history
+    .filter(
+      (r) =>
+        (typeof r.hemoglobinAfter === "number" && Number.isFinite(r.hemoglobinAfter)) ||
+        (typeof r.hemoglobinBefore === "number" && Number.isFinite(r.hemoglobinBefore))
+    )
+    .pop();
+
+  if (latestHbMeasurement && latestHbMeasurement.value !== null && Number.isFinite(latestHbMeasurement.value)) {
+    const measuredDate =
+      latestHbMeasurement.measurementDate && Number.isFinite(Date.parse(latestHbMeasurement.measurementDate))
+        ? `Recorded ${new Date(latestHbMeasurement.measurementDate).toLocaleDateString()}`
+        : latestHbMeasurement.verification === "verified"
+        ? "Verified measurement"
+        : "Self-reported measurement";
+    stats.push({
+      label: "Hemoglobin",
+      value: latestHbMeasurement.value,
+      unit: "g/dL",
+      color: "#2CA8A0",
+      note: measuredDate,
+    });
+  } else if (latestHistoryWithHb) {
+    const hbValue =
+      typeof latestHistoryWithHb.hemoglobinAfter === "number" &&
+      Number.isFinite(latestHistoryWithHb.hemoglobinAfter)
+        ? latestHistoryWithHb.hemoglobinAfter
+        : latestHistoryWithHb.hemoglobinBefore;
+    if (typeof hbValue === "number" && Number.isFinite(hbValue)) {
+      stats.push({
+        label: "Hemoglobin",
+        value: hbValue,
+        unit: "g/dL",
+        color: "#2CA8A0",
+        note:
+          latestHistoryWithHb.date && Number.isFinite(Date.parse(latestHistoryWithHb.date))
+            ? `Recorded ${new Date(latestHistoryWithHb.date).toLocaleDateString()}`
+            : "From persisted transfusion record",
+      });
+    }
+  }
+
+  if (validHistoryDates.length > 0) {
+    const daysSinceLast = Math.max(
+      0,
+      Math.floor((Date.now() - validHistoryDates[0].ms) / 86400000)
+    );
+    if (Number.isFinite(daysSinceLast)) {
+      stats.push({
+        label: "Days Since Last",
+        value: daysSinceLast,
+        unit: daysSinceLast === 1 ? "day" : "days",
+        color: "#D4A847",
+        note: `Last transfusion ${new Date(validHistoryDates[0].ms).toLocaleDateString()}`,
+      });
+    }
+  }
+
+  const rawProfile = patientProfile as Record<string, any> | null;
+  const persistedWindowDays =
+    typeof rawProfile?.windowOpensDays === "number" && Number.isFinite(rawProfile.windowOpensDays)
+      ? rawProfile.windowOpensDays
+      : null;
+  const persistedWindowDate =
+    typeof rawProfile?.windowOpensAt === "string" && Number.isFinite(Date.parse(rawProfile.windowOpensAt))
+      ? rawProfile.windowOpensAt
+      : typeof rawProfile?.nextWindowDate === "string" &&
+        Number.isFinite(Date.parse(rawProfile.nextWindowDate))
+      ? rawProfile.nextWindowDate
+      : null;
+
+  if (persistedWindowDays !== null) {
+    stats.push({
+      label: "Window Opens",
+      value: persistedWindowDays,
+      unit: persistedWindowDays === 1 ? "day" : "days",
+      color: "#2CA8A0",
+      note: "From persisted care schedule",
+    });
+  } else if (persistedWindowDate) {
+    stats.push({
+      label: "Window Opens",
+      value: new Date(persistedWindowDate).toLocaleDateString(),
+      unit: "",
+      color: "#2CA8A0",
+      note: "From persisted care schedule",
+    });
+  }
+
+  const verifiedMeasurements = [
+    ...validHbEntries.filter((m) => m.verification === "verified"),
+    ...history.filter(
+      (r) =>
+        r.verified &&
+        ((typeof r.hemoglobinAfter === "number" && Number.isFinite(r.hemoglobinAfter)) ||
+          (typeof r.hemoglobinBefore === "number" && Number.isFinite(r.hemoglobinBefore)))
+    ),
   ];
 
-  const hasValidNextTransfusion = Boolean(
-    nextTransfusion && Number.isFinite(Date.parse(nextTransfusion))
+  const nextTransfusionMs = nextTransfusion ? Date.parse(nextTransfusion) : Number.NaN;
+  const hasValidFutureTransfusion = Boolean(
+    nextTransfusion &&
+      Number.isFinite(nextTransfusionMs) &&
+      nextTransfusionMs > Date.now() &&
+      countdown.valid
   );
   const greetingName = [patient.name, patient.family].filter(Boolean).join(" ").trim() || "Patient";
 
@@ -763,133 +879,137 @@ function PanelHome({
 
       {showRequestForm && requestFormNode}
 
-      <div style={{ background: "#111827", borderTop: "2px solid #2CA8A0", borderRadius: "0 0 12px 12px", padding: 24 }}>
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: 14,
-            alignItems: "flex-start",
-          }}
-        >
-          <div>
-            <div
-              style={{
-                fontFamily: "'DM Sans', sans-serif",
-                fontSize: 11,
-                color: "#2CA8A0",
-                letterSpacing: "1.5px",
-                textTransform: "uppercase",
-                marginBottom: 8,
-              }}
-            >
-              Next Transfusion
-            </div>
-            <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 24, fontWeight: 700, color: "#FAF9F7" }}>
-              {hasValidNextTransfusion
-                ? new Date(nextTransfusion).toLocaleString()
-                : "No scheduled appointment"}
-            </div>
-            <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#9CA3AF", marginTop: 4 }}>
-              {[patient.hospital || "Hospital not set", patient.city].filter(Boolean).join(" · ")}
-            </div>
-          </div>
-          <div>
-            <div
-              style={{
-                fontFamily: "'DM Sans', sans-serif",
-                fontSize: 10,
-                color: "#6B7280",
-                letterSpacing: "1.2px",
-                textTransform: "uppercase",
-                marginBottom: 6,
-                textAlign: "right",
-              }}
-            >
-              Countdown
-            </div>
-            <div
-              style={{
-                fontFamily: "'JetBrains Mono', monospace",
-                fontSize: 18,
-                color: "#D4A847",
-                letterSpacing: 1.5,
-                textAlign: "right",
-              }}
-            >
-              {hasValidNextTransfusion && countdown.valid
-                ? `${pad(countdown.d)}d ${pad(countdown.h)}h ${pad(countdown.m)}m ${pad(countdown.s)}s`
-                : "Unavailable"}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
-        {stats.map((s) => (
+      {hasValidFutureTransfusion && (
+        <div style={{ background: "#111827", borderTop: "2px solid #2CA8A0", borderRadius: "0 0 12px 12px", padding: 24 }}>
           <div
-            key={s.label}
             style={{
-              background: "#111827",
-              border: "1px solid #1e293b",
-              borderRadius: 12,
-              padding: "18px 20px",
-              borderLeft: `3px solid ${s.color}`,
-              minWidth: 0,
+              display: "flex",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 14,
+              alignItems: "flex-start",
             }}
           >
-            <div
-              style={{
-                fontFamily: "'DM Sans', sans-serif",
-                fontSize: 11,
-                color: "#9CA3AF",
-                letterSpacing: "1.3px",
-                textTransform: "uppercase",
-                marginBottom: 8,
-              }}
-            >
-              {s.label}
+            <div>
+              <div
+                style={{
+                  fontFamily: "'DM Sans', sans-serif",
+                  fontSize: 11,
+                  color: "#2CA8A0",
+                  letterSpacing: "1.5px",
+                  textTransform: "uppercase",
+                  marginBottom: 8,
+                }}
+              >
+                Next Transfusion
+              </div>
+              <div style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 24, fontWeight: 700, color: "#FAF9F7" }}>
+                {new Date(nextTransfusion).toLocaleString()}
+              </div>
+              {(nextTransfusionHospital || patient.hospital || patient.city) && (
+                <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#9CA3AF", marginTop: 4 }}>
+                  {[nextTransfusionHospital || patient.hospital, patient.city].filter(Boolean).join(" · ")}
+                </div>
+              )}
             </div>
-            <div
-              style={{
-                fontFamily: "'JetBrains Mono', monospace",
-                fontSize: "clamp(1.1rem, 2vw, 1.45rem)",
-                fontWeight: 600,
-                color: s.color,
-                overflowWrap: "break-word",
-                lineHeight: 1.3,
-              }}
-            >
-              {s.value}
-              {s.unit ? (
-                <span style={{ fontSize: 13, color: "#9CA3AF", marginLeft: 4 }}>{s.unit}</span>
-              ) : null}
-            </div>
-            <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#9CA3AF", marginTop: 6 }}>
-              {s.note}
+            <div>
+              <div
+                style={{
+                  fontFamily: "'DM Sans', sans-serif",
+                  fontSize: 10,
+                  color: "#6B7280",
+                  letterSpacing: "1.2px",
+                  textTransform: "uppercase",
+                  marginBottom: 6,
+                  textAlign: "right",
+                }}
+              >
+                Countdown
+              </div>
+              <div
+                style={{
+                  fontFamily: "'JetBrains Mono', monospace",
+                  fontSize: 18,
+                  color: "#D4A847",
+                  letterSpacing: 1.5,
+                  textAlign: "right",
+                }}
+              >
+                {`${pad(countdown.d)}d ${pad(countdown.h)}h ${pad(countdown.m)}m ${pad(countdown.s)}s`}
+              </div>
             </div>
           </div>
-        ))}
-      </div>
+        </div>
+      )}
 
-      <div style={{ background: "#111827", borderLeft: "2px solid #2CA8A0", borderRadius: "0 12px 12px 0", padding: "16px 20px" }}>
-        <div
-          style={{
-            fontFamily: "'DM Sans', sans-serif",
-            fontSize: 10,
-            color: "#2CA8A0",
-            letterSpacing: "1.3px",
-            textTransform: "uppercase",
-            marginBottom: 6,
-          }}
-        >
-          AI Insight
+      {stats.length > 0 && (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
+          {stats.map((s) => (
+            <div
+              key={s.label}
+              style={{
+                background: "#111827",
+                border: "1px solid #1e293b",
+                borderRadius: 12,
+                padding: "18px 20px",
+                borderLeft: `3px solid ${s.color}`,
+                minWidth: 0,
+              }}
+            >
+              <div
+                style={{
+                  fontFamily: "'DM Sans', sans-serif",
+                  fontSize: 11,
+                  color: "#9CA3AF",
+                  letterSpacing: "1.3px",
+                  textTransform: "uppercase",
+                  marginBottom: 8,
+                }}
+              >
+                {s.label}
+              </div>
+              <div
+                style={{
+                  fontFamily: "'JetBrains Mono', monospace",
+                  fontSize: "clamp(1.1rem, 2vw, 1.45rem)",
+                  fontWeight: 600,
+                  color: s.color,
+                  overflowWrap: "break-word",
+                  lineHeight: 1.3,
+                }}
+              >
+                {s.value}
+                {s.unit ? (
+                  <span style={{ fontSize: 13, color: "#9CA3AF", marginLeft: 4 }}>{s.unit}</span>
+                ) : null}
+              </div>
+              <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#9CA3AF", marginTop: 6 }}>
+                {s.note}
+              </div>
+            </div>
+          ))}
         </div>
-        <div style={{ fontFamily: "'DM Sans', sans-serif", color: "#9CA3AF", fontSize: 13.5 }}>
-          Clinical trend insights are unavailable until verified measurements are recorded.
+      )}
+
+      {verifiedMeasurements.length > 0 && (
+        <div style={{ background: "#111827", borderLeft: "2px solid #2CA8A0", borderRadius: "0 12px 12px 0", padding: "16px 20px" }}>
+          <div
+            style={{
+              fontFamily: "'DM Sans', sans-serif",
+              fontSize: 10,
+              color: "#2CA8A0",
+              letterSpacing: "1.3px",
+              textTransform: "uppercase",
+              marginBottom: 6,
+            }}
+          >
+            Clinical Trend Summary
+          </div>
+          <div style={{ fontFamily: "'DM Sans', sans-serif", color: "#CBD5E1", fontSize: 13.5 }}>
+            Showing {verifiedMeasurements.length} verified clinical measurement{verifiedMeasurements.length === 1 ? "" : "s"} from persisted patient records.
+          </div>
         </div>
-      </div>
+      )}
 
       <EmergencyStrip patient={patient} onTrigger={onEmergency} />
     </div>
@@ -1469,6 +1589,7 @@ export default function PatientDashboard() {
   const [timelineState, setTimelineState] = useState<"loading" | "ready" | "empty" | "error">("loading");
   const [timelineError, setTimelineError] = useState<string | undefined>(undefined);
   const [nextTransfusion, setNextTransfusion] = useState("");
+  const [nextTransfusionHospital, setNextTransfusionHospital] = useState("");
   const countdown = useCountdown(nextTransfusion);
 
   const showToast = useCallback((message: string, type: "success" | "error" | "info" = "success") => {
@@ -1530,6 +1651,7 @@ export default function PatientDashboard() {
       setTimelineState("loading");
       setTimelineError(undefined);
       setNextTransfusion("");
+      setNextTransfusionHospital("");
       try {
         let loggedInEmail = null;
         let loggedInUser: any = null;
@@ -1602,11 +1724,16 @@ export default function PatientDashboard() {
           if (aptRes.ok) {
             const apts = await aptRes.json();
             if (Array.isArray(apts) && apts.length > 0) {
-              const validApts = apts
-                .filter((a: any) => a?.scheduledAt && Number.isFinite(Date.parse(a.scheduledAt)))
+              const nowMs = Date.now();
+              const validFutureApts = apts
+                .filter((a: any) => {
+                  const ms = a?.scheduledAt ? Date.parse(a.scheduledAt) : Number.NaN;
+                  return Number.isFinite(ms) && ms > nowMs;
+                })
                 .sort((a: any, b: any) => Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt));
-              if (validApts[0]) {
-                setNextTransfusion(validApts[0].scheduledAt);
+              if (validFutureApts[0]) {
+                setNextTransfusion(validFutureApts[0].scheduledAt);
+                setNextTransfusionHospital(validFutureApts[0].hospitalName || "");
               }
             }
           }
@@ -1750,8 +1877,12 @@ export default function PatientDashboard() {
     home: (
       <PanelHome
         patient={patient}
+        patientProfile={patientProfile}
+        history={history}
+        hemoglobinHistory={hemoglobinHistory}
         countdown={countdown}
         nextTransfusion={nextTransfusion}
+        nextTransfusionHospital={nextTransfusionHospital}
         onEmergency={triggerEmergency}
         showRequestForm={showRequestForm}
         onToggleRequestForm={() => {
@@ -1788,9 +1919,11 @@ export default function PatientDashboard() {
       <style>{`
         @import url('${FONT_URL}');
         *{box-sizing:border-box;margin:0;padding:0;}
-        ::-webkit-scrollbar{width:4px;}
-        ::-webkit-scrollbar-track{background:#0A1628;}
-        ::-webkit-scrollbar-thumb{background:#C0152A;border-radius:2px;}
+        html,body{color-scheme:dark;scrollbar-color:#1E3A4C #07111E;scrollbar-width:thin;}
+        ::-webkit-scrollbar{width:8px;height:8px;}
+        ::-webkit-scrollbar-track{background:#07111E;}
+        ::-webkit-scrollbar-thumb{background:#1E3A4C;border-radius:4px;border:1px solid #0A1628;}
+        ::-webkit-scrollbar-thumb:hover{background:#2CA8A0;}
         @keyframes pulse-border{0%,100%{box-shadow:0 0 0 1.5px #C0152A;}50%{box-shadow:0 0 0 3px #C0152A,0 0 12px rgba(192,21,42,0.4);}}
         @media(max-width:768px){.sidebar{display:none!important;}.mobile-tabs{display:flex!important;}.main-scroll{padding-bottom:80px!important;}.raksha-chat-widget{bottom:80px!important;right:16px!important;}}
       `}</style>
