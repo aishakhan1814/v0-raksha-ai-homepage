@@ -24,7 +24,11 @@ export async function POST(
         userId: auth.user.userId,
         role: "coordinator",
         email: auth.user.email,
+        organizationId: auth.user.organizationId,
+        orgId: auth.user.orgId,
+        siteId: auth.user.siteId,
         ...(auth.user.isDemo === true ? { isDemo: true } : {}),
+        ...(auth.user.isSynthetic === true ? { isSynthetic: true } : {}),
       },
       body.notes
     );

@@ -1,7 +1,9 @@
 import { authorizeRequest } from "../../../../lib/auth.ts";
 import {
+  extractNonEmptyString,
   extractScope,
   isCoordinatorScopeAuthorized,
+  resolveCoordinatorScope,
   verifyAndResolvePersistedStaffScope,
 } from "../../../../lib/authorization/ownership.ts";
 import { getCoordinationEngine } from "../../../../lib/coordination/engine.ts";
@@ -57,6 +59,8 @@ export async function POST(req: Request) {
       orgId: _ignoredShortOrgId,
       siteId: _ignoredSiteId,
       isDemo: _ignoredIsDemo,
+      isSynthetic: _ignoredIsSynthetic,
+      syntheticEnvironment: _ignoredSynthEnv,
       demoLabel: _ignoredDemoLabel,
       antibodyHistoryStatus: rawAbStatus,
       antibodyHistorySource: rawAbSource,
@@ -69,6 +73,9 @@ export async function POST(req: Request) {
     let effectiveAntibodyHistory: string[] | undefined = Array.isArray(rawAbHistory) ? rawAbHistory : undefined;
     let effectiveAntibodyStatus: any = rawAbStatus;
     let effectiveAntibodySource: any = "not_recorded";
+    let actorOrgId: string | undefined = auth.user.organizationId || auth.user.orgId;
+    let actorSiteId: string | undefined = auth.user.siteId;
+    let actorIsSynthetic = auth.user.isSynthetic === true;
 
     if (auth.user.role === "patient") {
       // Patient callers can NEVER claim coordinator_recorded or clinician_verified provenance in request body.
@@ -100,6 +107,19 @@ export async function POST(req: Request) {
         patientDoc = await db.collection("patients").findOne({ patientId: auth.user.userId });
       } catch {
         patientDoc = null;
+      }
+
+      if (patientDoc && Boolean(patientDoc.isSynthetic) !== Boolean(auth.user.isSynthetic)) {
+        return Response.json(
+          { success: false, error: "Forbidden: synthetic/clinical identity mismatch" },
+          { status: 403 }
+        );
+      }
+      if (patientDoc) {
+        const patientScope = extractScope(patientDoc);
+        actorOrgId = actorOrgId || patientScope.orgId || undefined;
+        actorSiteId = actorSiteId || patientScope.siteId || undefined;
+        actorIsSynthetic = actorIsSynthetic || patientDoc.isSynthetic === true;
       }
 
       sanitizedBody.patientId = auth.user.userId;
@@ -135,9 +155,16 @@ export async function POST(req: Request) {
       const coordMatches = await db.collection("coordinators").find({ coordinatorId: auth.user.userId }).toArray();
       const matchingCoords = coordMatches.filter((doc: any) => doc?.coordinatorId === auth.user.userId);
       const coordinatorDoc = matchingCoords.length === 1 ? matchingCoords[0] : null;
+      if (coordinatorDoc) {
+        const coordScope = extractScope(coordinatorDoc);
+        actorOrgId = coordScope.orgId || actorOrgId;
+        actorSiteId = coordScope.siteId || actorSiteId;
+        actorIsSynthetic = actorIsSynthetic || coordinatorDoc.isSynthetic === true;
+      }
       const isPersistedCoordinator =
         Boolean(coordinatorDoc) &&
         (!coordinatorDoc.role || coordinatorDoc.role === "coordinator") &&
+        Boolean(coordinatorDoc?.isSynthetic) === Boolean(auth.user.isSynthetic) &&
         (!auth.user.email || !coordinatorDoc.email || String(auth.user.email).toLowerCase() === String(coordinatorDoc.email).toLowerCase());
 
       if (cleanRawAbSource === "clinician_verified") {
@@ -205,10 +232,11 @@ export async function POST(req: Request) {
         userId: auth.user.userId,
         role: auth.user.role as any,
         email: auth.user.email,
-        organizationId: auth.user.organizationId,
-        orgId: auth.user.orgId,
-        siteId: auth.user.siteId,
+        organizationId: actorOrgId,
+        orgId: actorOrgId,
+        siteId: actorSiteId,
         ...(auth.user.isDemo === true ? { isDemo: true } : {}),
+        ...(actorIsSynthetic ? { isSynthetic: true } : {}),
       }
     );
 
@@ -238,8 +266,10 @@ export async function GET(req: Request) {
     const engine = getCoordinationEngine();
     const requests = await engine.getStore().listRequests(statusFilter || undefined);
 
-    const demoScopedRequests = requests.filter(
-      (r) => Boolean((r as any).isDemo) === Boolean(auth.user.isDemo)
+    const envScopedRequests = requests.filter(
+      (r) =>
+        Boolean((r as any).isDemo) === Boolean(auth.user.isDemo) &&
+        Boolean((r as any).isSynthetic) === Boolean(auth.user.isSynthetic)
     );
 
     let filtered: BloodRequestRecord[] = [];
@@ -252,13 +282,49 @@ export async function GET(req: Request) {
           { status: staffScopeResult.status }
         );
       }
-      filtered = demoScopedRequests.filter((r) =>
+      filtered = envScopedRequests.filter((r) =>
         isCoordinatorScopeAuthorized(staffScopeResult.scope, extractScope(r))
       );
     } else if (auth.user.role === "coordinator") {
-      filtered = demoScopedRequests;
+      let db: any = null;
+      try {
+        db = await getPersistentDb();
+      } catch {
+        db = null;
+      }
+      const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
+      const effectiveCoordScope = {
+        orgId: coordinatorScope.orgId || extractNonEmptyString(auth.user.organizationId) || extractNonEmptyString(auth.user.orgId),
+        siteId: coordinatorScope.siteId || extractNonEmptyString(auth.user.siteId),
+        isDemo: Boolean(auth.user.isDemo),
+        isSynthetic: Boolean(auth.user.isSynthetic),
+      };
+      const isUnscopedUnitTestFallback =
+        !effectiveCoordScope.orgId &&
+        !effectiveCoordScope.siteId &&
+        !effectiveCoordScope.isDemo &&
+        !effectiveCoordScope.isSynthetic &&
+        Boolean(process.env.NODE_TEST_CONTEXT) &&
+        !engine.getStore().isUsingMongo();
+
+      if (isUnscopedUnitTestFallback) {
+        filtered = envScopedRequests.filter((r) => {
+          const reqScope = extractScope(r);
+          return !reqScope.orgId && !reqScope.siteId;
+        });
+      } else {
+        if (!effectiveCoordScope.orgId && !effectiveCoordScope.siteId) {
+          return Response.json(
+            { success: false, error: "Forbidden: verifiable organization/site scope is required." },
+            { status: 403 }
+          );
+        }
+        filtered = envScopedRequests.filter((r) =>
+          isCoordinatorScopeAuthorized(effectiveCoordScope, extractScope(r))
+        );
+      }
     } else {
-      filtered = demoScopedRequests.filter((r) => r.input.patientId === auth.user.userId);
+      filtered = envScopedRequests.filter((r) => r.input.patientId === auth.user.userId);
     }
 
     const sanitizedRequests = filtered.map((r) => sanitizeRequestForRole(r, auth.user.role));

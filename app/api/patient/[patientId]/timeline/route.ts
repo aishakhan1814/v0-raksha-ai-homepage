@@ -371,11 +371,26 @@ export async function GET(
         { status: 403, headers: privateHeaders }
       );
     }
+    if (Boolean(auth.user.isSynthetic) !== Boolean(patient?.isSynthetic)) {
+      return Response.json(
+        { success: false, error: "Forbidden" },
+        { status: 403, headers: privateHeaders }
+      );
+    }
 
-    let coordinatorScope: { orgId: string | null; siteId: string | null } | null = null;
+    let coordinatorScope: { orgId: string | null; siteId: string | null; isDemo?: boolean; isSynthetic?: boolean } | null = null;
     if (auth.user.role === "coordinator") {
       coordinatorScope = await resolveCoordinatorScope(auth.user, db);
-      if (!isCoordinatorAuthorizedForRecord(coordinatorScope, patient)) {
+      if (
+        !isCoordinatorAuthorizedForRecord(
+          {
+            ...coordinatorScope,
+            isDemo: Boolean(auth.user.isDemo),
+            isSynthetic: Boolean(auth.user.isSynthetic),
+          },
+          patient
+        )
+      ) {
         return Response.json(
           { success: false, error: "Forbidden" },
           { status: 403, headers: privateHeaders }
@@ -387,10 +402,19 @@ export async function GET(
     const allRequests = await store.listRequests();
     const patientRequests = allRequests
       .filter((r) => r.input?.patientId === decodedId)
+      .filter(
+        (r) =>
+          Boolean((r as any).isDemo) === Boolean(auth.user.isDemo) &&
+          Boolean((r as any).isSynthetic) === Boolean(auth.user.isSynthetic)
+      )
       .filter((r) => {
         if (!coordinatorScope) return true;
         return isCoordinatorScopeAuthorized(
-          coordinatorScope,
+          {
+            ...coordinatorScope,
+            isDemo: Boolean(auth.user.isDemo),
+            isSynthetic: Boolean(auth.user.isSynthetic),
+          },
           extractScope({ ...r.input, ...r })
         );
       })

@@ -18,8 +18,17 @@ const DEMO_CLIENT_FLAGS = {
 
 function dashboardForRole(role: string): string {
   if (role === "coordinator") return "/console";
+  if (role === "lab") return "/lab";
   if (role === "donor") return "/dashboard/donor";
   if (role === "patient") return "/dashboard/patient";
+  return "/signin";
+}
+
+function unauthenticatedSigninPath(pathname: string): string {
+  if (pathname.startsWith("/dashboard/donor")) return "/signin?accountType=donor";
+  if (pathname.startsWith("/dashboard/patient")) return "/signin?accountType=patient";
+  if (pathname.startsWith("/console")) return "/signin?accountType=coordinator";
+  if (pathname.startsWith("/lab")) return "/signin?accountType=lab";
   return "/signin";
 }
 
@@ -49,12 +58,12 @@ export default function AuthGate({ children }: AuthGateProps) {
         setUser(null);
         setLoading(true);
         if (!nextIdentity && !isPublicAuthRoute(pathname, DEMO_CLIENT_FLAGS)) {
-          window.location.replace(pathname.startsWith("/dashboard/donor") ? "/signin?accountType=donor" : "/signin");
+          window.location.replace(unauthenticatedSigninPath(pathname));
           return;
         }
         if (nextIdentity && identityRef.current && nextIdentity !== identityRef.current) {
           const target = dashboardForRole(nextUser.role);
-          if (pathname.startsWith("/dashboard/") || pathname.startsWith("/console")) {
+          if (pathname.startsWith("/dashboard/") || pathname.startsWith("/console") || pathname.startsWith("/lab")) {
             window.location.replace(target);
             return;
           }
@@ -65,19 +74,20 @@ export default function AuthGate({ children }: AuthGateProps) {
       setIsAuthenticated(Boolean(nextUser));
       if (!nextUser) clearPrivateClientState();
       if (!nextUser && !isPublicAuthRoute(pathname, DEMO_CLIENT_FLAGS)) {
-        window.location.replace(pathname.startsWith("/dashboard/donor") ? "/signin?accountType=donor" : "/signin");
+        window.location.replace(unauthenticatedSigninPath(pathname));
         return;
       }
       if (nextUser) {
         let authorized = true;
         if (pathname.startsWith("/console")) authorized = nextUser.role === "coordinator";
         else if (pathname.startsWith("/admin")) authorized = nextUser.role === "coordinator";
+        else if (pathname.startsWith("/lab")) authorized = nextUser.role === "lab";
         else if (pathname.startsWith("/patient/search")) authorized = ["coordinator", "patient"].includes(nextUser.role);
         else if (pathname.startsWith("/donor/profile")) authorized = nextUser.role === "coordinator";
         else if (pathname.startsWith("/dashboard/donor")) authorized = nextUser.role === "donor";
         else if (pathname.startsWith("/dashboard/patient")) authorized = nextUser.role === "patient";
         setIsAuthorized(authorized);
-        if (!authorized && (pathname.startsWith("/console") || pathname.startsWith("/dashboard/"))) {
+        if (!authorized && (pathname.startsWith("/console") || pathname.startsWith("/dashboard/") || pathname.startsWith("/lab"))) {
           const target = dashboardForRole(nextUser.role);
           window.location.replace(target);
           return;
@@ -91,7 +101,7 @@ export default function AuthGate({ children }: AuthGateProps) {
       setUser(null);
       setIsAuthenticated(false);
       clearPrivateClientState();
-      if (!isPublicAuthRoute(pathname, DEMO_CLIENT_FLAGS)) window.location.replace("/signin");
+      if (!isPublicAuthRoute(pathname, DEMO_CLIENT_FLAGS)) window.location.replace(unauthenticatedSigninPath(pathname));
       else setLoading(false);
     }
   }, [pathname]);
@@ -155,6 +165,8 @@ export default function AuthGate({ children }: AuthGateProps) {
       router.push("/dashboard/donor");
     } else if (userRole === "patient") {
       router.push("/dashboard/patient");
+    } else if (userRole === "lab") {
+      router.push("/lab");
     } else if (userRole === "coordinator" || userRole === "admin") {
       router.push("/console");
     } else {

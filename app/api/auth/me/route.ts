@@ -37,6 +37,7 @@ export async function GET(request: Request) {
           ...(auth.user.orgId ? { orgId: auth.user.orgId } : {}),
           ...(auth.user.siteId ? { siteId: auth.user.siteId } : {}),
           ...(auth.user.isDemo === true ? { isDemo: true } : {}),
+          ...(auth.user.isSynthetic === true ? { isSynthetic: true } : {}),
         },
       })
     : Response.json({ success: false, error: "Not authenticated" }, { status: 401 });

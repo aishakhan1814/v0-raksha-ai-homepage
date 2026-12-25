@@ -1,10 +1,15 @@
-import { NextResponse } from "next/server";
-import { getDb } from "@/lib/mongodb";
+import { getDb } from "../../../../lib/mongodb.ts";
 
 export async function GET() {
   try {
     const db = await getDb();
     const aggregate = await db.collection("donors").aggregate([
+      {
+        $match: {
+          isDemo: { $ne: true },
+          isSynthetic: { $ne: true },
+        },
+      },
       {
         $group: {
           _id: "$bloodType",
@@ -20,9 +25,9 @@ export async function GET() {
       }
     ]).toArray();
 
-    return NextResponse.json({ success: true, bloodgroups: aggregate });
+    return Response.json({ success: true, bloodgroups: aggregate });
   } catch (err: any) {
-    return NextResponse.json(
+    return Response.json(
       { success: false, error: err.message || "Failed to aggregate blood groups" },
       { status: 500 }
     );

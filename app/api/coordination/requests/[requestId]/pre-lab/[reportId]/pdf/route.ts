@@ -31,6 +31,9 @@ export async function GET(
     if (Boolean((reqRecord as any).isDemo) !== Boolean(auth.user.isDemo)) {
       return Response.json({ success: false, error: "Forbidden: demo/production boundary mismatch" }, { status: 403 });
     }
+    if (Boolean((reqRecord as any).isSynthetic) !== Boolean(auth.user.isSynthetic)) {
+      return Response.json({ success: false, error: "Forbidden: synthetic/clinical boundary mismatch" }, { status: 403 });
+    }
     if (!isCoordinatorScopeAuthorized(verified.scope, extractScope(reqRecord))) {
       return Response.json({ success: false, error: "Forbidden: request outside staff scope" }, { status: 403 });
     }
@@ -46,7 +49,11 @@ export async function GET(
     }
 
     const report = await db.collection("pre_lab_reports").findOne({ requestId, reportId });
-    if (!report || Boolean(report.isDemo) !== Boolean(auth.user.isDemo)) {
+    if (
+      !report ||
+      Boolean(report.isDemo) !== Boolean(auth.user.isDemo) ||
+      Boolean(report.isSynthetic) !== Boolean(auth.user.isSynthetic)
+    ) {
       return Response.json({ success: false, error: "Pre-lab report not found" }, { status: 404 });
     }
 

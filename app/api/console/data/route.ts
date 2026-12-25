@@ -6,17 +6,26 @@ function extractNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function resolveScope(record: any): { orgId: string | null; siteId: string | null } {
+function resolveScope(record: any): {
+  orgId: string | null;
+  siteId: string | null;
+  isDemo?: boolean;
+  isSynthetic?: boolean;
+} {
   return {
     orgId: extractNonEmptyString(record?.organizationId) || extractNonEmptyString(record?.orgId),
     siteId: extractNonEmptyString(record?.siteId),
+    ...(record?.isDemo === true ? { isDemo: true } : {}),
+    ...(record?.isSynthetic === true ? { isSynthetic: true } : {}),
   };
 }
 
 function isCoordinatorScopeAuthorized(
-  coordinator: { orgId: string | null; siteId: string | null },
-  record: { orgId: string | null; siteId: string | null }
+  coordinator: { orgId: string | null; siteId: string | null; isDemo?: boolean; isSynthetic?: boolean },
+  record: { orgId: string | null; siteId: string | null; isDemo?: boolean; isSynthetic?: boolean }
 ): boolean {
+  if (Boolean(coordinator.isDemo) !== Boolean(record.isDemo)) return false;
+  if (Boolean(coordinator.isSynthetic) !== Boolean(record.isSynthetic)) return false;
   if (!coordinator.orgId && !coordinator.siteId) return false;
   if (!record.orgId && !record.siteId) return false;
 
@@ -164,6 +173,16 @@ export async function GET(request: Request) {
     if ((sessionEmail || docEmail) && sessionEmail !== docEmail) {
       return Response.json(
         { success: false, error: "Forbidden: coordinator session email does not match coordinator record." },
+        { status: 403 }
+      );
+    }
+
+    if (
+      Boolean(coordinatorDoc?.isDemo) !== Boolean(auth.user.isDemo) ||
+      Boolean(coordinatorDoc?.isSynthetic) !== Boolean(auth.user.isSynthetic)
+    ) {
+      return Response.json(
+        { success: false, error: "Forbidden: coordinator environment boundary mismatch." },
         { status: 403 }
       );
     }

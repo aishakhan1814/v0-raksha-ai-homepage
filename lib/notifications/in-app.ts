@@ -18,6 +18,7 @@ export interface InAppNotificationRecord {
   orgId?: string;
   siteId?: string;
   isDemo: boolean;
+  isSynthetic?: boolean;
   type: InAppNotificationType;
   title: string;
   message: string;
@@ -38,6 +39,7 @@ export interface CreateInAppNotificationInput {
   orgId?: string;
   siteId?: string;
   isDemo?: boolean;
+  isSynthetic?: boolean;
   type: InAppNotificationType;
   title: string;
   message: string;
@@ -96,6 +98,7 @@ export async function createInAppNotificationIdempotent(
     ...(orgId ? { organizationId: orgId, orgId } : {}),
     ...(siteId ? { siteId } : {}),
     isDemo: Boolean(input.isDemo),
+    ...(input.isSynthetic === true ? { isSynthetic: true } : {}),
     type: input.type,
     title,
     message,
@@ -136,13 +139,14 @@ export async function createInAppNotificationIdempotent(
 function isNotificationVisibleToCaller(doc: any, authUser: AuthSession): boolean {
   if (!doc || doc.userId !== authUser.userId) return false;
   if (Boolean(doc.isDemo) !== Boolean(authUser.isDemo)) return false;
+  if (Boolean(doc.isSynthetic) !== Boolean(authUser.isSynthetic)) return false;
 
   const docScope = extractScope(doc);
   const callerScope = extractScope(authUser);
   if ((docScope.orgId || docScope.siteId) && (callerScope.orgId || callerScope.siteId)) {
     return isCoordinatorScopeAuthorized(
-      { ...callerScope, isDemo: Boolean(authUser.isDemo) },
-      { ...docScope, isDemo: Boolean(doc.isDemo) }
+      { ...callerScope, isDemo: Boolean(authUser.isDemo), isSynthetic: Boolean(authUser.isSynthetic) },
+      { ...docScope, isDemo: Boolean(doc.isDemo), isSynthetic: Boolean(doc.isSynthetic) }
     );
   }
   return true;

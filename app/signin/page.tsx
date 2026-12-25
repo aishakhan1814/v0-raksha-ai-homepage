@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
+import { ClipboardCheck, Droplets, FlaskConical, Shield } from "lucide-react";
 import { announceAccountChange, clearPrivateClientState, endCurrentSession } from "../../lib/client-session";
 import { isLocalDemoClientEnabled } from "../../lib/demo/route-guard";
 
@@ -11,7 +12,7 @@ const DEMO_SIGNIN_HUB_ENABLED = isLocalDemoClientEnabled({
 });
 
 // ─── Types ────────────────────────────────────────────────────────────────────
-type AccountType = "patient" | "donor" | "";
+type AccountType = "patient" | "donor" | "coordinator" | "lab" | "";
 
 interface SignInForm {
   identifier: string;
@@ -68,15 +69,25 @@ function portalForSessionRole(role?: string, isDemo?: boolean): { name: string; 
   if (role === "coordinator") {
     return {
       name: "Coordinator Portal",
-      href: isDemo || DEMO_SIGNIN_HUB_ENABLED ? "/demo/coordinator" : "/console",
+      href: isDemo && DEMO_SIGNIN_HUB_ENABLED ? "/demo/coordinator" : "/console?tab=coordination",
     };
   }
-  if (role === "lab") return { name: "Lab Portal", href: "/demo/lab" };
-  if (role === "blood_centre") return { name: "Blood Centre Portal", href: "/demo/blood-centre" };
+  if (role === "lab") {
+    return {
+      name: "Lab Portal",
+      href: isDemo && DEMO_SIGNIN_HUB_ENABLED ? "/demo/lab" : "/lab",
+    };
+  }
+  if (role === "blood_centre") {
+    return {
+      name: "Blood Centre Portal",
+      href: isDemo && DEMO_SIGNIN_HUB_ENABLED ? "/demo/blood-centre" : "/console?tab=coordination",
+    };
+  }
   if (role === "patient") {
     return {
       name: "Patient Portal",
-      href: isDemo ? "/demo/patient" : "/dashboard/patient",
+      href: isDemo && DEMO_SIGNIN_HUB_ENABLED ? "/demo/patient" : "/dashboard/patient",
     };
   }
   return { name: "Portal", href: "/" };
@@ -98,7 +109,12 @@ export default function SignInPage() {
     try {
       const params = new URLSearchParams(window.location.search);
       const requestedType = params.get("accountType");
-      if (requestedType === "donor" || requestedType === "patient") {
+      if (
+        requestedType === "donor" ||
+        requestedType === "patient" ||
+        requestedType === "coordinator" ||
+        requestedType === "lab"
+      ) {
         setForm((prev) => (prev.accountType ? prev : { ...prev, accountType: requestedType }));
       }
     } catch {
@@ -213,7 +229,7 @@ export default function SignInPage() {
       });
 
       if (res.ok) {
-        const data = await res.json() as { role?: string };
+        const data = await res.json() as { role?: string; isDemo?: boolean };
         const role = data.role;
 
         clearPrivateClientState();
@@ -221,7 +237,7 @@ export default function SignInPage() {
 
         setSuccessMsg("Sign in successful! Redirecting…");
         setTimeout(() => {
-          window.location.replace(role === "donor" ? "/dashboard/donor" : role === "patient" ? "/dashboard/patient" : "/console");
+          window.location.replace(portalForSessionRole(role, data.isDemo).href);
         }, 800);
       } else {
         const data = await res.json().catch(() => ({})) as { error?: string; message?: string };
@@ -316,8 +332,10 @@ export default function SignInPage() {
           position:relative; overflow:hidden;
         }
         .type-card:hover            { border-color:rgba(192,21,42,.4); background:rgba(17,30,55,.9); }
-        .sel-donor   { border-color:#C0152A!important; background:rgba(192,21,42,.08)!important; box-shadow:0 0 20px rgba(192,21,42,.15)!important; }
-        .sel-patient { border-color:#2CA8A0!important; background:rgba(44,168,160,.08)!important; box-shadow:0 0 20px rgba(44,168,160,.15)!important; }
+        .sel-donor       { border-color:#C0152A!important; background:rgba(192,21,42,.08)!important; box-shadow:0 0 20px rgba(192,21,42,.15)!important; }
+        .sel-patient     { border-color:#2CA8A0!important; background:rgba(44,168,160,.08)!important; box-shadow:0 0 20px rgba(44,168,160,.15)!important; }
+        .sel-coordinator { border-color:#D4A847!important; background:rgba(212,168,71,.08)!important; box-shadow:0 0 20px rgba(212,168,71,.15)!important; }
+        .sel-lab         { border-color:#38BDF8!important; background:rgba(56,189,248,.08)!important; box-shadow:0 0 20px rgba(56,189,248,.15)!important; }
 
         .divider { display:flex; align-items:center; gap:16px; margin:4px 0; }
         .divider::before,.divider::after { content:''; flex:1; height:1px; background:rgba(139,26,42,.2); }
@@ -473,13 +491,13 @@ export default function SignInPage() {
               <span className="lbl" style={{ color: errors.accountType ? "#C0152A" : "#6B7280" }}>
                 I am signing in as *
               </span>
-              <div style={{ display: "flex", gap: 10 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
                 {/* Donor */}
                 <button type="button"
                   className={`type-card ${form.accountType === "donor" ? "sel-donor" : ""}`}
                   onClick={() => setField("accountType", "donor")}>
-                  <span style={{ fontSize: "1.4rem" }}>🩸</span>
-                  <span style={{ fontSize: ".82rem", fontWeight: 600, color: form.accountType === "donor" ? "#FAF9F7" : "#9CA3AF", letterSpacing: ".04em" }}>
+                  <Droplets size={20} style={{ color: "#C0152A" }} />
+                  <span style={{ fontSize: ".8rem", fontWeight: 600, color: form.accountType === "donor" ? "#FAF9F7" : "#9CA3AF", letterSpacing: ".04em" }}>
                     DONOR
                   </span>
                   {form.accountType === "donor" && (
@@ -490,12 +508,36 @@ export default function SignInPage() {
                 <button type="button"
                   className={`type-card ${form.accountType === "patient" ? "sel-patient" : ""}`}
                   onClick={() => setField("accountType", "patient")}>
-                  <span style={{ fontSize: "1.4rem" }}>🛡️</span>
-                  <span style={{ fontSize: ".82rem", fontWeight: 600, color: form.accountType === "patient" ? "#FAF9F7" : "#9CA3AF", letterSpacing: ".04em" }}>
+                  <Shield size={20} style={{ color: "#2CA8A0" }} />
+                  <span style={{ fontSize: ".8rem", fontWeight: 600, color: form.accountType === "patient" ? "#FAF9F7" : "#9CA3AF", letterSpacing: ".04em" }}>
                     PATIENT / FAMILY
                   </span>
                   {form.accountType === "patient" && (
                     <span style={{ position: "absolute", top: 6, right: 8, width: 8, height: 8, borderRadius: "50%", background: "#2CA8A0", boxShadow: "0 0 6px #2CA8A0" }} />
+                  )}
+                </button>
+                {/* Coordinator */}
+                <button type="button"
+                  className={`type-card ${form.accountType === "coordinator" ? "sel-coordinator" : ""}`}
+                  onClick={() => setField("accountType", "coordinator")}>
+                  <ClipboardCheck size={20} style={{ color: "#D4A847" }} />
+                  <span style={{ fontSize: ".8rem", fontWeight: 600, color: form.accountType === "coordinator" ? "#FAF9F7" : "#9CA3AF", letterSpacing: ".04em" }}>
+                    COORDINATOR
+                  </span>
+                  {form.accountType === "coordinator" && (
+                    <span style={{ position: "absolute", top: 6, right: 8, width: 8, height: 8, borderRadius: "50%", background: "#D4A847", boxShadow: "0 0 6px #D4A847" }} />
+                  )}
+                </button>
+                {/* Lab */}
+                <button type="button"
+                  className={`type-card ${form.accountType === "lab" ? "sel-lab" : ""}`}
+                  onClick={() => setField("accountType", "lab")}>
+                  <FlaskConical size={20} style={{ color: "#38BDF8" }} />
+                  <span style={{ fontSize: ".8rem", fontWeight: 600, color: form.accountType === "lab" ? "#FAF9F7" : "#9CA3AF", letterSpacing: ".04em" }}>
+                    LAB
+                  </span>
+                  {form.accountType === "lab" && (
+                    <span style={{ position: "absolute", top: 6, right: 8, width: 8, height: 8, borderRadius: "50%", background: "#38BDF8", boxShadow: "0 0 6px #38BDF8" }} />
                   )}
                 </button>
               </div>
@@ -507,7 +549,9 @@ export default function SignInPage() {
             {/* Email or Phone */}
             <div style={{ marginBottom: "1.2rem" }}>
               <label className="lbl" style={{ color: errors.identifier ? "#C0152A" : focusedField === "identifier" ? "#FAF9F7" : "#6B7280" }}>
-                Email or Phone Number *
+                {form.accountType === "coordinator" || form.accountType === "lab"
+                  ? "Staff Email Address *"
+                  : "Email or Phone Number *"}
               </label>
               <input
                 type="text"
@@ -516,14 +560,18 @@ export default function SignInPage() {
                 onChange={e => setField("identifier", e.target.value)}
                 onFocus={() => setFocusedField("identifier")}
                 onBlur={() => setFocusedField(null)}
-                placeholder="you@example.com or +91 98765 43210"
+                placeholder={
+                  form.accountType === "coordinator" || form.accountType === "lab"
+                    ? "staff@organization.org"
+                    : "you@example.com or +91 98765 43210"
+                }
                 autoComplete="username"
               />
               {errors.identifier ? (
                 <p style={{ color: "#C0152A", fontSize: ".73rem", marginTop: 5 }}>{errors.identifier}</p>
               ) : (
                 <p style={{ color: "#6B7280", fontSize: ".72rem", marginTop: 5 }}>
-                  Use the email or phone number you registered with (coordinators use email).
+                  Patients and donors may sign in with email or phone; coordinators and lab staff use email.
                 </p>
               )}
             </div>
@@ -589,7 +637,17 @@ export default function SignInPage() {
                   <Spinner /> Verifying…
                 </span>
               ) : (
-                `Sign In ${form.accountType === "donor" ? "as Donor" : form.accountType === "patient" ? "as Patient" : "→"}`
+                `Sign In ${
+                  form.accountType === "donor"
+                    ? "as Donor"
+                    : form.accountType === "patient"
+                    ? "as Patient"
+                    : form.accountType === "coordinator"
+                    ? "as Coordinator"
+                    : form.accountType === "lab"
+                    ? "as Lab"
+                    : "→"
+                }`
               )}
             </button>
 
@@ -600,8 +658,14 @@ export default function SignInPage() {
 
             {/* Register links */}
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <a href="/register/donor" className="reg-link reg-link-red">🩸 Register Donor</a>
-              <a href="/register/patient" className="reg-link reg-link-teal">🛡️ Register Patient</a>
+              <a href="/register/donor" className="reg-link reg-link-red">
+                <Droplets size={14} style={{ color: "#C0152A" }} />
+                Register Donor
+              </a>
+              <a href="/register/patient" className="reg-link reg-link-teal">
+                <Shield size={14} style={{ color: "#2CA8A0" }} />
+                Register Patient
+              </a>
             </div>
 
             <p style={{ marginTop: "2rem", fontSize: ".72rem", color: "#374151", textAlign: "center", lineHeight: 1.6 }}>

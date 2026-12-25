@@ -96,6 +96,7 @@ export async function POST(
         orgId: scope.orgId || undefined,
         siteId: scope.siteId || undefined,
         ...(auth.user.isDemo === true ? { isDemo: true } : {}),
+        ...(auth.user.isSynthetic === true ? { isSynthetic: true } : {}),
       },
       {
         notes: typeof notes === "string" ? notes : undefined,

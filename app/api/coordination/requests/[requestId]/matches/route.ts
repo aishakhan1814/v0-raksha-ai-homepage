@@ -27,6 +27,7 @@ export async function POST(
       orgId: auth.user.orgId,
       siteId: auth.user.siteId,
       ...(auth.user.isDemo === true ? { isDemo: true } : {}),
+      ...(auth.user.isSynthetic === true ? { isSynthetic: true } : {}),
     };
 
     const requestsAntibodyUpdate =
@@ -52,6 +53,7 @@ export async function POST(
       const isPersistedCoordinator =
         Boolean(coordinatorDoc) &&
         (!coordinatorDoc.role || coordinatorDoc.role === "coordinator") &&
+        Boolean(coordinatorDoc?.isSynthetic) === Boolean(auth.user.isSynthetic) &&
         (!auth.user.email ||
           !coordinatorDoc.email ||
           String(auth.user.email).toLowerCase() === String(coordinatorDoc.email).toLowerCase());

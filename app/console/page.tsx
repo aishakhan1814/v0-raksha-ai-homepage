@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { useLanguage, Language } from "@/context/LanguageContext";
+import { endCurrentSession } from "@/lib/client-session";
 import { StatsPanel } from "@/components/raksha/console/stats-panel";
 import { DonorTable } from "@/components/raksha/console/donor-table";
 import { BridgesPanel } from "@/components/raksha/console/bridges-panel";
@@ -53,6 +54,16 @@ export default function ConsolePage() {
   const { lang: language, setLang: setLanguage } = useLanguage();
   const [tab, setTab] = useState<Tab>("overview");
   const [consoleData, setConsoleData] = useState<any>(null);
+  const [coordinatorUser, setCoordinatorUser] = useState<{
+    userId?: string;
+    name?: string;
+    email?: string;
+    role?: string;
+    organizationId?: string | null;
+    siteId?: string | null;
+    isSynthetic?: boolean;
+    isDemo?: boolean;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const loadGeneration = useRef(0);
@@ -66,7 +77,7 @@ export default function ConsolePage() {
     try {
       const res = await fetch("/api/console/data", { cache: "no-store", credentials: "same-origin", signal: controller.signal });
       if (generation !== loadGeneration.current) return;
-      if (res.status === 401 || res.status === 403) { window.location.replace("/signin"); return; }
+      if (res.status === 401 || res.status === 403) { window.location.replace("/signin?accountType=coordinator"); return; }
       const json = await res.json();
       if (generation !== loadGeneration.current) return;
       if (json.success) {
@@ -95,6 +106,14 @@ export default function ConsolePage() {
     }
 
     loadData();
+    fetch("/api/auth/me", { cache: "no-store", credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.authenticated && data.user) {
+          setCoordinatorUser(data.user);
+        }
+      })
+      .catch(() => {});
     // Poll data every 10 seconds for real-time console updates
     const interval = setInterval(loadData, 10000);
     return () => { clearInterval(interval); loadGeneration.current += 1; activeRequest.current?.abort(); };
@@ -106,6 +125,14 @@ export default function ConsolePage() {
       const url = new URL(window.location.href);
       url.searchParams.set("tab", newTab);
       window.history.replaceState({}, "", url.toString());
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await endCurrentSession();
+    } finally {
+      window.location.replace("/signin?accountType=coordinator");
     }
   };
 
@@ -139,7 +166,23 @@ export default function ConsolePage() {
           <a href="/">
             <Logo />
           </a>
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-3 sm:gap-4">
+            {coordinatorUser && (
+              <div className="hidden md:flex items-center gap-2 rounded border border-slate-700/80 bg-raksha-deep px-2.5 py-1 text-[11px] font-mono text-slate-200">
+                <span className="font-semibold text-raksha-teal">
+                  {coordinatorUser.name || coordinatorUser.userId || "Coordinator"}
+                </span>
+                <span className="text-slate-500">·</span>
+                <span>
+                  {coordinatorUser.organizationId || "ORG"} / {coordinatorUser.siteId || "SITE"}
+                </span>
+                {coordinatorUser.isSynthetic && (
+                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-200">
+                    Synthetic
+                  </span>
+                )}
+              </div>
+            )}
             {/* Language Selector */}
             <div className="flex items-center gap-2">
               <span className="text-xs text-raksha-muted">🌐</span>
@@ -166,6 +209,13 @@ export default function ConsolePage() {
             >
               Back to site
             </a>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="px-2.5 py-1 border border-raksha-crimson/60 text-[11px] font-semibold uppercase tracking-wider text-raksha-crimson hover:bg-raksha-crimson hover:text-white transition-colors cursor-pointer"
+            >
+              Sign Out
+            </button>
           </div>
         </div>
       </header>
@@ -184,15 +234,26 @@ export default function ConsolePage() {
               Live data across donors, patients, bridges, and outreach.
             </p>
           </div>
-          <a
-            href="/patient/search"
-            className="px-4 py-2 border text-xs font-semibold uppercase tracking-wider transition-all"
-            style={{ borderRadius: "0px", borderColor: "#2CA8A0", color: "#2CA8A0" }}
-            onMouseEnter={e => { (e.currentTarget as HTMLAnchorElement).style.backgroundColor = "#2CA8A0"; (e.currentTarget as HTMLAnchorElement).style.color = "#FAF9F7"; }}
-            onMouseLeave={e => { (e.currentTarget as HTMLAnchorElement).style.backgroundColor = "transparent"; (e.currentTarget as HTMLAnchorElement).style.color = "#2CA8A0"; }}
-          >
-            🔍 Search Patient Registry
-          </a>
+          <div className="flex flex-wrap items-center gap-3">
+            {tab !== "coordination" && (
+              <button
+                type="button"
+                onClick={() => handleTabChange("coordination")}
+                className="px-4 py-2 bg-[#2CA8A0] text-[#07111E] text-xs font-bold uppercase tracking-wider hover:opacity-90 cursor-pointer"
+              >
+                Open Blood Requests &amp; Outreach
+              </button>
+            )}
+            <a
+              href="/patient/search"
+              className="px-4 py-2 border text-xs font-semibold uppercase tracking-wider transition-all"
+              style={{ borderRadius: "0px", borderColor: "#2CA8A0", color: "#2CA8A0" }}
+              onMouseEnter={e => { (e.currentTarget as HTMLAnchorElement).style.backgroundColor = "#2CA8A0"; (e.currentTarget as HTMLAnchorElement).style.color = "#FAF9F7"; }}
+              onMouseLeave={e => { (e.currentTarget as HTMLAnchorElement).style.backgroundColor = "transparent"; (e.currentTarget as HTMLAnchorElement).style.color = "#2CA8A0"; }}
+            >
+              Search Patient Registry
+            </a>
+          </div>
         </div>
 
         {/* Tabs */}

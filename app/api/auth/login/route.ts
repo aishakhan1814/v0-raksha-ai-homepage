@@ -73,6 +73,8 @@ export async function POST(request: Request) {
         ? donor.siteId.trim()
         : undefined;
 
+    const isSyntheticAccount = Boolean(donor?.isSynthetic);
+
     // Generate JWT token with verified claims and persisted scope
     const token = signJWT(
       {
@@ -84,6 +86,7 @@ export async function POST(request: Request) {
         ...(resolvedOrganizationId ? { organizationId: resolvedOrganizationId, orgId: resolvedOrganizationId } : {}),
         ...(resolvedSiteId ? { siteId: resolvedSiteId } : {}),
         ...(isDemoAccount ? { isDemo: true } : {}),
+        ...(isSyntheticAccount ? { isSynthetic: true } : {}),
       },
       JWT_SECRET,
       7 * 24 * 3600 // 7 days
@@ -94,6 +97,7 @@ export async function POST(request: Request) {
       success: true,
       donorId: donor.donorId || donor._id.toString(),
       ...(isDemoAccount ? { isDemo: true } : {}),
+      ...(isSyntheticAccount ? { isSynthetic: true } : {}),
       user: {
         userId: donor.donorId || donor._id.toString(),
         name: fullName,
@@ -104,6 +108,7 @@ export async function POST(request: Request) {
         ...(resolvedOrganizationId ? { organizationId: resolvedOrganizationId, orgId: resolvedOrganizationId } : {}),
         ...(resolvedSiteId ? { siteId: resolvedSiteId } : {}),
         ...(isDemoAccount ? { isDemo: true } : {}),
+        ...(isSyntheticAccount ? { isSynthetic: true } : {}),
       },
       donor: {
         donorId: donor.donorId || donor._id.toString(),

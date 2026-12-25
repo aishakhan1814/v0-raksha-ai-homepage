@@ -97,7 +97,10 @@ export async function GET(
     if (!patient) {
       return Response.json({ success: false, error: "Patient not found in MongoDB" }, { status: 404 });
     }
-    if (Boolean(auth.user.isDemo) !== Boolean(patient?.isDemo)) {
+    if (
+      Boolean(auth.user.isDemo) !== Boolean(patient?.isDemo) ||
+      Boolean(auth.user.isSynthetic) !== Boolean(patient?.isSynthetic)
+    ) {
       return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
     }
     if (auth.user.role === "patient" && patient.patientId !== auth.user.userId) {
@@ -105,7 +108,16 @@ export async function GET(
     }
     if (auth.user.role === "coordinator") {
       const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
-      if (!isCoordinatorAuthorizedForRecord({ ...coordinatorScope, isDemo: Boolean(auth.user.isDemo) }, patient)) {
+      if (
+        !isCoordinatorAuthorizedForRecord(
+          {
+            ...coordinatorScope,
+            isDemo: Boolean(auth.user.isDemo),
+            isSynthetic: Boolean(auth.user.isSynthetic),
+          },
+          patient
+        )
+      ) {
         return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
       }
     }
@@ -138,12 +150,21 @@ export async function GET(
     const patientScope = extractScope(patient);
     const donors = allDonors.filter((d: any) => {
       if (Boolean(d?.isDemo) !== Boolean(patient?.isDemo)) return false;
+      if (Boolean(d?.isSynthetic) !== Boolean(patient?.isSynthetic)) return false;
       if (patientScope.orgId || patientScope.siteId) {
         const donorScope = extractScope(d);
-        if (Boolean(patient?.isDemo) || donorScope.orgId || donorScope.siteId) {
+        if (Boolean(patient?.isDemo) || Boolean(patient?.isSynthetic) || donorScope.orgId || donorScope.siteId) {
           return isCoordinatorScopeAuthorized(
-            { ...patientScope, isDemo: Boolean(patient?.isDemo) },
-            { ...donorScope, isDemo: Boolean(d?.isDemo) }
+            {
+              ...patientScope,
+              isDemo: Boolean(patient?.isDemo),
+              isSynthetic: Boolean(patient?.isSynthetic),
+            },
+            {
+              ...donorScope,
+              isDemo: Boolean(d?.isDemo),
+              isSynthetic: Boolean(d?.isSynthetic),
+            }
           );
         }
       }

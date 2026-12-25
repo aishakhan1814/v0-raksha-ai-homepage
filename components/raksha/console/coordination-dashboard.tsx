@@ -72,6 +72,7 @@ export interface DonorCandidate {
   rawPhone?: string;
   responseChannel?: "SMS" | "WHATSAPP" | "SIMULATED" | "PORTAL";
   isSimulated?: boolean;
+  terminalReason?: "DECLINED" | "DEFERRED" | "TIMED_OUT" | "SCREENING_FAILED";
 }
 
 export type MLPrioritization =
@@ -137,11 +138,15 @@ export interface BloodRequestRecord {
     hospital: string;
     hematologist?: string;
     antibodyHistory?: string[];
+    antibodyHistoryStatus?: "negative" | "positive" | "unknown";
     targetTransfusionDate?: string;
   };
+  organizationId?: string;
+  siteId?: string;
   candidates: DonorCandidate[];
+  backupCandidates?: DonorCandidate[];
   mlPrioritization?: MLPrioritization;
-  clinicalMatchingStatus?: { status: "READY" } | { status: "BLOCKED"; reason: "antibody_history_not_recorded" };
+  clinicalMatchingStatus?: { status: "READY" | "REVIEW" } | { status: "BLOCKED"; reason: "antibody_history_not_recorded" | string };
   approvedCandidateIds: string[];
   assignedCoordinatorId?: string;
   assignedCoordinatorName?: string;
@@ -157,6 +162,8 @@ export interface BloodRequestRecord {
   auditTrail: AuditEvent[];
   notifications: NotificationRecord[];
   inboundResponses?: InboundWebhookRecord[];
+  clinicalEvents?: Array<any>;
+  collectedUnits?: Array<any>;
   lastResponseAt?: string;
   invalidResponsesCount?: number;
   duplicateWebhookCount?: number;
@@ -169,6 +176,7 @@ import {
   formatDateTime,
   getStatusBadge,
   getUrgencyBadge,
+  getCoordinatorNextActionSummary,
 } from "@/lib/coordination/ui-helpers";
 import { useInAppNotifications } from "@/lib/notifications/use-in-app-notifications";
 import { InAppNotificationPanel } from "@/components/notifications/in-app-notification-panel";
@@ -479,7 +487,10 @@ export default function CoordinationDashboard() {
     }
   };
 
-  const handleRunMatching = async () => {
+  const handleRunMatching = async (antibodyOverride?: {
+    antibodyHistoryStatus: "negative";
+    antibodyHistory: string[];
+  }) => {
     if (!selectedRequest) return;
     try {
       setActionLoading(true);
@@ -488,7 +499,11 @@ export default function CoordinationDashboard() {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ maxCandidates: 10, radiusKm: 25 }),
+        body: JSON.stringify({
+          maxCandidates: 5,
+          maxDistanceKm: 100,
+          ...(antibodyOverride || {}),
+        }),
       });
       const data = await res.json();
       if (res.ok && data.success) {
@@ -498,8 +513,12 @@ export default function CoordinationDashboard() {
           ? " Clinical antibody history is not recorded; no automated candidates were generated pending coordinator review."
           : matchingStatus?.status === "APPLIED"
           ? ` Retrospective engagement ordering applied (model ${matchingStatus.modelVersion}); clinical rules remain authoritative.`
-          : ` ML prioritization unavailable (${matchingStatus?.reason || "not reported"}); deterministic order retained.`;
-        showNotification(`Matched ${data.request?.candidates?.length ?? 0} compatible donor candidates.${prioritizationMessage}`);
+          : ` Deterministic clinical ranking applied.`;
+        showNotification(
+          `Matched ${data.request?.candidates?.length ?? 0} primary (${
+            data.request?.backupCandidates?.length ?? 0
+          } backup) compatible donor candidates.${prioritizationMessage}`
+        );
         await fetchRequestDetails(selectedRequest.requestId);
         await fetchRequests();
       } else {
@@ -517,6 +536,25 @@ export default function CoordinationDashboard() {
     try {
       setActionLoading(true);
       setError(null);
+      const isPostReviewPromotion = [
+        "COORDINATOR_APPROVED",
+        "OUTREACH_PENDING",
+        "OUTREACH_IN_PROGRESS",
+        "AWAITING_RESPONSES",
+        "PARTIALLY_ACCEPTED",
+        "ESCALATED",
+      ].includes(selectedRequest.status);
+      const approvedSet = new Set(selectedRequest.approvedCandidateIds || []);
+      const unapprovedCandidates = selectedRequest.candidates
+        .filter((c) => !approvedSet.has(c.donorId) && !c.terminalReason)
+        .map((c) => c.donorId);
+      const selectedList = Array.from(selectedCandidates);
+      const idsToSend = isPostReviewPromotion
+        ? selectedList.filter((id) => !approvedSet.has(id)).length > 0
+          ? selectedList.filter((id) => !approvedSet.has(id))
+          : unapprovedCandidates
+        : selectedList;
+
       const res = await fetch(`/api/coordination/requests/${selectedRequest.requestId}/review`, {
         method: "POST",
         credentials: "include",
@@ -524,7 +562,7 @@ export default function CoordinationDashboard() {
         body: JSON.stringify({
           action: "APPROVE",
           reviewNotes: reviewNotes || "Coordinator approved candidate pool for outreach",
-          selectedCandidateIds: Array.from(selectedCandidates),
+          selectedCandidateIds: idsToSend,
         }),
       });
       const data = await res.json();
@@ -581,7 +619,16 @@ export default function CoordinationDashboard() {
       setActionLoading(true);
       setError(null);
       const idempotencyKey = `outreach-${selectedRequest.requestId}-${Date.now()}`;
-      const candidateIds = Array.from(selectedCandidates);
+      const notifiedIds = new Set(
+        (selectedRequest.notifications || [])
+          .filter((n) => n.deliveryStatus === "SENT" || n.deliveryStatus === "DELIVERED")
+          .map((n) => n.donorId)
+      );
+      const unnotifiedSelected = Array.from(selectedCandidates).filter(
+        (id) => !notifiedIds.has(id)
+      );
+      const candidateIds =
+        unnotifiedSelected.length > 0 ? unnotifiedSelected : Array.from(selectedCandidates);
 
       const res = await fetch(`/api/coordination/requests/${selectedRequest.requestId}/outreach`, {
         method: "POST",
@@ -594,7 +641,13 @@ export default function CoordinationDashboard() {
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        showNotification(`Outreach dispatched successfully to ${data.notificationsDispatched} donors`);
+        const sentCount =
+          typeof data.notificationsDispatched === "number"
+            ? data.notificationsDispatched
+            : Array.isArray(data.request?.notifications)
+            ? data.request.notifications.length
+            : candidateIds.length;
+        showNotification(data.message || `Outreach dispatched successfully (${sentCount} notification record(s)).`);
         setIsOutreachDialogOpen(false);
         await fetchRequestDetails(selectedRequest.requestId);
         await fetchRequests();
@@ -638,7 +691,10 @@ export default function CoordinationDashboard() {
     }
   };
 
-  const handleTriggerEscalation = async () => {
+  const handleTriggerEscalation = async (options?: {
+    forceEscalate?: boolean;
+    reason?: string;
+  }) => {
     if (!selectedRequest) return;
     try {
       setActionLoading(true);
@@ -647,11 +703,24 @@ export default function CoordinationDashboard() {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          options?.forceEscalate
+            ? {
+                forceEscalate: true,
+                reason:
+                  options.reason ||
+                  "Coordinator initiated clinical escalation (backup pool exhausted or SLA risk).",
+              }
+            : {}
+        ),
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        if (data.escalated) {
-          showNotification(`Request escalated! Reason: ${data.message}`);
+        const escalatedNow = Boolean(data.isEscalated ?? data.escalated);
+        if (escalatedNow) {
+          showNotification(
+            `Request escalated! Reason: ${data.escalationReason || data.message || "Escalation active"}`
+          );
         } else {
           showNotification(data.message || "SLA checked: Request within acceptable window");
         }
@@ -667,6 +736,40 @@ export default function CoordinationDashboard() {
     }
   };
 
+  const handlePromoteBackup = async (
+    failedDonorId: string,
+    reason: "DECLINED" | "DEFERRED" | "TIMED_OUT" | "SCREENING_FAILED"
+  ) => {
+    if (!selectedRequest) return;
+    try {
+      setActionLoading(true);
+      setError(null);
+      const res = await fetch(`/api/coordination/requests/${selectedRequest.requestId}/promote`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ failedDonorId, reason }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        showNotification(
+          data.message ||
+            (data.promotedCandidate
+              ? `Promoted backup donor ${data.promotedCandidate.donorId}. Approve and dispatch outreach.`
+              : "No remaining backups; consider escalating the request.")
+        );
+        await fetchRequestDetails(selectedRequest.requestId);
+        await fetchRequests();
+      } else {
+        setError(data.error || "Failed to promote backup donor");
+      }
+    } catch (err: any) {
+      setError(err.message || "Network error promoting backup donor");
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const handleCompleteRequest = async () => {
     if (!selectedRequest) return;
     try {
@@ -676,7 +779,7 @@ export default function CoordinationDashboard() {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ completionNotes: "Coordinator marked blood request fulfilled and completed" }),
+        body: JSON.stringify({ notes: "Coordinator marked blood request fulfilled and completed" }),
       });
       const data = await res.json();
       if (res.ok && data.success) {
@@ -1232,9 +1335,48 @@ export default function CoordinationDashboard() {
                   </div>
                 )}
 
+                {/* Coordinator Next Action Guidance */}
+                {(() => {
+                  const nextSummary = getCoordinatorNextActionSummary(selectedRequest as any);
+                  return (
+                    <div className="rounded-lg border border-raksha-teal/35 bg-[#07111E] px-3.5 py-2.5 text-xs text-slate-200 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-bold uppercase tracking-wider text-raksha-teal mr-2">
+                          Next Action:
+                        </span>
+                        <span>{nextSummary}</span>
+                      </div>
+                      {(selectedRequest.organizationId || selectedRequest.siteId) && (
+                        <span className="font-mono text-[11px] text-slate-400">
+                          Scope: {selectedRequest.organizationId || "ORG"} / {selectedRequest.siteId || "SITE"}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Lifecycle Action Bar */}
+                {(() => {
+                  const approvedSet = new Set(selectedRequest.approvedCandidateIds || []);
+                  const hasUnapprovedCandidates = selectedRequest.candidates.some(
+                    (c) => !approvedSet.has(c.donorId)
+                  );
+                  const notifiedDonorIds = new Set(
+                    (selectedRequest.notifications || [])
+                      .filter((n) => n.deliveryStatus === "SENT" || n.deliveryStatus === "DELIVERED")
+                      .map((n) => n.donorId)
+                  );
+                  const hasUnnotifiedApproved = (selectedRequest.approvedCandidateIds || []).some(
+                    (id) => !notifiedDonorIds.has(id)
+                  );
+                  const needsGate2Override =
+                    selectedRequest.candidates.length === 0 &&
+                    (selectedRequest.clinicalMatchingStatus?.status === "BLOCKED" ||
+                      selectedRequest.clinicalMatchingStatus?.status === "REVIEW");
+
+                  return (
                 <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-raksha-wine/10">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {/* Claim Request Button (C1 Shared Queue Ownership) */}
                     {!selectedRequest.assignedCoordinatorId &&
                       selectedRequest.status !== "COMPLETED" &&
@@ -1243,57 +1385,88 @@ export default function CoordinationDashboard() {
                         <button
                           onClick={handleClaimRequest}
                           disabled={actionLoading}
-                          className="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 rounded-lg text-xs font-semibold text-amber-200 transition-colors flex items-center gap-1.5"
+                          className="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 rounded-lg text-xs font-semibold text-amber-200 transition-colors flex items-center gap-1.5 cursor-pointer"
                         >
                           <ShieldCheck className="w-3.5 h-3.5" />
                           Claim Request
                         </button>
                       )}
+                    {/* Gate 2 Antibody Verification & Top-5 Matching */}
+                    {needsGate2Override && selectedRequest.status !== "CANCELLED" && (
+                      <button
+                        onClick={() =>
+                          void handleRunMatching({
+                            antibodyHistoryStatus: "negative",
+                            antibodyHistory: [],
+                          })
+                        }
+                        disabled={actionLoading}
+                        className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-[#07111E] rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        Verify Negative Antibody Screen &amp; Run Top-5 Matching
+                      </button>
+                    )}
                     {/* Run Matching Button */}
                     {selectedRequest.candidates.length === 0 && selectedRequest.status !== "CANCELLED" && (
                       <button
-                        onClick={handleRunMatching}
+                        onClick={() => void handleRunMatching()}
                         disabled={actionLoading}
-                        className="px-3 py-1.5 bg-raksha-teal/20 hover:bg-raksha-teal/30 border border-raksha-teal/40 rounded-lg text-xs font-semibold text-raksha-teal transition-colors flex items-center gap-1.5"
+                        className="px-3 py-1.5 bg-raksha-teal/20 hover:bg-raksha-teal/30 border border-raksha-teal/40 rounded-lg text-xs font-semibold text-raksha-teal transition-colors flex items-center gap-1.5 cursor-pointer"
                       >
                         <UserCheck className="w-3.5 h-3.5" />
                         Run Matching Engine
                       </button>
                     )}
 
-                    {/* Approve Outreach Dialog Trigger */}
+                    {/* Approve Outreach Dialog Trigger (including newly promoted backups) */}
                     {(selectedRequest.status === "PENDING_COORDINATOR_REVIEW" ||
                       selectedRequest.status === "MATCHING" ||
-                      selectedRequest.status === "COORDINATOR_REJECTED") && (
+                      selectedRequest.status === "COORDINATOR_REJECTED" ||
+                      (["AWAITING_RESPONSES", "PARTIALLY_ACCEPTED", "ESCALATED"].includes(
+                        selectedRequest.status
+                      ) &&
+                        hasUnapprovedCandidates)) && (
                       <button
                         onClick={() => setIsApproveDialogOpen(true)}
                         disabled={actionLoading || selectedRequest.candidates.length === 0}
-                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 rounded-lg text-xs font-semibold text-white transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 rounded-lg text-xs font-semibold text-white transition-colors flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                       >
                         <ShieldCheck className="w-3.5 h-3.5" />
-                        Coordinator Review & Approve ({selectedCandidates.size})
+                        {hasUnapprovedCandidates &&
+                        ["AWAITING_RESPONSES", "PARTIALLY_ACCEPTED", "ESCALATED"].includes(
+                          selectedRequest.status
+                        )
+                          ? `Approve Promoted Backup (${selectedCandidates.size})`
+                          : `Coordinator Review & Approve (${selectedCandidates.size})`}
                       </button>
                     )}
 
                     {/* Reject Candidates Trigger */}
-                    {selectedRequest.status === "PENDING_COORDINATOR_REVIEW" && (
+                    {(selectedRequest.status === "PENDING_COORDINATOR_REVIEW" ||
+                      selectedRequest.status === "MATCHING") &&
+                      selectedRequest.candidates.length > 0 && (
                       <button
                         onClick={() => setIsRejectDialogOpen(true)}
                         disabled={actionLoading}
-                        className="px-3 py-1.5 bg-rose-950/60 hover:bg-rose-900 border border-rose-500/40 rounded-lg text-xs font-medium text-rose-300 transition-colors flex items-center gap-1.5"
+                        className="px-3 py-1.5 bg-rose-950/60 hover:bg-rose-900 border border-rose-500/40 rounded-lg text-xs font-medium text-rose-300 transition-colors flex items-center gap-1.5 cursor-pointer"
                       >
                         <XCircle className="w-3.5 h-3.5" />
                         Reject Candidates
                       </button>
                     )}
 
-                    {/* Dispatch Outreach Trigger */}
+                    {/* Dispatch Outreach Trigger (primary shortlist or newly approved backup) */}
                     {(selectedRequest.status === "COORDINATOR_APPROVED" ||
-                      selectedRequest.status === "OUTREACH_PENDING") && (
+                      selectedRequest.status === "OUTREACH_PENDING" ||
+                      (["OUTREACH_IN_PROGRESS", "AWAITING_RESPONSES", "PARTIALLY_ACCEPTED", "ESCALATED"].includes(
+                        selectedRequest.status
+                      ) &&
+                        hasUnnotifiedApproved)) && (
                       <button
                         onClick={() => setIsOutreachDialogOpen(true)}
                         disabled={actionLoading}
-                        className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 rounded-lg text-xs font-semibold text-white transition-colors flex items-center gap-1.5"
+                        className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 rounded-lg text-xs font-semibold text-white transition-colors flex items-center gap-1.5 cursor-pointer"
                       >
                         <Send className="w-3.5 h-3.5" />
                         Dispatch Outreach
@@ -1301,11 +1474,12 @@ export default function CoordinationDashboard() {
                     )}
 
                     {/* Complete Request */}
-                    {selectedRequest.status === "ACCEPTED_FULFILLED" && (
+                    {(selectedRequest.status === "ACCEPTED_FULFILLED" ||
+                      selectedRequest.status === "ESCALATED") && (
                       <button
                         onClick={handleCompleteRequest}
                         disabled={actionLoading}
-                        className="px-3 py-1.5 bg-green-600 hover:bg-green-500 rounded-lg text-xs font-semibold text-white transition-colors flex items-center gap-1.5"
+                        className="px-3 py-1.5 bg-green-600 hover:bg-green-500 rounded-lg text-xs font-semibold text-white transition-colors flex items-center gap-1.5 cursor-pointer"
                       >
                         <CheckCircle className="w-3.5 h-3.5" />
                         Complete Request
@@ -1313,14 +1487,28 @@ export default function CoordinationDashboard() {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Manual Escalation */}
+                    {selectedRequest.status !== "COMPLETED" &&
+                      selectedRequest.status !== "CANCELLED" &&
+                      selectedRequest.status !== "ESCALATED" && (
+                        <button
+                          onClick={() => void handleTriggerEscalation({ forceEscalate: true })}
+                          disabled={actionLoading}
+                          className="px-2.5 py-1.5 bg-amber-950/50 hover:bg-amber-900/70 border border-amber-500/40 rounded-lg text-xs font-semibold text-amber-200 transition-colors flex items-center gap-1 cursor-pointer"
+                        >
+                          <AlertTriangle className="w-3 h-3 text-amber-300" />
+                          Escalate Request
+                        </button>
+                      )}
+
                     {/* Evaluate Escalation / SLA */}
                     {selectedRequest.status !== "COMPLETED" &&
                       selectedRequest.status !== "CANCELLED" && (
                         <button
-                          onClick={handleTriggerEscalation}
+                          onClick={() => void handleTriggerEscalation()}
                           disabled={actionLoading}
-                          className="px-2.5 py-1.5 bg-black/40 hover:bg-black/60 border border-raksha-wine/30 rounded-lg text-xs font-medium text-raksha-muted hover:text-raksha-white transition-colors flex items-center gap-1"
+                          className="px-2.5 py-1.5 bg-black/40 hover:bg-black/60 border border-raksha-wine/30 rounded-lg text-xs font-medium text-raksha-muted hover:text-raksha-white transition-colors flex items-center gap-1 cursor-pointer"
                         >
                           <Clock className="w-3 h-3 text-amber-400" />
                           Check SLA
@@ -1333,13 +1521,15 @@ export default function CoordinationDashboard() {
                         <button
                           onClick={handleCancelRequest}
                           disabled={actionLoading}
-                          className="px-2.5 py-1.5 bg-black/40 hover:bg-rose-950/40 border border-raksha-wine/30 rounded-lg text-xs font-medium text-raksha-muted hover:text-rose-400 transition-colors"
+                          className="px-2.5 py-1.5 bg-black/40 hover:bg-rose-950/40 border border-raksha-wine/30 rounded-lg text-xs font-medium text-raksha-muted hover:text-rose-400 transition-colors cursor-pointer"
                         >
                           Cancel
                         </button>
                       )}
                   </div>
                 </div>
+                  );
+                })()}
               </div>
 
               {/* ─── SECTION 4: CANDIDATE MATCHING & SELECTION INTERFACE ──────── */}
@@ -1351,14 +1541,48 @@ export default function CoordinationDashboard() {
                       Compatible Donor Candidates ({selectedRequest.candidates.length})
                     </h3>
                   </div>
-                  <span className="text-[11px] text-raksha-muted">
-                    Masked Contact Info · ABO & Phenotype Compatible
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selectedRequest.candidates.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedCandidates(
+                              new Set(
+                                selectedRequest.candidates
+                                  .slice(0, 5)
+                                  .filter((c) => c.responseStatus !== "DECLINED" && c.responseStatus !== "TIMED_OUT")
+                                  .map((c) => c.donorId)
+                              )
+                            )
+                          }
+                          className="px-2 py-1 rounded border border-slate-700 text-[11px] text-slate-200 hover:bg-slate-800 cursor-pointer"
+                        >
+                          Select Top 5
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const firstEligible = selectedRequest.candidates.find(
+                              (c) => c.responseStatus !== "DECLINED" && c.responseStatus !== "TIMED_OUT"
+                            );
+                            setSelectedCandidates(firstEligible ? new Set([firstEligible.donorId]) : new Set());
+                          }}
+                          className="px-2 py-1 rounded border border-slate-700 text-[11px] text-slate-200 hover:bg-slate-800 cursor-pointer"
+                        >
+                          Select #1 Only
+                        </button>
+                      </>
+                    )}
+                    <span className="text-[11px] text-raksha-muted">
+                      Masked Contact Info · ABO &amp; Phenotype Compatible
+                    </span>
+                  </div>
                 </div>
 
                 <p role="status" className="text-[11px] text-raksha-muted">
                   {selectedRequest.clinicalMatchingStatus?.status === "BLOCKED"
-                    ? "Automated matching is unavailable because patient antibody history is not recorded. Coordinator review is required."
+                    ? "Automated matching is blocked because patient antibody history is not recorded. Use Verify Negative Antibody Screen & Run Top-5 Matching or review antibody history."
                     : selectedRequest.mlPrioritization?.status === "APPLIED"
                     ? `Engagement ordering used retrospective model ${selectedRequest.mlPrioritization.modelVersion} after deterministic safeguards. It does not determine clinical eligibility.`
                     : `ML prioritization unavailable (${selectedRequest.mlPrioritization?.reason || "not run for this candidate set"}); deterministic candidate order is retained.`}
@@ -1368,9 +1592,9 @@ export default function CoordinationDashboard() {
                   <div className="p-8 text-center text-raksha-muted space-y-2">
                     <p className="text-sm">No donor candidates generated yet for this request.</p>
                     <button
-                      onClick={handleRunMatching}
+                      onClick={() => void handleRunMatching()}
                       disabled={actionLoading}
-                      className="px-4 py-2 bg-raksha-teal/20 hover:bg-raksha-teal/30 border border-raksha-teal/40 rounded-lg text-xs font-semibold text-raksha-teal"
+                      className="px-4 py-2 bg-raksha-teal/20 hover:bg-raksha-teal/30 border border-raksha-teal/40 rounded-lg text-xs font-semibold text-raksha-teal cursor-pointer"
                     >
                       Run Matching Engine Now
                     </button>
@@ -1520,49 +1744,55 @@ export default function CoordinationDashboard() {
                                   </div>
                                 </td>
 
-                                {/* Test Response Simulation Actions (Dev/Test Only) */}
+                                {/* Candidate Backup Promotion + Optional Dev Simulation Actions */}
                                 <td className="py-2.5 pr-2 text-right">
-                                  {selectedRequest.status === "AWAITING_RESPONSES" ||
-                                  selectedRequest.status === "PARTIALLY_ACCEPTED" ||
-                                  selectedRequest.status === "OUTREACH_IN_PROGRESS" ? (
-                                    <div className="flex flex-col items-end gap-0.5">
-                                      <div className="flex items-center justify-end gap-1">
+                                  {["AWAITING_RESPONSES", "PARTIALLY_ACCEPTED", "ACCEPTED_FULFILLED", "OUTREACH_IN_PROGRESS", "ESCALATED"].includes(
+                                    selectedRequest.status
+                                  ) ? (
+                                    <div className="flex flex-col items-end gap-1">
+                                      {(donor.responseStatus === "DECLINED" ||
+                                        donor.responseStatus === "TIMED_OUT" ||
+                                        donor.responseStatus === "ACCEPTED") && (
                                         <button
-                                          onClick={() => handleRecordResponse(donor.donorId, "ACCEPTED")}
-                                          disabled={
-                                            actionLoading ||
-                                            donor.responseStatus === "ACCEPTED" ||
-                                            process.env.NODE_ENV === "production"
+                                          type="button"
+                                          disabled={actionLoading}
+                                          onClick={() =>
+                                            void handlePromoteBackup(
+                                              donor.donorId,
+                                              donor.responseStatus === "DECLINED"
+                                                ? "DECLINED"
+                                                : donor.responseStatus === "TIMED_OUT"
+                                                ? "TIMED_OUT"
+                                                : "SCREENING_FAILED"
+                                            )
                                           }
-                                          title={
-                                            process.env.NODE_ENV === "production"
-                                              ? "Disabled in Production"
-                                              : "Simulate Donor Accept (Dev Only)"
-                                          }
-                                          className="p-1 bg-emerald-950/40 hover:bg-emerald-900/60 border border-emerald-500/30 text-emerald-400 rounded disabled:opacity-30 disabled:cursor-not-allowed"
+                                          className="px-2 py-0.5 rounded border border-amber-400/50 bg-amber-950/40 text-[10px] font-semibold text-amber-200 hover:bg-amber-900/60 disabled:opacity-40 cursor-pointer"
                                         >
-                                          <ThumbsUp className="w-3 h-3" />
+                                          {donor.responseStatus === "ACCEPTED"
+                                            ? "Replace / Promote Backup"
+                                            : "Promote Backup"}
                                         </button>
-                                        <button
-                                          onClick={() => handleRecordResponse(donor.donorId, "DECLINED")}
-                                          disabled={
-                                            actionLoading ||
-                                            donor.responseStatus === "DECLINED" ||
-                                            process.env.NODE_ENV === "production"
-                                          }
-                                          title={
-                                            process.env.NODE_ENV === "production"
-                                              ? "Disabled in Production"
-                                              : "Simulate Donor Decline (Dev Only)"
-                                          }
-                                          className="p-1 bg-rose-950/40 hover:bg-rose-900/60 border border-rose-500/30 text-rose-400 rounded disabled:opacity-30 disabled:cursor-not-allowed"
-                                        >
-                                          <ThumbsDown className="w-3 h-3" />
-                                        </button>
-                                      </div>
-                                      <span className="text-[8px] text-purple-400/80 font-mono tracking-tight">
-                                        Dev Sim
-                                      </span>
+                                      )}
+                                      {process.env.NODE_ENV !== "production" && (
+                                        <div className="flex items-center justify-end gap-1">
+                                          <button
+                                            onClick={() => handleRecordResponse(donor.donorId, "ACCEPTED")}
+                                            disabled={actionLoading || donor.responseStatus === "ACCEPTED"}
+                                            title="Simulate Donor Accept (Dev Only)"
+                                            className="p-1 bg-emerald-950/40 hover:bg-emerald-900/60 border border-emerald-500/30 text-emerald-400 rounded disabled:opacity-30 disabled:cursor-not-allowed"
+                                          >
+                                            <ThumbsUp className="w-3 h-3" />
+                                          </button>
+                                          <button
+                                            onClick={() => handleRecordResponse(donor.donorId, "DECLINED")}
+                                            disabled={actionLoading || donor.responseStatus === "DECLINED"}
+                                            title="Simulate Donor Decline (Dev Only)"
+                                            className="p-1 bg-rose-950/40 hover:bg-rose-900/60 border border-rose-500/30 text-rose-400 rounded disabled:opacity-30 disabled:cursor-not-allowed"
+                                          >
+                                            <ThumbsDown className="w-3 h-3" />
+                                          </button>
+                                        </div>
+                                      )}
                                     </div>
                                   ) : (
                                     <span className="text-[10px] text-raksha-muted">—</span>
@@ -1573,6 +1803,51 @@ export default function CoordinationDashboard() {
                           })}
                         </tbody>
                       </table>
+                    </div>
+
+                    {/* Backup Donor Pool & Exhaustion Visibility */}
+                    <div className="rounded-lg border border-slate-800 bg-[#07111E] p-3.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-200">
+                          Backup Donor Pool ({selectedRequest.backupCandidates?.length || 0})
+                        </span>
+                        {(selectedRequest.backupCandidates?.length || 0) === 0 &&
+                          selectedRequest.candidates.some(
+                            (c) => c.responseStatus === "DECLINED" || c.responseStatus === "TIMED_OUT"
+                          ) &&
+                          selectedRequest.status !== "COMPLETED" &&
+                          selectedRequest.status !== "CANCELLED" && (
+                            <span className="text-[11px] font-semibold text-amber-300">
+                              Backup pool exhausted — use Escalate Request if no pending donors remain.
+                            </span>
+                          )}
+                      </div>
+                      {selectedRequest.backupCandidates && selectedRequest.backupCandidates.length > 0 ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                          {selectedRequest.backupCandidates.map((bk, idx) => (
+                            <div
+                              key={bk.donorId}
+                              className="rounded border border-slate-700/80 bg-[#0B1626] px-3 py-2 text-[11px] flex items-center justify-between gap-2"
+                            >
+                              <div>
+                                <div className="font-semibold text-white">
+                                  #{idx + 1} {bk.donorName}
+                                </div>
+                                <div className="font-mono text-slate-400">
+                                  {bk.donorId} · {bk.bloodGroup} · Score {bk.compositeScore}
+                                </div>
+                              </div>
+                              <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold">
+                                Queued
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-slate-400">
+                          No remaining queued backup donors for this request.
+                        </p>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1798,6 +2073,16 @@ export default function CoordinationDashboard() {
                   }
                 }}
               />
+
+              {selectedRequestReports.some(
+                (rp) => rp?.coordinatorDecision?.decision === "REJECT"
+              ) && (
+                <div className="rounded-lg border border-rose-500/50 bg-rose-950/30 px-4 py-3 text-xs text-rose-100">
+                  <strong>Pre-Lab Report Decision: REJECT.</strong> Use{" "}
+                  <strong>Replace / Promote Backup</strong> on the candidate row above (or{" "}
+                  <strong>Escalate Request</strong> if the backup pool is exhausted).
+                </div>
+              )}
 
               <CoordinatorPreLabReportsSection
                 requestId={selectedRequest.requestId}

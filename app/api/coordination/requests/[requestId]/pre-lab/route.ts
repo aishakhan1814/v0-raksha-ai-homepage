@@ -59,6 +59,9 @@ export async function GET(
     if (Boolean((reqRecord as any).isDemo) !== Boolean(auth.user.isDemo)) {
       return Response.json({ success: false, error: "Forbidden: demo/production boundary mismatch" }, { status: 403 });
     }
+    if (Boolean((reqRecord as any).isSynthetic) !== Boolean(auth.user.isSynthetic)) {
+      return Response.json({ success: false, error: "Forbidden: synthetic/clinical boundary mismatch" }, { status: 403 });
+    }
     if (!isCoordinatorScopeAuthorized(verified.scope, extractScope(reqRecord))) {
       return Response.json({ success: false, error: "Forbidden: request outside staff scope" }, { status: 403 });
     }
@@ -80,7 +83,11 @@ export async function GET(
       .toArray();
 
     const visible = reports
-      .filter((r: any) => Boolean(r?.isDemo) === Boolean(auth.user.isDemo))
+      .filter(
+        (r: any) =>
+          Boolean(r?.isDemo) === Boolean(auth.user.isDemo) &&
+          Boolean(r?.isSynthetic) === Boolean(auth.user.isSynthetic)
+      )
       .map(sanitizeReportForRead);
 
     return Response.json({
@@ -172,6 +179,9 @@ export async function POST(
     if (Boolean((reqRecord as any).isDemo) !== Boolean(auth.user.isDemo)) {
       return Response.json({ success: false, error: "Forbidden: demo/production boundary mismatch" }, { status: 403 });
     }
+    if (Boolean((reqRecord as any).isSynthetic) !== Boolean(auth.user.isSynthetic)) {
+      return Response.json({ success: false, error: "Forbidden: synthetic/clinical boundary mismatch" }, { status: 403 });
+    }
     if (!isCoordinatorScopeAuthorized(verified.scope, extractScope(reqRecord))) {
       return Response.json({ success: false, error: "Forbidden: request outside lab staff scope" }, { status: 403 });
     }
@@ -227,6 +237,7 @@ export async function POST(
             orgId: reqScope.orgId || verified.scope.orgId || undefined,
             siteId: reqScope.siteId || verified.scope.siteId || undefined,
             isDemo: Boolean((reqRecord as any).isDemo),
+            ...(Boolean((reqRecord as any).isSynthetic) ? { isSynthetic: true } : {}),
             type: "PRE_LAB_REPORT",
             title: `Pre-Lab Report Ready (${requestId})`,
             message: `Lab submitted ${existing.preLabOutcome} pre-lab result & synthetic PDF for donor ${donorId}. Review report and record coordinator decision.`,
@@ -307,6 +318,7 @@ export async function POST(
       ...(orgId ? { organizationId: orgId, orgId } : {}),
       ...(siteId ? { siteId } : {}),
       isDemo: Boolean((reqRecord as any).isDemo),
+      ...(Boolean((reqRecord as any).isSynthetic) ? { isSynthetic: true } : {}),
       assignedCoordinatorId: assignedCoordId || null,
       submittedBy: authUserId,
       submittedByRole: "lab",
@@ -355,6 +367,7 @@ export async function POST(
         orgId,
         siteId,
         isDemo: Boolean((reqRecord as any).isDemo),
+        ...(Boolean((reqRecord as any).isSynthetic) ? { isSynthetic: true } : {}),
         type: "PRE_LAB_REPORT",
         title: `Pre-Lab Report Ready (${requestId})`,
         message: `Lab submitted ${preLabOutcome} pre-lab result & synthetic PDF for donor ${donorId}. Open read-only report to record your decision.`,

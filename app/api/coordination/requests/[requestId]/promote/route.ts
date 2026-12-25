@@ -61,6 +61,8 @@ export async function POST(
         organizationId: auth.user.organizationId,
         orgId: auth.user.orgId,
         siteId: auth.user.siteId,
+        ...(auth.user.isDemo === true ? { isDemo: true } : {}),
+        ...(auth.user.isSynthetic === true ? { isSynthetic: true } : {}),
       },
       reason
     );

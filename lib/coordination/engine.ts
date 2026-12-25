@@ -69,6 +69,7 @@ export interface ActorContext {
   orgId?: string;
   siteId?: string;
   isDemo?: boolean;
+  isSynthetic?: boolean;
 }
 
 function extractNonEmptyScopeString(value: unknown): string | null {
@@ -398,17 +399,29 @@ export class CoordinationEngine {
     }
   }
 
-  /**
-   * Enforces organization/site scope fail-closed: both coordinator and request
-   * must carry matching organization/site scope.
-   */
-  private assertCoordinatorRequestScope(request: BloodRequestRecord, actor: ActorContext): void {
-    if (actor.role !== "coordinator") return;
+  private assertActorEnvironmentBoundary(
+    request: BloodRequestRecord,
+    actor: ActorContext
+  ): void {
     if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
       throw new Error(
         `Unauthorized: Demo/production boundary mismatch for request '${request.requestId}'`
       );
     }
+    if (Boolean(actor.isSynthetic) !== Boolean((request as any).isSynthetic)) {
+      throw new Error(
+        `Unauthorized: Synthetic/clinical boundary mismatch for request '${request.requestId}'`
+      );
+    }
+  }
+
+  /**
+   * Enforces organization/site scope fail-closed: both coordinator and request
+   * must carry matching organization/site scope.
+   */
+  private assertCoordinatorRequestScope(request: BloodRequestRecord, actor: ActorContext): void {
+    this.assertActorEnvironmentBoundary(request, actor);
+    if (actor.role !== "coordinator") return;
     const requestScope = resolveScope(request);
     const actorScope = resolveScope(actor);
     if (!isScopeAuthorized(actorScope, requestScope)) {
@@ -491,6 +504,8 @@ export class CoordinationEngine {
       orgId: _ignoredInputShortOrgId,
       siteId: _ignoredInputSiteId,
       isDemo: _ignoredInputIsDemo,
+      isSynthetic: _ignoredInputIsSynthetic,
+      syntheticEnvironment: _ignoredInputSynthEnv,
       demoLabel: _ignoredInputDemoLabel,
       ...safeInput
     } = input as any;
@@ -502,6 +517,9 @@ export class CoordinationEngine {
       ...(actorScope.siteId ? { siteId: actorScope.siteId } : {}),
       ...(actor.isDemo === true
         ? { isDemo: true, demoLabel: "SIMULATED_ACADEMIC_DEMO" }
+        : {}),
+      ...(actor.isSynthetic === true
+        ? { isSynthetic: true, syntheticEnvironment: "SANDBOX_VERIFICATION" }
         : {}),
       input: {
         ...safeInput,
@@ -964,8 +982,9 @@ export class CoordinationEngine {
       throw new Error(`Blood request '${requestId}' not found`);
     }
 
-    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
-      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
+    this.assertActorEnvironmentBoundary(request, actor);
+    if (Boolean((request as any).isSynthetic) || Boolean(actor.isSynthetic)) {
+      this.assertCoordinatorRequestScope(request, actor);
     }
 
     this.validateTransition(request.status, "MATCHING");
@@ -973,6 +992,7 @@ export class CoordinationEngine {
 
     const allDonors = await this.store.getDonors();
     const isDemoRequest = Boolean(actor.isDemo) || Boolean((request as any).isDemo);
+    const isSyntheticRequest = Boolean(actor.isSynthetic) || Boolean((request as any).isSynthetic);
     const requestScope = resolveScope(request);
     const actorScope = resolveScope(actor);
     const effectiveOrgId = requestScope.orgId ?? actorScope.orgId;
@@ -980,14 +1000,15 @@ export class CoordinationEngine {
 
     const donors = allDonors.filter((d: any) => {
       const donorIsDemo = Boolean(d?.isDemo);
-      if (isDemoRequest) {
-        if (!donorIsDemo) return false;
+      const donorIsSynthetic = Boolean(d?.isSynthetic);
+      if (donorIsDemo !== isDemoRequest) return false;
+      if (donorIsSynthetic !== isSyntheticRequest) return false;
+      if (isDemoRequest || isSyntheticRequest) {
         const donorScope = resolveScope(d);
         if (effectiveOrgId && donorScope.orgId !== effectiveOrgId) return false;
         if (effectiveSiteId && donorScope.siteId !== effectiveSiteId) return false;
         return true;
       }
-      if (donorIsDemo) return false;
       if (effectiveOrgId || effectiveSiteId) {
         const donorScope = resolveScope(d);
         if (effectiveOrgId && donorScope.orgId && donorScope.orgId !== effectiveOrgId) return false;
@@ -1179,8 +1200,19 @@ export class CoordinationEngine {
         const primaryIdSet = new Set(primaryCandidates.map((c) => c.donorId));
 
         const donors = await this.store.getDonors();
+        const requestScope = resolveScope(request);
+        const isDemoReq = Boolean((request as any).isDemo);
+        const isSyntheticReq = Boolean((request as any).isSynthetic);
         const donorById = new Map<string, any>();
         for (const d of donors) {
+          if (Boolean(d?.isDemo) !== isDemoReq) continue;
+          if (Boolean(d?.isSynthetic) !== isSyntheticReq) continue;
+          if (isDemoReq || isSyntheticReq || requestScope.orgId || requestScope.siteId) {
+            const donorScope = resolveScope(d);
+            if (isDemoReq || isSyntheticReq || donorScope.orgId || donorScope.siteId) {
+              if (!isScopeAuthorized(requestScope, donorScope)) continue;
+            }
+          }
           const dId = d.donorId || d.donor_id;
           if (dId) donorById.set(dId, d);
         }
@@ -1238,11 +1270,25 @@ export class CoordinationEngine {
           const remainingBackups = backupPool.filter((b) => b.donorId !== promotedCandidate!.donorId);
           primaryCandidates.push(promotedCandidate);
 
+          const wasAcceptedReplacement = existingFailed.responseStatus === "ACCEPTED";
+          const nextAcceptedCount = wasAcceptedReplacement
+            ? Math.max(0, (request.acceptedDonorsCount || 0) - 1)
+            : (request.acceptedDonorsCount || 0);
+          let nextStatus: RequestStatus = request.status;
+          if (
+            wasAcceptedReplacement &&
+            request.status === "ACCEPTED_FULFILLED" &&
+            nextAcceptedCount < (request.requiredDonors || 1)
+          ) {
+            nextStatus = nextAcceptedCount > 0 ? "PARTIALLY_ACCEPTED" : "AWAITING_RESPONSES";
+            this.validateTransition(request.status, nextStatus);
+          }
+
           event = {
             eventId: `EVT-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
             timestamp: nextTimestamp,
             fromStatus: request.status,
-            toStatus: request.status,
+            toStatus: nextStatus,
             action: "BACKUP_PROMOTED",
             actorRole: actor.role,
             actorId: actor.userId,
@@ -1258,6 +1304,8 @@ export class CoordinationEngine {
 
           nextRecord = {
             ...request,
+            status: nextStatus,
+            acceptedDonorsCount: nextAcceptedCount,
             candidates: primaryCandidates,
             backupCandidates: remainingBackups,
             approvedCandidateIds: nextApprovedIds,
@@ -2219,9 +2267,7 @@ export class CoordinationEngine {
       throw new Error(`Blood request '${requestId}' not found`);
     }
 
-    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
-      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
-    }
+    this.assertActorEnvironmentBoundary(request, actor);
 
     // Explicit Authorization Guard: ONLY coordinators can approve outreach
     if (actor.role !== "coordinator") {
@@ -2235,6 +2281,7 @@ export class CoordinationEngine {
       "OUTREACH_IN_PROGRESS",
       "AWAITING_RESPONSES",
       "PARTIALLY_ACCEPTED",
+      "ESCALATED",
     ];
 
     if (request.status !== "PENDING_COORDINATOR_REVIEW") {
@@ -2364,8 +2411,9 @@ export class CoordinationEngine {
       throw new Error(`Blood request '${requestId}' not found`);
     }
 
-    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
-      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
+    this.assertActorEnvironmentBoundary(request, actor);
+    if (Boolean((request as any).isSynthetic) || Boolean(actor.isSynthetic)) {
+      this.assertCoordinatorRequestScope(request, actor);
     }
 
     // 1. Idempotency protection: If this exact key was already dispatched, return existing record
@@ -2380,7 +2428,9 @@ export class CoordinationEngine {
     }
 
     const isPostOutreachFollowup =
-      request.status === "AWAITING_RESPONSES" || request.status === "PARTIALLY_ACCEPTED";
+      request.status === "AWAITING_RESPONSES" ||
+      request.status === "PARTIALLY_ACCEPTED" ||
+      request.status === "ESCALATED";
 
     // 2. Safety Gate: Initial outreach requires explicit coordinator approval!
     if (request.status !== "COORDINATOR_APPROVED" && !isPostOutreachFollowup) {
@@ -2538,6 +2588,7 @@ export class CoordinationEngine {
           orgId: reqScope.orgId || undefined,
           siteId: reqScope.siteId || undefined,
           isDemo: Boolean((request as any).isDemo),
+          ...(Boolean((request as any).isSynthetic) ? { isSynthetic: true } : {}),
           type: "DONOR_OUTREACH",
           title: `Blood Donation Request (${request.input.bloodGroup}) — ${request.requestId}`,
           message: `${request.input.hospital} (${request.input.city}) needs ${request.input.bloodGroup} (${request.input.unitsRequired || 1} unit${(request.input.unitsRequired || 1) > 1 ? "s" : ""}). Urgency: ${request.input.urgency || "URGENT"}. Please respond on your dashboard.`,
@@ -2582,8 +2633,9 @@ export class CoordinationEngine {
       throw new Error(`Blood request '${requestId}' not found`);
     }
 
-    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
-      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
+    this.assertActorEnvironmentBoundary(request, actor);
+    if (actor.role === "coordinator") {
+      this.assertCoordinatorRequestScope(request, actor);
     }
 
     const validStates: RequestStatus[] = ["AWAITING_RESPONSES", "PARTIALLY_ACCEPTED", "ESCALATED"];
@@ -2669,6 +2721,7 @@ export class CoordinationEngine {
         orgId: reqScope.orgId || undefined,
         siteId: reqScope.siteId || undefined,
         isDemo: Boolean((request as any).isDemo),
+        ...(Boolean((request as any).isSynthetic) ? { isSynthetic: true } : {}),
         type: "DONOR_RESPONSE",
         title: `Donor ${response === "ACCEPTED" ? "Accepted" : response === "DECLINED" ? "Declined" : response} (${request.requestId})`,
         message: `Donor ${candidate.donorName} (${candidate.donorId}, ${candidate.bloodGroup}) responded ${response} to outreach for ${request.requestId}.`,
@@ -2703,11 +2756,23 @@ export class CoordinationEngine {
       throw new Error(`Blood request '${requestId}' not found`);
     }
 
-    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
-      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
+    this.assertActorEnvironmentBoundary(request, actor);
+    if (
+      actor.role === "coordinator" &&
+      (Boolean((request as any).isSynthetic) || Boolean(actor.isSynthetic))
+    ) {
+      this.assertCoordinatorRequestScope(request, actor);
     }
 
-    const validStates: RequestStatus[] = ["AWAITING_RESPONSES", "PARTIALLY_ACCEPTED"];
+    const validStates: RequestStatus[] = options.forceEscalate
+      ? [
+          "AWAITING_RESPONSES",
+          "PARTIALLY_ACCEPTED",
+          "ACCEPTED_FULFILLED",
+          "COORDINATOR_APPROVED",
+          "OUTREACH_PENDING",
+        ]
+      : ["AWAITING_RESPONSES", "PARTIALLY_ACCEPTED"];
     if (!validStates.includes(request.status)) {
       return request;
     }
@@ -2720,7 +2785,7 @@ export class CoordinationEngine {
       return request; // Not timed out yet
     }
 
-    if (request.acceptedDonorsCount >= request.requiredDonors) {
+    if (request.acceptedDonorsCount >= request.requiredDonors && !options.forceEscalate) {
       return request; // Already fulfilled
     }
 
@@ -2757,8 +2822,12 @@ export class CoordinationEngine {
       throw new Error(`Blood request '${requestId}' not found`);
     }
 
-    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
-      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
+    this.assertActorEnvironmentBoundary(request, actor);
+    if (
+      actor.role === "coordinator" &&
+      (Boolean((request as any).isSynthetic) || Boolean(actor.isSynthetic))
+    ) {
+      this.assertCoordinatorRequestScope(request, actor);
     }
 
     const completableStates: RequestStatus[] = ["ACCEPTED_FULFILLED", "ESCALATED"];
@@ -2799,8 +2868,12 @@ export class CoordinationEngine {
       throw new Error(`Blood request '${requestId}' not found`);
     }
 
-    if (Boolean(actor.isDemo) !== Boolean((request as any).isDemo)) {
-      throw new Error(`Unauthorized: Demo/production boundary mismatch for request '${requestId}'`);
+    this.assertActorEnvironmentBoundary(request, actor);
+    if (
+      actor.role === "coordinator" &&
+      (Boolean((request as any).isSynthetic) || Boolean(actor.isSynthetic))
+    ) {
+      this.assertCoordinatorRequestScope(request, actor);
     }
 
     if (request.status === "COMPLETED" || request.status === "CANCELLED") {

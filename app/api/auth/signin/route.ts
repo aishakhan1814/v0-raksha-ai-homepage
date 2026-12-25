@@ -46,16 +46,15 @@ export async function POST(request: Request) {
           ])
         );
 
-    // Determine role: emails ending in @raksha.ai or explicit staff/portal accountType
-    let role = accountType || "donor";
-    if (emailTrim === "admin@raksha.ai" || accountType === "coordinator") {
-      role = "coordinator";
-    } else if (accountType === "blood_centre" || accountType === "lab") {
-      role = accountType;
-    } else if (emailTrim.endsWith("@raksha.ai")) {
-      if (accountType !== "donor" && accountType !== "patient") {
+    // Determine role strictly from explicit accountType; fall back only when accountType is omitted.
+    const explicitType = typeof accountType === "string" ? accountType.trim() : "";
+    let role = explicitType || "donor";
+    if (!explicitType) {
+      if (emailTrim === "admin@raksha.ai" || emailTrim.endsWith("@raksha.ai")) {
         role = "coordinator";
       }
+    } else if (explicitType === "coordinator" || explicitType === "blood_centre" || explicitType === "lab" || explicitType === "patient" || explicitType === "donor") {
+      role = explicitType;
     }
     if (!(["patient", "donor", "coordinator", "blood_centre", "lab"].includes(role))) {
       return clearAuthCookie(Response.json({ success: false, error: "Unsupported account role" }, { status: 400 }));
@@ -226,6 +225,7 @@ export async function POST(request: Request) {
         : undefined;
 
     const isDemoAccount = Boolean(userRecord?.isDemo);
+    const isSyntheticAccount = Boolean(userRecord?.isSynthetic);
     if (
       isDemoAccount &&
       (process.env.NODE_ENV === "production" ||
@@ -251,6 +251,7 @@ export async function POST(request: Request) {
         ...(resolvedOrganizationId ? { organizationId: resolvedOrganizationId, orgId: resolvedOrganizationId } : {}),
         ...(resolvedSiteId ? { siteId: resolvedSiteId } : {}),
         ...(isDemoAccount ? { isDemo: true } : {}),
+        ...(isSyntheticAccount ? { isSynthetic: true } : {}),
       },
       JWT_SECRET,
       7 * 24 * 3600 // 7 days
@@ -270,6 +271,7 @@ export async function POST(request: Request) {
       userId: userId,
       emailVerified,
       ...(isDemoAccount ? { isDemo: true } : {}),
+      ...(isSyntheticAccount ? { isSynthetic: true } : {}),
       user: {
         id: userId,
         userId,
@@ -278,7 +280,10 @@ export async function POST(request: Request) {
         role,
         name: resolvedName,
         emailVerified,
+        ...(resolvedOrganizationId ? { organizationId: resolvedOrganizationId, orgId: resolvedOrganizationId } : {}),
+        ...(resolvedSiteId ? { siteId: resolvedSiteId } : {}),
         ...(isDemoAccount ? { isDemo: true } : {}),
+        ...(isSyntheticAccount ? { isSynthetic: true } : {}),
       },
     });
 

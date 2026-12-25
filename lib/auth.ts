@@ -44,6 +44,7 @@ export interface AuthSession {
   orgId?: string;
   siteId?: string;
   isDemo?: boolean;
+  isSynthetic?: boolean;
   exp?: number;
   jti?: string;
 }
@@ -121,6 +122,7 @@ export function verifyJWT(token: string, secret: string = JWT_SECRET): AuthSessi
       ? { siteId: payload.siteId.trim() }
       : {}),
     ...(payload.isDemo === true ? { isDemo: true } : {}),
+    ...(payload.isSynthetic === true ? { isSynthetic: true } : {}),
     exp: payload.exp,
     jti: payload.jti,
   };

@@ -4,6 +4,7 @@ export interface ResourceScope {
   orgId: string | null;
   siteId: string | null;
   isDemo?: boolean;
+  isSynthetic?: boolean;
 }
 
 export function extractNonEmptyString(value: unknown): string | null {
@@ -15,6 +16,7 @@ export function extractScope(record: any): ResourceScope {
     orgId: extractNonEmptyString(record?.organizationId) || extractNonEmptyString(record?.orgId),
     siteId: extractNonEmptyString(record?.siteId),
     ...(record?.isDemo === true ? { isDemo: true } : {}),
+    ...(record?.isSynthetic === true ? { isSynthetic: true } : {}),
   };
 }
 
@@ -23,6 +25,7 @@ export function isCoordinatorScopeAuthorized(
   resource: ResourceScope
 ): boolean {
   if (Boolean(coordinator.isDemo) !== Boolean(resource.isDemo)) return false;
+  if (Boolean(coordinator.isSynthetic) !== Boolean(resource.isSynthetic)) return false;
   if (!coordinator.orgId && !coordinator.siteId) return false;
   if (!resource.orgId && !resource.siteId) return false;
 
@@ -55,6 +58,8 @@ export async function resolveCoordinatorScope(authUser: AuthSession, db: any): P
     return {
       orgId: dbScope.orgId || sessionScope.orgId,
       siteId: dbScope.siteId || sessionScope.siteId,
+      ...(coordinatorDoc?.isDemo === true || sessionScope.isDemo === true ? { isDemo: true } : {}),
+      ...(coordinatorDoc?.isSynthetic === true || sessionScope.isSynthetic === true ? { isSynthetic: true } : {}),
     };
   } catch {
     return sessionScope;
@@ -102,6 +107,8 @@ export async function resolveStaffScope(authUser: AuthSession, db?: any): Promis
     return {
       orgId: dbScope.orgId || sessionScope.orgId,
       siteId: dbScope.siteId || sessionScope.siteId,
+      ...(staffDoc?.isDemo === true || sessionScope.isDemo === true ? { isDemo: true } : {}),
+      ...(staffDoc?.isSynthetic === true || sessionScope.isSynthetic === true ? { isSynthetic: true } : {}),
     };
   } catch {
     return sessionScope;
@@ -156,6 +163,9 @@ export async function verifyAndResolvePersistedStaffScope(
     if (Boolean(authUser.isDemo) !== Boolean(doc?.isDemo)) {
       return { status: 403, error: "Forbidden: demo/production identity mismatch." };
     }
+    if (Boolean(authUser.isSynthetic) !== Boolean(doc?.isSynthetic)) {
+      return { status: 403, error: "Forbidden: synthetic/clinical identity mismatch." };
+    }
     const dbScope = extractScope(doc);
     if (options.requirePersistedScope) {
       if (!dbScope.orgId) {
@@ -181,6 +191,7 @@ export async function verifyAndResolvePersistedStaffScope(
           orgId: dbScope.orgId,
           siteId: dbScope.siteId,
           ...(doc?.isDemo === true ? { isDemo: true } : {}),
+          ...(doc?.isSynthetic === true ? { isSynthetic: true } : {}),
         },
       };
     }
@@ -189,6 +200,7 @@ export async function verifyAndResolvePersistedStaffScope(
         orgId: dbScope.orgId || sessionScope.orgId,
         siteId: dbScope.siteId || sessionScope.siteId,
         ...(doc?.isDemo === true ? { isDemo: true } : {}),
+        ...(doc?.isSynthetic === true ? { isSynthetic: true } : {}),
       },
     };
   }
@@ -213,6 +225,9 @@ export async function verifyAndResolvePersistedStaffScope(
     if (Boolean(authUser.isDemo) !== Boolean(doc?.isDemo)) {
       return { status: 403, error: "Forbidden: demo/production identity mismatch." };
     }
+    if (Boolean(authUser.isSynthetic) !== Boolean(doc?.isSynthetic)) {
+      return { status: 403, error: "Forbidden: synthetic/clinical identity mismatch." };
+    }
     const dbScope = extractScope(doc);
     if (options.requirePersistedScope) {
       if (!dbScope.orgId) {
@@ -238,6 +253,7 @@ export async function verifyAndResolvePersistedStaffScope(
           orgId: dbScope.orgId,
           siteId: dbScope.siteId,
           ...(doc?.isDemo === true ? { isDemo: true } : {}),
+          ...(doc?.isSynthetic === true ? { isSynthetic: true } : {}),
         },
       };
     }
@@ -246,6 +262,7 @@ export async function verifyAndResolvePersistedStaffScope(
         orgId: dbScope.orgId || sessionScope.orgId,
         siteId: dbScope.siteId || sessionScope.siteId,
         ...(doc?.isDemo === true ? { isDemo: true } : {}),
+        ...(doc?.isSynthetic === true ? { isSynthetic: true } : {}),
       },
     };
   }

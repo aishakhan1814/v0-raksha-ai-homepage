@@ -30,6 +30,9 @@ export async function GET(
     if (Boolean((reqRecord as any).isDemo) !== Boolean(auth.user.isDemo)) {
       return Response.json({ success: false, error: "Forbidden: demo/production boundary mismatch" }, { status: 403 });
     }
+    if (Boolean((reqRecord as any).isSynthetic) !== Boolean(auth.user.isSynthetic)) {
+      return Response.json({ success: false, error: "Forbidden: synthetic/clinical boundary mismatch" }, { status: 403 });
+    }
 
     const db = await getPersistentDb();
     if (auth.user.role === "donor") {
@@ -37,7 +40,11 @@ export async function GET(
         requestId,
         donorId: auth.user.userId,
       });
-      if (!appt) {
+      if (
+        !appt ||
+        Boolean(appt?.isDemo) !== Boolean(auth.user.isDemo) ||
+        Boolean(appt?.isSynthetic) !== Boolean(auth.user.isSynthetic)
+      ) {
         return Response.json({ success: true, appointments: [] });
       }
       const { _id, patientName: _hiddenName, patientPhone: _hiddenPhone, ...safeAppt } = appt;
@@ -64,7 +71,11 @@ export async function GET(
 
     const docs = await db.collection("appointments").find({ requestId }).toArray();
     const visible = docs
-      .filter((d: any) => Boolean(d?.isDemo) === Boolean(auth.user.isDemo))
+      .filter(
+        (d: any) =>
+          Boolean(d?.isDemo) === Boolean(auth.user.isDemo) &&
+          Boolean(d?.isSynthetic) === Boolean(auth.user.isSynthetic)
+      )
       .map(({ _id, ...rest }: any) => rest);
     return Response.json({ success: true, appointments: visible });
   } catch (err: any) {
@@ -149,6 +160,9 @@ export async function POST(
     if (Boolean((reqRecord as any).isDemo) !== Boolean(auth.user.isDemo)) {
       return Response.json({ success: false, error: "Forbidden: demo/production boundary mismatch" }, { status: 403 });
     }
+    if (Boolean((reqRecord as any).isSynthetic) !== Boolean(auth.user.isSynthetic)) {
+      return Response.json({ success: false, error: "Forbidden: synthetic/clinical boundary mismatch" }, { status: 403 });
+    }
     if (!isCoordinatorScopeAuthorized(verified.scope, extractScope(reqRecord))) {
       return Response.json({ success: false, error: "Forbidden: request outside coordinator scope" }, { status: 403 });
     }
@@ -211,6 +225,7 @@ export async function POST(
       ...(orgId ? { organizationId: orgId, orgId } : {}),
       ...(siteId ? { siteId } : {}),
       isDemo: Boolean((reqRecord as any).isDemo),
+      ...(Boolean((reqRecord as any).isSynthetic) ? { isSynthetic: true } : {}),
       createdAt: existing?.createdAt || nowIso,
       updatedAt: nowIso,
     };
@@ -229,6 +244,7 @@ export async function POST(
       orgId,
       siteId,
       isDemo: Boolean((reqRecord as any).isDemo),
+      ...(Boolean((reqRecord as any).isSynthetic) ? { isSynthetic: true } : {}),
       type: "APPOINTMENT_DETAILS",
       title: `Donation Appointment & Preparation Details (${requestId})`,
       message: `Scheduled at ${hospitalName} (${reportingLocation}) for ${new Date(scheduledAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST. Review hospital-approved preparation instructions.`,

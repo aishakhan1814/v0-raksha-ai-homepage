@@ -1,7 +1,9 @@
 import { authorizeRequest } from "../../../../../lib/auth.ts";
 import {
+  extractNonEmptyString,
   extractScope,
   isCoordinatorScopeAuthorized,
+  resolveCoordinatorScope,
   verifyAndResolvePersistedStaffScope,
 } from "../../../../../lib/authorization/ownership.ts";
 import { getCoordinationEngine } from "../../../../../lib/coordination/engine.ts";
@@ -32,6 +34,37 @@ export async function GET(
       { success: false, error: "Forbidden: demo/production boundary mismatch" },
       { status: 403 }
     );
+  }
+  if (Boolean((request as any).isSynthetic) !== Boolean(auth.user.isSynthetic)) {
+    return Response.json(
+      { success: false, error: "Forbidden: synthetic/clinical boundary mismatch" },
+      { status: 403 }
+    );
+  }
+
+  if (auth.user.role === "coordinator") {
+    let db: any = null;
+    try {
+      db = await getPersistentDb();
+    } catch {
+      db = null;
+    }
+    const coordScope = await resolveCoordinatorScope(auth.user, db);
+    const effectiveCoordScope = {
+      orgId:
+        coordScope.orgId ||
+        extractNonEmptyString(auth.user.organizationId) ||
+        extractNonEmptyString(auth.user.orgId),
+      siteId: coordScope.siteId || extractNonEmptyString(auth.user.siteId),
+      isDemo: Boolean(auth.user.isDemo),
+      isSynthetic: Boolean(auth.user.isSynthetic),
+    };
+    if (!isCoordinatorScopeAuthorized(effectiveCoordScope, extractScope(request))) {
+      return Response.json(
+        { success: false, error: "Forbidden: coordinator is outside request organization/site scope" },
+        { status: 403 }
+      );
+    }
   }
 
   if (auth.user.role === "blood_centre" || auth.user.role === "lab") {

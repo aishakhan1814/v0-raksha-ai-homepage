@@ -50,12 +50,27 @@ export async function GET(req: Request) {
         { status: 403 }
       );
     }
+    if (Boolean(donor?.isSynthetic) !== Boolean(auth.user.isSynthetic)) {
+      return Response.json(
+        { success: false, error: "Forbidden: synthetic/clinical boundary mismatch" },
+        { status: 403 }
+      );
+    }
 
     if (auth.user.role === "coordinator") {
       const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
       const donorScope = extractScope(donor);
-      if ((coordinatorScope.orgId || coordinatorScope.siteId || donorScope.orgId || donorScope.siteId || donor?.isDemo) &&
-          !isCoordinatorAuthorizedForRecord({ ...coordinatorScope, isDemo: Boolean(auth.user.isDemo) }, donor)) {
+      if (
+        (coordinatorScope.orgId || coordinatorScope.siteId || donorScope.orgId || donorScope.siteId || donor?.isDemo || donor?.isSynthetic) &&
+        !isCoordinatorAuthorizedForRecord(
+          {
+            ...coordinatorScope,
+            isDemo: Boolean(auth.user.isDemo),
+            isSynthetic: Boolean(auth.user.isSynthetic),
+          },
+          donor
+        )
+      ) {
         return Response.json(
           { success: false, error: "Forbidden: donor outside coordinator scope" },
           { status: 403 }

@@ -106,17 +106,26 @@ function extractNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function resolveScope(record: any): { orgId: string | null; siteId: string | null } {
+function resolveScope(record: any): {
+  orgId: string | null;
+  siteId: string | null;
+  isDemo?: boolean;
+  isSynthetic?: boolean;
+} {
   return {
     orgId: extractNonEmptyString(record?.organizationId) || extractNonEmptyString(record?.orgId),
     siteId: extractNonEmptyString(record?.siteId),
+    ...(record?.isDemo === true ? { isDemo: true } : {}),
+    ...(record?.isSynthetic === true ? { isSynthetic: true } : {}),
   };
 }
 
 function isScopeAuthorized(
-  caller: { orgId: string | null; siteId: string | null },
-  record: { orgId: string | null; siteId: string | null }
+  caller: { orgId: string | null; siteId: string | null; isDemo?: boolean; isSynthetic?: boolean },
+  record: { orgId: string | null; siteId: string | null; isDemo?: boolean; isSynthetic?: boolean }
 ): boolean {
+  if (Boolean(caller.isDemo) !== Boolean(record.isDemo)) return false;
+  if (Boolean(caller.isSynthetic) !== Boolean(record.isSynthetic)) return false;
   if (!caller.orgId && !caller.siteId) return false;
   if (!record.orgId && !record.siteId) return false;
 
@@ -174,7 +183,7 @@ export async function POST(req: Request) {
         ? (body.antibodyHistorySource.trim() as any)
         : undefined;
 
-    let callerScope: { orgId: string | null; siteId: string | null };
+    let callerScope: { orgId: string | null; siteId: string | null; isDemo?: boolean; isSynthetic?: boolean };
 
     if (auth.user.role === "patient") {
       if (

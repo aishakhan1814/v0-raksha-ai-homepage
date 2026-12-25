@@ -22,11 +22,23 @@ export async function PUT(
           { status: 404 }
         );
       }
-      if (Boolean(existing?.isDemo) !== Boolean(auth.user.isDemo)) {
+      if (
+        Boolean(existing?.isDemo) !== Boolean(auth.user.isDemo) ||
+        Boolean(existing?.isSynthetic) !== Boolean(auth.user.isSynthetic)
+      ) {
         return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
       }
       const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
-      if (!isCoordinatorAuthorizedForRecord({ ...coordinatorScope, isDemo: Boolean(auth.user.isDemo) }, existing)) {
+      if (
+        !isCoordinatorAuthorizedForRecord(
+          {
+            ...coordinatorScope,
+            isDemo: Boolean(auth.user.isDemo),
+            isSynthetic: Boolean(auth.user.isSynthetic),
+          },
+          existing
+        )
+      ) {
         return Response.json(
           { success: false, error: "Forbidden" },
           { status: 403 }
@@ -38,7 +50,11 @@ export async function PUT(
     if (auth.user.role === "donor") {
       filter.$or = [{ donorId: auth.user.userId }, { donor_id: auth.user.userId }];
       const existingDonorAppt = await db.collection("appointments").findOne(filter);
-      if (existingDonorAppt && Boolean(existingDonorAppt?.isDemo) !== Boolean(auth.user.isDemo)) {
+      if (
+        existingDonorAppt &&
+        (Boolean(existingDonorAppt?.isDemo) !== Boolean(auth.user.isDemo) ||
+          Boolean(existingDonorAppt?.isSynthetic) !== Boolean(auth.user.isSynthetic))
+      ) {
         return Response.json({ success: false, error: "Forbidden" }, { status: 403 });
       }
     }

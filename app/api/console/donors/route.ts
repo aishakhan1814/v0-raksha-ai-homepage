@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { connectToDatabase, DatabasePersistenceUnavailableError, getPersistentDb } from "../../../../lib/mongodb.ts";
 import { authorizeCoordinator } from "../../../../lib/auth.ts";
-import { resolveCoordinatorScope } from "../../../../lib/authorization/ownership.ts";
+import { extractScope, isCoordinatorScopeAuthorized, resolveCoordinatorScope } from "../../../../lib/authorization/ownership.ts";
 import { ABO_COMPATIBILITY_TABLE } from "../../../../lib/coordination/types.ts";
 
 export async function GET(request: Request) {
@@ -17,6 +17,19 @@ export async function GET(request: Request) {
     const status = searchParams.get("status") || "";
 
     const { db } = await connectToDatabase();
+    const coordinatorScope = await resolveCoordinatorScope(auth.user, db);
+    const effectiveScope = {
+      orgId: coordinatorScope.orgId,
+      siteId: coordinatorScope.siteId,
+      isDemo: Boolean(auth.user.isDemo),
+      isSynthetic: Boolean(auth.user.isSynthetic),
+    };
+    if (!effectiveScope.orgId && !effectiveScope.siteId) {
+      return Response.json(
+        { success: false, error: "Forbidden: verifiable organization/site scope is required" },
+        { status: 403 }
+      );
+    }
 
     const query: any = {};
 
@@ -100,14 +113,23 @@ export async function GET(request: Request) {
           lastDonated: 1,
           lastDonation: 1,
           hasConditions: 1,
-          conditions: 1
+          conditions: 1,
+          organizationId: 1,
+          orgId: 1,
+          siteId: 1,
+          isDemo: 1,
+          isSynthetic: 1,
         }
       })
-      .limit(150) // Return up to 150 matching records for high performance
+      .limit(300) // Filter in-scope records safely before capping list
       .toArray();
 
+    const scopedDonors = donors.filter((d: any) =>
+      isCoordinatorScopeAuthorized(effectiveScope, extractScope(d))
+    );
+
     // Map to frontend structure
-    const mapped = donors.map((d: any) => {
+    const mapped = scopedDonors.slice(0, 150).map((d: any) => {
       let calcStatus: "eligible" | "deferred" = "eligible";
       if (d.hasConditions === "yes" || d.conditions) {
         calcStatus = "deferred";
@@ -218,6 +240,8 @@ export async function POST(request: Request) {
       consentNotify: body?.consentNotify === true,
       ...(coordinatorScope.orgId ? { organizationId: coordinatorScope.orgId, orgId: coordinatorScope.orgId } : {}),
       ...(coordinatorScope.siteId ? { siteId: coordinatorScope.siteId } : {}),
+      ...(auth.user.isDemo === true ? { isDemo: true } : {}),
+      ...(auth.user.isSynthetic === true ? { isSynthetic: true } : {}),
       createdByCoordinatorId: auth.user.userId,
       isActive: true,
       createdAt: now,

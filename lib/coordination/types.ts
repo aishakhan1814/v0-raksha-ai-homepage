@@ -232,6 +232,10 @@ export interface BloodRequestRecord {
   organizationId?: string;
   orgId?: string;
   siteId?: string;
+  isDemo?: boolean;
+  demoLabel?: string;
+  isSynthetic?: boolean;
+  syntheticEnvironment?: string;
   input: BloodRequestInput;
   candidates: DonorCandidate[];
   backupCandidates?: DonorCandidate[];
@@ -342,7 +346,13 @@ export const VALID_TRANSITIONS: Record<RequestStatus, RequestStatus[]> = {
     "CANCELLED"
   ],
   PARTIALLY_ACCEPTED: ["ACCEPTED_FULFILLED", "ESCALATED", "CANCELLED"],
-  ACCEPTED_FULFILLED: ["COMPLETED", "CANCELLED"],
+  ACCEPTED_FULFILLED: [
+    "COMPLETED",
+    "ESCALATED",
+    "AWAITING_RESPONSES",
+    "PARTIALLY_ACCEPTED",
+    "CANCELLED"
+  ],
   ESCALATED: ["ACCEPTED_FULFILLED", "COMPLETED", "MATCHING", "CANCELLED"],
   COMPLETED: [],
   CANCELLED: []

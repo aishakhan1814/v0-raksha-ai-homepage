@@ -12,7 +12,7 @@ const DEMO_NAV_ENABLED = isLocalDemoClientEnabled({
   nextPublicVercelEnv: process.env.NEXT_PUBLIC_VERCEL_ENV,
 })
 
-const navLinks = [
+const navLinks: Array<{ key: string; href: string; label?: string }> = [
   { key: 'nav.howItWorks', href: '/how-it-works' },
   { key: 'nav.forDonors', href: '/for-donors' },
   { key: 'nav.forPatients', href: '/for-patients' },
@@ -20,6 +20,7 @@ const navLinks = [
   { key: 'nav.library', href: '/library' },
   { key: 'nav.about', href: '/about' },
   { key: 'nav.console', href: '/console' },
+  { key: 'nav.lab', label: 'Lab Portal', href: '/lab' },
 ]
 
 export function Navbar({ hideLinks = false }: { hideLinks?: boolean }) {
@@ -52,6 +53,9 @@ export function Navbar({ hideLinks = false }: { hideLinks?: boolean }) {
   const visibleLinks = navLinks.filter(link => {
     if (link.key === "nav.console") {
       return user && (user.role === "coordinator" || user.role === "admin");
+    }
+    if (link.key === "nav.lab") {
+      return user && user.role === "lab";
     }
     return true;
   })
@@ -123,7 +127,7 @@ export function Navbar({ hideLinks = false }: { hideLinks?: boolean }) {
                   href={link.href}
                   className="text-sm text-raksha-white/80 hover:text-raksha-teal transition-colors"
                 >
-                  {t(link.key)}
+                  {link.label || t(link.key)}
                 </a>
               ))}
             </div>
@@ -267,7 +271,7 @@ export function Navbar({ hideLinks = false }: { hideLinks?: boolean }) {
                   className="text-raksha-white/80 hover:text-raksha-teal transition-colors"
                   onClick={() => setMobileMenuOpen(false)}
                 >
-                  {t(link.key)}
+                  {link.label || t(link.key)}
                 </a>
               ))}
               <div className="flex flex-col gap-3 pt-4 border-t border-raksha-wine/30">

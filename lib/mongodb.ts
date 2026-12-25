@@ -254,6 +254,53 @@ class InMemoryCollection {
     return this.docs.filter((doc) => matchQuery(doc, query)).length;
   }
 
+  aggregate(pipeline: any[] = []) {
+    const run = () => {
+      let rows: any[] = this.docs.map((d) => ({ ...d }));
+      for (const stage of pipeline) {
+        if (stage?.$match) {
+          rows = rows.filter((doc) => matchQuery(doc, stage.$match));
+        } else if (stage?.$group) {
+          const idSpec = stage.$group._id;
+          const field = typeof idSpec === "string" && idSpec.startsWith("$") ? idSpec.slice(1) : null;
+          const grouped = new Map<any, any>();
+          for (const doc of rows) {
+            const key = field ? doc[field] : idSpec;
+            if (!grouped.has(key)) {
+              grouped.set(key, { _id: key });
+            }
+            const acc = grouped.get(key);
+            for (const [outKey, expr] of Object.entries(stage.$group)) {
+              if (outKey === "_id") continue;
+              if (expr && typeof expr === "object" && "$sum" in (expr as any)) {
+                const inc = Number((expr as any).$sum);
+                acc[outKey] = (acc[outKey] || 0) + (Number.isFinite(inc) ? inc : 1);
+              }
+            }
+          }
+          rows = Array.from(grouped.values());
+        } else if (stage?.$project) {
+          rows = rows.map((doc) => {
+            const projected: any = {};
+            for (const [k, spec] of Object.entries(stage.$project)) {
+              if (spec === 0) continue;
+              if (spec === 1) {
+                projected[k] = doc[k];
+              } else if (typeof spec === "string" && spec.startsWith("$")) {
+                projected[k] = doc[spec.slice(1)];
+              }
+            }
+            return projected;
+          });
+        }
+      }
+      return rows;
+    };
+    return {
+      toArray: async () => run(),
+    };
+  }
+
   async deleteOne(filter: any = {}) {
     this.ensureTestWrite();
     const index = this.docs.findIndex((doc) => matchQuery(doc, filter));

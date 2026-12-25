@@ -88,6 +88,19 @@ export async function POST(
         );
       }
 
+      if (Boolean(callerDoc?.isDemo) !== Boolean(auth.user.isDemo)) {
+        return Response.json(
+          { success: false, error: "Forbidden: demo/production identity mismatch." },
+          { status: 403 }
+        );
+      }
+      if (Boolean(callerDoc?.isSynthetic) !== Boolean(auth.user.isSynthetic)) {
+        return Response.json(
+          { success: false, error: "Forbidden: synthetic/clinical identity mismatch." },
+          { status: 403 }
+        );
+      }
+
       resolvedScope = await resolveCoordinatorScope(auth.user, db);
 
       if (requestedAssigneeId && requestedAssigneeId !== authUserId) {
@@ -146,6 +159,7 @@ export async function POST(
         orgId: resolvedScope.orgId || undefined,
         siteId: resolvedScope.siteId || undefined,
         ...(auth.user.isDemo === true ? { isDemo: true } : {}),
+        ...(auth.user.isSynthetic === true ? { isSynthetic: true } : {}),
       },
       {
         assigneeCoordinatorId: requestedAssigneeId || authUserId,

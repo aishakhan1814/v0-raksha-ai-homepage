@@ -21,6 +21,7 @@ export async function GET(req: Request) {
     const apptByRequestId = new Map<string, any>();
     for (const appt of appointments) {
       if (Boolean(appt?.isDemo) !== Boolean(auth.user.isDemo)) continue;
+      if (Boolean(appt?.isSynthetic) !== Boolean(auth.user.isSynthetic)) continue;
       if (typeof appt?.requestId === "string" && appt.requestId) {
         apptByRequestId.set(appt.requestId, appt);
       }
@@ -31,14 +32,23 @@ export async function GET(req: Request) {
 
     for (const reqRecord of requests) {
       if (Boolean((reqRecord as any).isDemo) !== Boolean(auth.user.isDemo)) continue;
+      if (Boolean((reqRecord as any).isSynthetic) !== Boolean(auth.user.isSynthetic)) continue;
 
       if (donorScope.orgId || donorScope.siteId) {
         const reqScope = extractScope(reqRecord);
         if (reqScope.orgId || reqScope.siteId) {
           if (
             !isCoordinatorScopeAuthorized(
-              { ...donorScope, isDemo: Boolean(auth.user.isDemo) },
-              { ...reqScope, isDemo: Boolean((reqRecord as any).isDemo) }
+              {
+                ...donorScope,
+                isDemo: Boolean(auth.user.isDemo),
+                isSynthetic: Boolean(auth.user.isSynthetic),
+              },
+              {
+                ...reqScope,
+                isDemo: Boolean((reqRecord as any).isDemo),
+                isSynthetic: Boolean((reqRecord as any).isSynthetic),
+              }
             )
           ) {
             continue;
