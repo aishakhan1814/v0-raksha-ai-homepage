@@ -21,7 +21,7 @@ export default function LabPortalPage() {
       })
       .then((data) => {
         if (cancelled) return;
-        if (!data?.authenticated || !data.user) {
+        if (!(data?.authenticated ?? data?.success) || !data?.user) {
           window.location.replace("/signin?accountType=lab");
           return;
         }
