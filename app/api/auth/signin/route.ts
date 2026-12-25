@@ -1,5 +1,6 @@
 ﻿import { getPersistentDb } from "../../../../lib/mongodb.ts";
 import { verifyPassword, hashPassword, signJWT, JWT_SECRET, clearAuthCookie, setAuthCookie, getSessionCookieToken, revokeSessionToken } from "../../../../lib/auth.ts";
+import { isDemoAccountAllowed } from "../../../../lib/demo/live-gate.ts";
 import crypto from "crypto";
 
 export async function POST(request: Request) {
@@ -226,14 +227,7 @@ export async function POST(request: Request) {
 
     const isDemoAccount = Boolean(userRecord?.isDemo);
     const isSyntheticAccount = Boolean(userRecord?.isSynthetic);
-    if (
-      isDemoAccount &&
-      (process.env.NODE_ENV === "production" ||
-        Boolean(process.env.VERCEL) ||
-        process.env.VERCEL_ENV === "production" ||
-        process.env.VERCEL_ENV === "preview" ||
-        process.env.ENABLE_DEMO_MODE !== "true")
-    ) {
+    if (isDemoAccount && !(await isDemoAccountAllowed(db))) {
       return clearAuthCookie(Response.json(
         { success: false, error: "Demo accounts are disabled in this environment" },
         { status: 403 }

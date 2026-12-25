@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { getPersistentDb } from "./mongodb.ts";
 import { isStaffAuthorizedForRecord, resolveStaffScope } from "./authorization/ownership.ts";
+import { isLiveDemoSessionActive } from "./demo/live-gate.ts";
 
 export type StaffRole = "coordinator" | "blood_centre" | "lab";
 export type UserRole = StaffRole | "donor" | "patient";
@@ -59,7 +60,11 @@ export interface AuthVerificationResult {
  * Verifies HS256 JWT signature using constant-time comparison.
  * Extracts verified payload and checks expiration.
  */
-export function verifyJWT(token: string, secret: string = JWT_SECRET): AuthSession {
+function parseAndVerifyJwt(
+  token: string,
+  secret: string,
+  allowLiveDemoBypass: boolean
+): AuthSession {
   if (!token || typeof token !== "string") {
     throw new Error("missing_token");
   }
@@ -97,6 +102,7 @@ export function verifyJWT(token: string, secret: string = JWT_SECRET): AuthSessi
 
   if (
     payload.isDemo === true &&
+    !allowLiveDemoBypass &&
     (process.env.NODE_ENV === "production" ||
       Boolean(process.env.VERCEL) ||
       process.env.VERCEL_ENV === "production" ||
@@ -126,6 +132,10 @@ export function verifyJWT(token: string, secret: string = JWT_SECRET): AuthSessi
     exp: payload.exp,
     jti: payload.jti,
   };
+}
+
+export function verifyJWT(token: string, secret: string = JWT_SECRET): AuthSession {
+  return parseAndVerifyJwt(token, secret, false);
 }
 
 /**
@@ -187,7 +197,24 @@ export async function verifyAuth(req?: Request): Promise<AuthVerificationResult>
   }
 
   try {
-    const user = verifyJWT(token, JWT_SECRET);
+    let user: AuthSession;
+    try {
+      user = verifyJWT(token, JWT_SECRET);
+    } catch (firstErr: any) {
+      if (firstErr?.message !== "invalid_token") {
+        throw firstErr;
+      }
+      const candidateUser = parseAndVerifyJwt(token, JWT_SECRET, true);
+      if (candidateUser.isDemo !== true) {
+        throw firstErr;
+      }
+      const db = await getPersistentDb();
+      const liveDemoActive = await isLiveDemoSessionActive(db);
+      if (!liveDemoActive) {
+        throw firstErr;
+      }
+      user = candidateUser;
+    }
     if (await isSessionRevoked(token)) {
       return { authenticated: false, user: null, error: "invalid_token" };
     }
